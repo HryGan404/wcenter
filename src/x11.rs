@@ -60,6 +60,7 @@ pub struct X11WindowSystem {
     connection: RustConnection,
     root: Window,
     atoms: Atoms,
+    trigger_keycode: Keycode,
     grabbed_keys: Mutex<Vec<(Keycode, ModMask)>>,
 }
 
@@ -87,7 +88,6 @@ struct Atoms {
     net_frame_extents: Atom,
     gtk_frame_extents: Atom,
     current_desktop: Atom,
-    gtk_workareas_prefix: Atom,
 }
 
 impl X11WindowSystem {
@@ -96,10 +96,12 @@ impl X11WindowSystem {
         let root = connection.setup().roots[screen_number].root;
         let atoms = Atoms::intern(&connection)?;
         atoms.verify_mandatory(&connection, root)?;
+        let trigger_keycode = keycode_for_c(&connection)?;
         let system = Self {
             connection,
             root,
             atoms,
+            trigger_keycode,
             grabbed_keys: Mutex::new(Vec::new()),
         };
         system.grab_trigger()?;
@@ -107,8 +109,7 @@ impl X11WindowSystem {
     }
 
     pub fn grab_trigger(&self) -> Result<(), X11Error> {
-        let keycode = keycode_for_c(&self.connection)?;
-        self.grab_trigger_with_keycode(keycode)
+        self.grab_trigger_with_keycode(self.trigger_keycode)
     }
 
     fn grab_trigger_with_keycode(&self, keycode: Keycode) -> Result<(), X11Error> {
@@ -165,12 +166,9 @@ impl X11WindowSystem {
         let Event::KeyPress(event) = event else {
             return false;
         };
-        let Ok(keycode) = keycode_for_c(&self.connection) else {
-            return false;
-        };
         let masks = trigger_modifier_masks();
         let state = u16::from(event.state);
-        let trigger = event.detail == keycode && masks.contains(&state);
+        let trigger = event.detail == self.trigger_keycode && masks.contains(&state);
         if trigger {
             // #7 owns the isolated ReplayKeyboard experiment. Until accepted,
             // release this passive grab without replaying the key.
@@ -365,8 +363,8 @@ impl X11WindowSystem {
     fn current_work_area_for_desktop(&self, desktop: u32) -> Option<Rect> {
         // The probe established _GTK_WORKAREAS_D<n>: CARDINAL[4] x,y,w,h.
         // Do not parse the bare _GTK_WORKAREAS property or infer another layout.
-        let atom = self.atoms.gtk_workareas_prefix.saturating_add(desktop);
-        {
+        let name = gtk_workarea_property_name(desktop);
+        if let Ok(atom) = intern(&self.connection, &name) {
             if atom != 0 {
                 if let Ok(values) = self.read_property_u32(self.root, atom) {
                     if let Some(area) = parse_work_area(&values) {
@@ -403,7 +401,6 @@ impl Atoms {
             net_frame_extents: intern(connection, NET_FRAME_EXTENTS)?,
             gtk_frame_extents: intern(connection, GTK_FRAME_EXTENTS)?,
             current_desktop: intern(connection, NET_CURRENT_DESKTOP)?,
-            gtk_workareas_prefix: intern(connection, "_GTK_WORKAREAS_D")?,
         })
     }
 
@@ -478,6 +475,10 @@ fn parse_work_area(values: &[u32]) -> Option<Rect> {
     }
 }
 
+fn gtk_workarea_property_name(desktop: u32) -> String {
+    format!("_GTK_WORKAREAS_D{desktop}")
+}
+
 fn has_prohibited_state(
     states: &[u32],
     maximized_horz: Atom,
@@ -540,6 +541,12 @@ mod tests {
                 height: 1055,
             })
         );
+    }
+
+    #[test]
+    fn gtk_work_area_property_name_uses_the_current_desktop() {
+        assert_eq!(gtk_workarea_property_name(0), "_GTK_WORKAREAS_D0");
+        assert_eq!(gtk_workarea_property_name(12), "_GTK_WORKAREAS_D12");
     }
 
     #[test]
