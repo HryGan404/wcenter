@@ -19,3 +19,7 @@ dbus = "0.9"
 libc = "0.2"
 thiserror = "2"
 x11rb = { version = "0.13", features = ["randr"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+appindicator3 = "0.3"
+gtk = "0.18"
