@@ -2697,6 +2697,311 @@ mod tests {
             .expect("window destroyed");
     }
 
+    #[test]
+    #[ignore = "requires isolated Xvfb; run with WCENTER_TEST_DISPLAY"]
+    fn isolated_x11_acceptance_matrix_centers_and_skips_with_fresh_work_areas() {
+        let _serial = isolated_x11_test_lock();
+        let (client, screen_number) = connect_isolated_x11();
+        let (connection, _) = connect_isolated_x11();
+        let root = client.setup().roots[screen_number].root;
+        let atoms = Atoms::intern(&client).expect("intern EWMH atoms");
+        set_minimal_ewmh_root(&client, root, &atoms);
+
+        client
+            .change_window_attributes(
+                root,
+                &x11rb::protocol::xproto::ChangeWindowAttributesAux::new()
+                    .event_mask(EventMask::SUBSTRUCTURE_REDIRECT),
+            )
+            .expect("subscribe to root move messages")
+            .check()
+            .expect("root event subscription accepted");
+
+        let normal = make_managed_normal_window(&client, root, &atoms, 100, 120, 400, 300);
+        set_property32(
+            &client,
+            root,
+            atoms.client_list,
+            AtomEnum::WINDOW.into(),
+            &[normal],
+        );
+        set_property32(
+            &client,
+            root,
+            atoms.active_window,
+            AtomEnum::WINDOW.into(),
+            &[normal],
+        );
+        set_cardinal(&client, root, atoms.workarea, &[10, 20, 1_000, 800]);
+        set_cardinal(
+            &client,
+            root,
+            intern(&client, "_GTK_WORKAREAS_D0").expect("intern GTK desktop 0"),
+            &[10, 20, 1_000, 800],
+        );
+        set_cardinal(&client, normal, atoms.net_frame_extents, &[10, 12, 20, 22]);
+
+        let system = X11WindowSystem {
+            connection,
+            root,
+            atoms,
+            trigger_keycode: 0,
+            grabbed_keys: Mutex::new(Vec::new()),
+        };
+        let service = crate::application::ApplicationService::new(
+            system,
+            crate::autostart::XdgAutostart::from_parts(
+                std::env::temp_dir().join("wcenter-x11-acceptance-autostart.desktop"),
+                std::env::current_exe().expect("current test executable"),
+            ),
+        );
+
+        let crate::application::Response::Centered(Some(outcome)) =
+            service.trigger().expect("normal Trigger succeeds")
+        else {
+            panic!("normal eligible window must center");
+        };
+        assert_eq!(
+            outcome.original,
+            Rect {
+                x: 90,
+                y: 100,
+                width: 422,
+                height: 342
+            }
+        );
+        assert_eq!(
+            outcome.target,
+            Rect {
+                x: 299,
+                y: 249,
+                width: 422,
+                height: 342
+            }
+        );
+        assert_eq!(
+            outcome.target.center().x - outcome.work_area.candidate.rect.center().x,
+            0
+        );
+        assert_eq!(
+            outcome.target.center().y - outcome.work_area.candidate.rect.center().y,
+            0
+        );
+        let move_message = receive_move_message(
+            &client,
+            normal,
+            service.window_system().atoms.move_resize_window,
+        );
+        assert_eq!(
+            move_message.data.as_data32(),
+            [0x0000_0f0a, 309, 269, 400, 300]
+        );
+
+        for (state, expected) in [
+            (
+                service.window_system().atoms.maximized_horz,
+                SkipReason::Maximized,
+            ),
+            (
+                service.window_system().atoms.fullscreen,
+                SkipReason::Fullscreen,
+            ),
+            (service.window_system().atoms.hidden, SkipReason::Hidden),
+        ] {
+            set_property32(
+                &client,
+                normal,
+                atoms.state,
+                AtomEnum::ATOM.into(),
+                &[state],
+            );
+            assert_eq!(
+                service
+                    .trigger()
+                    .expect("ineligible Trigger is a successful skip"),
+                crate::application::Response::Skipped(
+                    crate::application::TriggerSkip::IneligibleWindow {
+                        window: normal,
+                        reason: expected,
+                    }
+                )
+            );
+        }
+        set_property32(&client, normal, atoms.state, AtomEnum::ATOM.into(), &[]);
+
+        for (window_type, expected) in [
+            (atoms.desktop, SkipReason::Desktop),
+            (atoms.dock, SkipReason::Dock),
+            (atoms.dialog, SkipReason::Dialog),
+        ] {
+            set_property32(
+                &client,
+                normal,
+                atoms.window_type,
+                AtomEnum::ATOM.into(),
+                &[window_type],
+            );
+            assert_eq!(
+                service
+                    .trigger()
+                    .expect("special window is a successful skip"),
+                crate::application::Response::Skipped(
+                    crate::application::TriggerSkip::IneligibleWindow {
+                        window: normal,
+                        reason: expected,
+                    }
+                )
+            );
+        }
+        set_property32(
+            &client,
+            normal,
+            atoms.window_type,
+            AtomEnum::ATOM.into(),
+            &[atoms.normal],
+        );
+
+        set_property32(
+            &client,
+            normal,
+            atoms.net_frame_extents,
+            AtomEnum::CARDINAL.into(),
+            &[],
+        );
+        let crate::application::Response::Centered(Some(client_fallback)) = service
+            .trigger()
+            .expect("client geometry fallback succeeds")
+        else {
+            panic!("window without frame extents must center using client geometry");
+        };
+        assert_eq!(client_fallback.original.width, 400);
+        assert_eq!(client_fallback.original.height, 300);
+        let client_move = receive_move_message(
+            &client,
+            normal,
+            service.window_system().atoms.move_resize_window,
+        );
+        assert_eq!(
+            client_move.data.as_data32(),
+            [0x0000_0f0a, 310, 270, 400, 300]
+        );
+
+        client
+            .configure_window(
+                normal,
+                &x11rb::protocol::xproto::ConfigureWindowAux::new()
+                    .width(1_200)
+                    .height(1_100),
+            )
+            .expect("enlarge window")
+            .check()
+            .expect("window resized");
+        client.sync().expect("synchronize oversized window");
+        let crate::application::Response::Centered(Some(oversized)) =
+            service.trigger().expect("oversized Trigger succeeds")
+        else {
+            panic!("oversized eligible window must center");
+        };
+        assert_eq!(oversized.target.x, -90);
+        assert_eq!(oversized.target.y, -130);
+        assert_eq!(oversized.target.width, 1_200);
+        assert_eq!(oversized.target.height, 1_100);
+        let oversized_move = receive_move_message(
+            &client,
+            normal,
+            service.window_system().atoms.move_resize_window,
+        );
+        assert_eq!(
+            oversized_move.data.as_data32(),
+            [
+                0x0000_0f0a,
+                (-90_i32) as u32,
+                (-130_i32) as u32,
+                1_200,
+                1_100,
+            ]
+        );
+
+        client
+            .configure_window(
+                normal,
+                &x11rb::protocol::xproto::ConfigureWindowAux::new()
+                    .width(400)
+                    .height(300),
+            )
+            .expect("restore normal window size")
+            .check()
+            .expect("normal size restored");
+        set_cardinal(
+            &client,
+            root,
+            intern(&client, "_GTK_WORKAREAS_D0").expect("intern GTK desktop 0"),
+            &[-600_i32 as u32, 10, 600, 500],
+        );
+        set_cardinal(
+            &client,
+            root,
+            atoms.workarea,
+            &[-600_i32 as u32, 10, 600, 500],
+        );
+        client.sync().expect("publish changed Work area");
+        let crate::application::Response::Centered(Some(changed)) = service
+            .trigger()
+            .expect("changed Work area Trigger succeeds")
+        else {
+            panic!("changed Work area must still center");
+        };
+        assert_eq!(
+            changed.work_area.candidate.rect,
+            Rect {
+                x: -600,
+                y: 10,
+                width: 600,
+                height: 500,
+            }
+        );
+        assert_eq!(
+            changed.target,
+            Rect {
+                x: -500,
+                y: 110,
+                width: 400,
+                height: 300,
+            }
+        );
+
+        set_cardinal(&client, root, atoms.current_desktop, &[1]);
+        set_cardinal(&client, root, atoms.number_of_desktops, &[2]);
+        set_cardinal(
+            &client,
+            root,
+            intern(&client, "_GTK_WORKAREAS_D1").expect("intern GTK desktop 1"),
+            &[2_000, 100, 800, 600],
+        );
+        let crate::application::Response::Centered(Some(next_desktop)) =
+            service.trigger().expect("desktop switch Trigger succeeds")
+        else {
+            panic!("changed desktop must be read by the next Trigger");
+        };
+        assert_eq!(
+            next_desktop.work_area.candidate.rect,
+            Rect {
+                x: 2_000,
+                y: 100,
+                width: 800,
+                height: 600,
+            }
+        );
+        assert_eq!(next_desktop.target.x, 2_200);
+        assert_eq!(next_desktop.target.y, 250);
+
+        client
+            .destroy_window(normal)
+            .expect("destroy acceptance window")
+            .check()
+            .expect("acceptance window destroyed");
+    }
+
     fn property_reply(
         type_: Atom,
         format: u8,
