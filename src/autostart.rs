@@ -1,13 +1,46 @@
 //! Desktop-session autostart effect port.
 
-use std::fs;
-use std::io::{self, Write};
+use std::fs::{self, File};
+use std::io::{self, Read, Write};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::{
+    collections::HashSet,
+    ffi::{CString, OsString},
+};
 
 pub const MANAGED_MARKER: &str = "X-Wcenter-Managed=true";
 static TEMP_FILE_ID: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(test)]
+thread_local! {
+    static BEFORE_EXCHANGE: ExchangeHook =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+type ExchangeHook = std::cell::RefCell<Option<Box<dyn FnOnce()>>>;
+
+#[cfg(test)]
+fn set_before_exchange(hook: impl FnOnce() + 'static) {
+    BEFORE_EXCHANGE.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+#[cfg(test)]
+fn run_before_exchange() {
+    let callback = BEFORE_EXCHANGE.with(|slot| slot.borrow_mut().take());
+    if let Some(callback) = callback {
+        callback();
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct FileIdentity {
+    _device: u64,
+    _inode: u64,
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum AutostartError {
@@ -19,6 +52,12 @@ pub enum AutostartError {
     ExecutableNotRegularFile(PathBuf),
     #[error("current executable is not executable: {}", .0.display())]
     ExecutableNotExecutable(PathBuf),
+    #[error("current executable path is not absolute: {}", .0.display())]
+    ExecutableNotAbsolute(PathBuf),
+    #[error("current executable path is not valid UTF-8")]
+    ExecutableNotUtf8,
+    #[error("current executable path cannot be represented in a Desktop Entry")]
+    ExecutableUnrepresentable,
     #[error("autostart entry already exists and is not managed by wcenter: {}", .0.display())]
     Unmanaged(PathBuf),
     #[error("autostart entry is not a regular file: {}", .0.display())]
@@ -41,7 +80,7 @@ pub trait Autostart {
 }
 
 pub struct XdgAutostart {
-    entry_path: PathBuf,
+    entry_path: Result<PathBuf, String>,
     executable: Result<PathBuf, String>,
     mutation_lock: Mutex<()>,
 }
@@ -49,15 +88,17 @@ pub struct XdgAutostart {
 impl XdgAutostart {
     pub fn from_environment() -> Self {
         Self {
-            entry_path: fixed_entry_path(),
-            executable: std::env::current_exe().map_err(|error| error.to_string()),
+            entry_path: fixed_entry_path().map_err(|error| error.to_string()),
+            executable: std::env::current_exe()
+                .and_then(std::fs::canonicalize)
+                .map_err(|error| error.to_string()),
             mutation_lock: Mutex::new(()),
         }
     }
 
     pub fn from_parts(entry_path: PathBuf, executable: PathBuf) -> Self {
         Self {
-            entry_path,
+            entry_path: Ok(entry_path),
             executable: Ok(executable),
             mutation_lock: Mutex::new(()),
         }
@@ -71,7 +112,8 @@ impl XdgAutostart {
 
 impl Autostart for XdgAutostart {
     fn status(&self) -> Result<bool, AutostartError> {
-        Ok(read_entry(&self.entry_path)?.is_some_and(|contents| is_managed_entry(&contents)))
+        Ok(read_entry(self.entry_path()?)?
+            .is_some_and(|contents| parse_managed_entry(&contents).is_some()))
     }
 
     fn enable(&self) -> Result<(), AutostartError> {
@@ -94,14 +136,18 @@ impl Autostart for XdgAutostart {
         if !is_executable(&metadata) {
             return Err(AutostartError::ExecutableNotExecutable(executable.clone()));
         }
-        match read_entry(&self.entry_path)? {
-            Some(contents) if !is_managed_entry(&contents) => {
-                return Err(AutostartError::Unmanaged(self.entry_path.clone()));
+        if !executable.is_absolute() {
+            return Err(AutostartError::ExecutableNotAbsolute(executable.clone()));
+        }
+        let entry = desktop_entry(executable)?;
+        let entry_path = self.entry_path()?;
+        match read_entry(entry_path)? {
+            Some(contents) if parse_managed_entry(&contents).is_none() => {
+                return Err(AutostartError::Unmanaged(entry_path.to_path_buf()));
             }
             _ => {}
         }
-        let parent = self
-            .entry_path
+        let parent = entry_path
             .parent()
             .ok_or_else(|| AutostartError::Environment("autostart path has no parent".into()))?;
         fs::create_dir_all(parent).map_err(|source| AutostartError::Io {
@@ -109,16 +155,16 @@ impl Autostart for XdgAutostart {
             path: parent.to_path_buf(),
             source,
         })?;
-        let temporary = unique_temporary_path(parent);
-        let write_result =
-            write_and_replace(&temporary, &self.entry_path, &desktop_entry(executable));
-        if write_result.is_err() {
-            let _ = fs::remove_file(&temporary);
-        }
-        write_result.map_err(|source| AutostartError::Io {
-            operation: "write",
-            path: self.entry_path.clone(),
-            source,
+        write_and_replace(entry_path, &entry).map_err(|source| {
+            if source.kind() == io::ErrorKind::AlreadyExists {
+                AutostartError::Unmanaged(entry_path.to_path_buf())
+            } else {
+                AutostartError::Io {
+                    operation: "write",
+                    path: entry_path.to_path_buf(),
+                    source,
+                }
+            }
         })
     }
 
@@ -127,49 +173,62 @@ impl Autostart for XdgAutostart {
             .mutation_lock
             .lock()
             .expect("autostart mutation mutex poisoned");
-        match read_entry(&self.entry_path)? {
+        let entry_path = self.entry_path()?;
+        match read_entry(entry_path)? {
             None => Ok(()),
-            Some(contents) if !is_managed_entry(&contents) => {
-                Err(AutostartError::Unmanaged(self.entry_path.clone()))
+            Some(contents) if parse_managed_entry(&contents).is_none() => {
+                Err(AutostartError::Unmanaged(entry_path.to_path_buf()))
             }
-            Some(_) => fs::remove_file(&self.entry_path).map_err(|source| AutostartError::Io {
-                operation: "remove",
-                path: self.entry_path.clone(),
-                source,
+            Some(_) => remove_managed(entry_path).map_err(|source| {
+                if source.kind() == io::ErrorKind::AlreadyExists {
+                    AutostartError::Unmanaged(entry_path.to_path_buf())
+                } else {
+                    AutostartError::Io {
+                        operation: "remove",
+                        path: entry_path.to_path_buf(),
+                        source,
+                    }
+                }
             }),
         }
     }
 }
 
-fn desktop_entry(executable: &Path) -> String {
-    format!(
+impl XdgAutostart {
+    fn entry_path(&self) -> Result<&Path, AutostartError> {
+        self.entry_path
+            .as_deref()
+            .map_err(|message| AutostartError::Environment(message.clone()))
+    }
+}
+
+fn desktop_entry(executable: &Path) -> Result<String, AutostartError> {
+    let executable = executable
+        .to_str()
+        .ok_or(AutostartError::ExecutableNotUtf8)?;
+    if executable.chars().any(char::is_control) {
+        return Err(AutostartError::ExecutableUnrepresentable);
+    }
+    Ok(format!(
         "[Desktop Entry]\n\
          Type=Application\n\
          Name=wcenter\n\
          Exec={}\n\
          Terminal=false\n\
          {MANAGED_MARKER}\n",
-        quote_exec(executable)
-    )
+        encode_desktop_value(&quote_exec(executable))
+    ))
 }
 
-fn quote_exec(executable: &Path) -> String {
-    let value = executable.to_string_lossy();
+fn quote_exec(value: &str) -> String {
     let mut result = String::with_capacity(value.len() + 2);
     result.push('"');
-    let mut characters = value.chars().peekable();
-    while let Some(character) = characters.next() {
+    for character in value.chars() {
         match character {
-            '\\' => {
-                if characters.peek() == Some(&'`') {
-                    result.push_str("\\\\");
-                } else {
-                    result.push_str("\\\\\\\\");
-                }
-            }
-            '"' => result.push_str("\\\\\""),
-            '`' => result.push_str("\\\\`"),
-            '$' => result.push_str("\\\\$"),
+            '\\' => result.push_str("\\\\"),
+            '"' => result.push_str("\\\""),
+            '`' => result.push_str("\\`"),
+            '$' => result.push_str("\\$"),
             other => result.push(other),
         }
     }
@@ -177,25 +236,204 @@ fn quote_exec(executable: &Path) -> String {
     result
 }
 
+fn encode_desktop_value(value: &str) -> String {
+    let mut encoded = String::with_capacity(value.len());
+    for character in value.chars() {
+        match character {
+            '\\' => encoded.push_str("\\\\"),
+            '\n' => encoded.push_str("\\n"),
+            '\t' => encoded.push_str("\\t"),
+            '\r' => encoded.push_str("\\r"),
+            other => encoded.push(other),
+        }
+    }
+    encoded
+}
+
 fn unique_temporary_path(parent: &Path) -> PathBuf {
     let id = TEMP_FILE_ID.fetch_add(1, Ordering::Relaxed);
     parent.join(format!(".wcenter.desktop.{}.{id}.tmp", std::process::id()))
 }
 
-fn write_and_replace(temporary: &Path, destination: &Path, contents: &str) -> io::Result<()> {
-    let result = (|| {
+fn write_and_replace(destination: &Path, contents: &str) -> io::Result<()> {
+    let parent = destination
+        .parent()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no parent"))?;
+    let temporary = unique_temporary_path(parent);
+    let result = (|| -> io::Result<()> {
         let mut file = fs::OpenOptions::new()
             .write(true)
             .create_new(true)
-            .open(temporary)?;
+            .open(&temporary)?;
         file.write_all(contents.as_bytes())?;
         file.sync_all()?;
-        fs::rename(temporary, destination)
+        match fs::symlink_metadata(destination) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                rename_noreplace(&temporary, destination)
+            }
+            Err(error) => Err(error),
+            Ok(_) => replace_with_verified_exchange(&temporary, destination),
+        }
     })();
     if result.is_err() {
-        let _ = fs::remove_file(temporary);
+        let _ = fs::remove_file(&temporary);
     }
     result
+}
+
+fn replace_with_verified_exchange(temporary: &Path, destination: &Path) -> io::Result<()> {
+    let replacement_identity = file_identity(temporary)?;
+    #[cfg(test)]
+    run_before_exchange();
+    rename_exchange(temporary, destination)?;
+    let old_contents = match fs::read(temporary) {
+        Ok(contents) => contents,
+        Err(error) => {
+            return rollback_exchange(temporary, destination, replacement_identity, error);
+        }
+    };
+    if parse_managed_entry(&old_contents).is_none() {
+        let error = io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "autostart entry changed to an unmanaged file",
+        );
+        return rollback_exchange(temporary, destination, replacement_identity, error);
+    }
+    if let Err(error) = fs::remove_file(temporary) {
+        let _ = rename_exchange(temporary, destination);
+        return Err(error);
+    }
+    sync_parent(destination)
+}
+
+fn rollback_exchange(
+    temporary: &Path,
+    destination: &Path,
+    temporary_identity: FileIdentity,
+    original_error: io::Error,
+) -> io::Result<()> {
+    match rename_exchange(temporary, destination) {
+        Ok(()) => {
+            let _ = remove_if_identity(temporary, temporary_identity);
+            Err(original_error)
+        }
+        Err(rollback_error) => Err(io::Error::new(
+            original_error.kind(),
+            format!("{original_error}; rollback also failed: {rollback_error}"),
+        )),
+    }
+}
+
+fn sync_parent(path: &Path) -> io::Result<()> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no parent"))?;
+    File::open(parent)?.sync_all()
+}
+
+fn identity_from_metadata(metadata: &fs::Metadata) -> FileIdentity {
+    FileIdentity {
+        _device: metadata.dev(),
+        _inode: metadata.ino(),
+    }
+}
+
+fn file_identity(path: &Path) -> io::Result<FileIdentity> {
+    fs::symlink_metadata(path).map(|metadata| identity_from_metadata(&metadata))
+}
+
+fn remove_if_identity(path: &Path, expected: FileIdentity) -> io::Result<bool> {
+    match file_identity(path) {
+        Ok(actual) if actual == expected => match fs::remove_file(path) {
+            Ok(()) => Ok(true),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(true),
+            Err(error) => Err(error),
+        },
+        Ok(_) => Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "temporary file identity changed; preserving it for recovery",
+        )),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(true),
+        Err(error) => Err(error),
+    }
+}
+
+fn remove_managed(path: &Path) -> io::Result<()> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no parent"))?;
+    let quarantine = unique_temporary_path(parent);
+    (|| -> io::Result<()> {
+        #[cfg(test)]
+        run_before_exchange();
+        match rename_noreplace(path, &quarantine) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+        }
+        let contents = fs::read(&quarantine)?;
+        if parse_managed_entry(&contents).is_none() {
+            let error = io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "autostart entry changed to an unmanaged file; restored it",
+            );
+            return match rename_noreplace(&quarantine, path) {
+                Ok(()) => Err(error),
+                Err(restore_error) => Err(io::Error::new(
+                    error.kind(),
+                    format!(
+                        "{error}; could not restore it because {restore_error}; it remains at {}",
+                        quarantine.display()
+                    ),
+                )),
+            };
+        }
+        fs::remove_file(&quarantine)?;
+        sync_parent(path)
+    })()
+}
+
+fn rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
+    renameat2_retry(from, to, libc::RENAME_NOREPLACE)
+}
+
+fn rename_exchange(from: &Path, to: &Path) -> io::Result<()> {
+    renameat2_retry(from, to, libc::RENAME_EXCHANGE)
+}
+
+fn renameat2_retry(from: &Path, to: &Path, flags: libc::c_uint) -> io::Result<()> {
+    loop {
+        match renameat2(from, to, flags) {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            result => return result,
+        }
+    }
+}
+
+fn renameat2(from: &Path, to: &Path, flags: libc::c_uint) -> io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+
+    let from = CString::new(from.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains NUL"))?;
+    let to = CString::new(to.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains NUL"))?;
+    // SAFETY: both C strings are NUL-terminated and valid for this call. The
+    // paths are absolute and refer to entries in the same directory.
+    let result = unsafe {
+        libc::syscall(
+            libc::SYS_renameat2,
+            libc::AT_FDCWD,
+            from.as_ptr(),
+            libc::AT_FDCWD,
+            to.as_ptr(),
+            flags,
+        )
+    };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
 }
 
 fn is_executable(metadata: &fs::Metadata) -> bool {
@@ -211,40 +449,84 @@ fn is_executable(metadata: &fs::Metadata) -> bool {
     }
 }
 
-fn fixed_entry_path() -> PathBuf {
-    let config = std::env::var_os("XDG_CONFIG_HOME")
+fn fixed_entry_path() -> Result<PathBuf, AutostartError> {
+    fixed_entry_path_from(
+        std::env::var_os("XDG_CONFIG_HOME"),
+        std::env::var_os("HOME"),
+    )
+}
+
+fn fixed_entry_path_from(
+    xdg_config_home: Option<OsString>,
+    home: Option<OsString>,
+) -> Result<PathBuf, AutostartError> {
+    let config = xdg_config_home
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
-        .unwrap_or_else(|| PathBuf::from(".config"));
-    config.join("autostart/wcenter.desktop")
+        .or_else(|| {
+            home.filter(|value| !value.is_empty())
+                .map(|home| PathBuf::from(home).join(".config"))
+        })
+        .ok_or_else(|| {
+            AutostartError::Environment(
+                "HOME is not set and XDG_CONFIG_HOME is empty or unset".into(),
+            )
+        })?;
+    if !config.is_absolute() {
+        return Err(AutostartError::Environment(format!(
+            "autostart config directory is not absolute: {}",
+            config.display()
+        )));
+    }
+    Ok(config.join("autostart/wcenter.desktop"))
 }
 
-fn read_entry(path: &Path) -> Result<Option<String>, AutostartError> {
-    match fs::symlink_metadata(path) {
-        Ok(metadata) if !metadata.file_type().is_file() => {
-            Err(AutostartError::NonRegular(path.to_path_buf()))
-        }
-        Ok(_) => fs::read_to_string(path)
-            .map(Some)
-            .map_err(|source| AutostartError::Io {
-                operation: "read",
+fn read_entry(path: &Path) -> Result<Option<Vec<u8>>, AutostartError> {
+    let mut file = match fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(source) if source.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(source) => {
+            return Err(AutostartError::Io {
+                operation: "open",
                 path: path.to_path_buf(),
                 source,
-            }),
-        Err(source) if source.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(source) => Err(AutostartError::Io {
-            operation: "inspect",
+            });
+        }
+    };
+    let metadata = file.metadata().map_err(|source| AutostartError::Io {
+        operation: "inspect",
+        path: path.to_path_buf(),
+        source,
+    })?;
+    if !metadata.file_type().is_file() {
+        return Err(AutostartError::NonRegular(path.to_path_buf()));
+    }
+    let mut contents = Vec::new();
+    file.read_to_end(&mut contents)
+        .map_err(|source| AutostartError::Io {
+            operation: "read",
             path: path.to_path_buf(),
             source,
-        }),
-    }
+        })?;
+    Ok(Some(contents))
 }
 
-fn is_managed_entry(contents: &str) -> bool {
-    let mut in_desktop_entry = false;
-    let mut valid_group = false;
-    let mut managed = false;
+#[derive(Debug, Eq, PartialEq)]
+struct DesktopEntry {
+    exec: Vec<String>,
+}
+
+fn parse_managed_entry(contents: &[u8]) -> Option<DesktopEntry> {
+    let contents = std::str::from_utf8(contents).ok()?;
+    let mut groups = HashSet::new();
+    let mut current_group: Option<String> = None;
+    let mut keys_in_group = HashSet::new();
+    let mut desktop_keys = HashSet::new();
+    let mut values = std::collections::HashMap::<String, String>::new();
 
     for line in contents.lines() {
         let line = line.trim();
@@ -252,19 +534,114 @@ fn is_managed_entry(contents: &str) -> bool {
             continue;
         }
         if line.starts_with('[') && line.ends_with(']') {
-            in_desktop_entry = line == "[Desktop Entry]";
-            valid_group |= in_desktop_entry;
+            let group = line.get(1..line.len() - 1)?;
+            if group.is_empty() || !groups.insert(group.to_string()) {
+                return None;
+            }
+            current_group = Some(group.to_string());
+            keys_in_group.clear();
             continue;
         }
-        if in_desktop_entry && !line.contains('=') {
-            return false;
+        let group = current_group.as_deref()?;
+        let (key, raw_value) = line.split_once('=')?;
+        let key = key.trim();
+        if key.is_empty() || !keys_in_group.insert(key.to_string()) {
+            return None;
         }
-        if in_desktop_entry && line == MANAGED_MARKER {
-            managed = true;
+        let value = decode_desktop_value(raw_value.trim_start())?;
+        if group == "Desktop Entry" {
+            if !desktop_keys.insert(key.to_string()) {
+                return None;
+            }
+            values.insert(key.to_string(), value);
         }
     }
 
-    valid_group && managed
+    if !groups.contains("Desktop Entry")
+        || values.get("Type").map(String::as_str) != Some("Application")
+        || values.get("Name").is_none_or(|name| name.trim().is_empty())
+        || values.get("X-Wcenter-Managed").map(String::as_str) != Some("true")
+    {
+        return None;
+    }
+    let exec = parse_exec(values.get("Exec")?)?;
+    if exec
+        .first()
+        .is_none_or(|program| !Path::new(program).is_absolute())
+    {
+        return None;
+    }
+    Some(DesktopEntry { exec })
+}
+
+fn decode_desktop_value(raw: &str) -> Option<String> {
+    let mut decoded = String::with_capacity(raw.len());
+    let mut characters = raw.chars();
+    while let Some(character) = characters.next() {
+        if character != '\\' {
+            decoded.push(character);
+            continue;
+        }
+        match characters.next()? {
+            's' => decoded.push(' '),
+            'n' => decoded.push('\n'),
+            't' => decoded.push('\t'),
+            'r' => decoded.push('\r'),
+            '\\' => decoded.push('\\'),
+            _ => return None,
+        }
+    }
+    Some(decoded)
+}
+
+fn parse_exec(value: &str) -> Option<Vec<String>> {
+    let mut arguments = Vec::new();
+    let mut current = String::new();
+    let mut in_double_quotes = false;
+    let mut quoted = false;
+    let mut characters = value.chars().peekable();
+
+    while let Some(character) = characters.next() {
+        if in_double_quotes {
+            match character {
+                '"' => in_double_quotes = false,
+                '\\' => match characters.next()? {
+                    escaped @ ('"' | '\\' | '`' | '$') => current.push(escaped),
+                    _ => return None,
+                },
+                other => current.push(other),
+            }
+            continue;
+        }
+        match character {
+            '"' => {
+                in_double_quotes = true;
+                quoted = true;
+            }
+            '\'' => return None,
+            '\\' => {
+                current.push(characters.next()?);
+                quoted = true;
+            }
+            character if character.is_whitespace() => {
+                if !current.is_empty() || quoted {
+                    arguments.push(std::mem::take(&mut current));
+                    quoted = false;
+                }
+            }
+            other => current.push(other),
+        }
+    }
+    if in_double_quotes {
+        return None;
+    }
+    if !current.is_empty() || quoted {
+        arguments.push(current);
+    }
+    if arguments.is_empty() {
+        return None;
+    }
+    Some(arguments)
 }
 
 #[cfg(test)]
@@ -306,7 +683,7 @@ mod tests {
             .expect("create autostart dir");
         fs::write(
             &entry,
-            "[Desktop Entry]\nType=Application\nExec=\"/opt/wcenter\"\nX-Wcenter-Managed=true\n",
+            "[Desktop Entry]\nType=Application\nName=wcenter\nExec=\"/opt/wcenter\"\nX-Wcenter-Managed=true\n",
         )
         .expect("write managed entry");
         let executable = temp.join("wcenter");
@@ -314,6 +691,66 @@ mod tests {
         let autostart = XdgAutostart::for_test(entry, executable);
 
         assert!(autostart.status().expect("read managed state"));
+    }
+
+    #[test]
+    fn status_rejects_missing_required_keys_and_duplicate_markers() {
+        let temp = TempDir::new();
+        let entry = temp.join("autostart/wcenter.desktop");
+        fs::create_dir_all(entry.parent().expect("entry has parent"))
+            .expect("create autostart dir");
+        let executable = temp.join("wcenter");
+        fs::write(&executable, "").expect("write executable placeholder");
+        let autostart = XdgAutostart::for_test(entry.clone(), executable);
+
+        for contents in [
+            "[Desktop Entry]\nX-Wcenter-Managed=true\n",
+            "[Desktop Entry]\nType=Application\nName=wcenter\nX-Wcenter-Managed=true\n",
+            "[Desktop Entry]\nType=Application\nName=wcenter\nExec=/opt/wcenter\n",
+            "[Desktop Entry]\nType=Application\nName=wcenter\nExec=/opt/wcenter\nX-Wcenter-Managed=true\nX-Wcenter-Managed=true\n",
+            "[Desktop Entry]\nType=Application\nType=Application\nName=wcenter\nExec=/opt/wcenter\nX-Wcenter-Managed=true\n",
+            "[Desktop Entry]\nType=Application\nName=\nExec=/opt/wcenter\nX-Wcenter-Managed=true\n",
+            "[Desktop Entry]\nType=Application\nName=   \nExec=/opt/wcenter\nX-Wcenter-Managed=true\n",
+            "[Desktop Entry]\nType=Application\nName=wcenter\nName=other\nExec=/opt/wcenter\nX-Wcenter-Managed=true\n",
+            "[Desktop Entry]\nType=Desktop\nName=wcenter\nExec=/opt/wcenter\nX-Wcenter-Managed=true\n",
+            "[Desktop Entry]\nType=Application\nName=wcenter\nExec=\nX-Wcenter-Managed=true\n",
+            "[Desktop Entry]\nType=Application\nName=wcenter\nExec=relative/wcenter\nX-Wcenter-Managed=true\n",
+            "[Desktop Entry]\nType=Application\nName=wcenter\nExec='/opt/wcenter'\nX-Wcenter-Managed=true\n",
+            "[Desktop Entry]\nType=Application\nName=wcenter\nExec=\"/opt/wcenter\nX-Wcenter-Managed=true\n",
+            "[Desktop Entry]\nType=Application\nName=wcenter\nExec=/opt/wcenter\nX-Wcenter-Managed=true\ntrailing-garbage\n",
+            "[Desktop Entry]\nType=Application\nName=wcenter\nExec=/opt/wcenter\nX-Wcenter-Managed=true\n[Desktop Entry]\n",
+            "[Desktop Entry]\nType=Application\nName=wcenter\nExec=/opt/wcenter\nX-Wcenter-Managed=false\n",
+        ] {
+            fs::write(&entry, contents).expect("write invalid entry");
+            assert!(
+                !autostart.status().expect("invalid entries are unmanaged"),
+                "entry must not enable autostart:\n{contents}"
+            );
+        }
+    }
+
+    #[test]
+    fn status_ignores_unrelated_keys_but_rejects_conflicting_required_keys() {
+        let temp = TempDir::new();
+        let entry = temp.join("autostart/wcenter.desktop");
+        fs::create_dir_all(entry.parent().expect("entry has parent"))
+            .expect("create autostart dir");
+        let executable = temp.join("wcenter");
+        fs::write(&executable, "").expect("write executable placeholder");
+        let autostart = XdgAutostart::for_test(entry.clone(), executable);
+        fs::write(
+            &entry,
+            "[Desktop Entry]\nType=Application\nName=wcenter\nComment=Unrelated value\nExec=/opt/wcenter\nUnknownKey=anything\nX-Wcenter-Managed=true\n",
+        )
+        .expect("write entry with extra keys");
+        assert!(autostart.status().expect("extra keys remain valid"));
+
+        fs::write(
+            &entry,
+            "[Desktop Entry]\nType=Application\nName=wcenter\nExec=/opt/wcenter\nExec=/opt/other\nX-Wcenter-Managed=true\n",
+        )
+        .expect("write conflicting Exec key");
+        assert!(!autostart.status().expect("conflicting Exec is invalid"));
     }
 
     #[test]
@@ -380,7 +817,8 @@ mod tests {
     #[test]
     fn enable_quotes_exec_arguments_and_preserves_absolute_paths() {
         let temp = TempDir::new();
-        let executable = temp.join("Application Folder/$HOME/`winner`/back\\slash/wcenter");
+        let executable =
+            temp.join("Application Folder/$HOME/`winner`/back\\slash/\"double\"/'single'/wcenter");
         fs::create_dir_all(executable.parent().expect("executable has parent"))
             .expect("create executable directory");
         fs::write(&executable, "").expect("write executable placeholder");
@@ -390,16 +828,58 @@ mod tests {
 
         autostart.enable().expect("enable autostart");
 
-        let contents = fs::read_to_string(&entry).expect("read written entry");
-        assert!(contents.contains(&format!(
-            "Exec=\"{}\"",
-            executable
-                .to_string_lossy()
-                .replace('\\', "\\\\\\\\")
-                .replace('`', "\\\\`")
-                .replace('$', "\\\\$")
-        )));
+        let contents = fs::read(&entry).expect("read written entry");
+        let parsed = parse_managed_entry(&contents).expect("written entry is valid");
+        assert_eq!(parsed.exec, vec![executable.to_string_lossy().into_owned()]);
+        let output = std::process::Command::new("desktop-file-validate")
+            .arg(&entry)
+            .output();
+        if let Ok(output) = output {
+            assert!(
+                output.status.success(),
+                "desktop-file-validate rejected the entry (status {:?}):\n{}\n{}",
+                output.status.code(),
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+            );
+        }
         assert!(autostart.status().expect("read back enabled state"));
+    }
+
+    #[test]
+    fn enable_refuses_a_non_utf8_executable_path() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let temp = TempDir::new();
+        let executable = temp.0.join(OsString::from_vec(b"wcenter-\xff".to_vec()));
+        fs::write(&executable, "").expect("write executable placeholder");
+        make_executable(&executable);
+        let entry = temp.join("autostart/wcenter.desktop");
+        let autostart = XdgAutostart::for_test(entry.clone(), executable);
+
+        assert!(matches!(
+            autostart.enable(),
+            Err(AutostartError::ExecutableNotUtf8)
+        ));
+        assert!(!entry.exists(), "unrepresentable paths must not be written");
+    }
+
+    #[test]
+    fn enable_refuses_a_path_with_control_characters() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let temp = TempDir::new();
+        let executable = temp.0.join(OsString::from_vec(b"wcenter\nname".to_vec()));
+        fs::write(&executable, "").expect("write executable placeholder");
+        make_executable(&executable);
+        let entry = temp.join("autostart/wcenter.desktop");
+        let autostart = XdgAutostart::for_test(entry.clone(), executable);
+
+        assert!(matches!(
+            autostart.enable(),
+            Err(AutostartError::ExecutableUnrepresentable)
+        ));
+        assert!(!entry.exists());
     }
 
     #[test]
@@ -434,6 +914,43 @@ mod tests {
     }
 
     #[test]
+    fn exchange_restores_an_unmanaged_file_that_raced_the_replace() {
+        let temp = TempDir::new();
+        let parent = temp.join("autostart");
+        fs::create_dir_all(&parent).expect("create autostart dir");
+        let destination = parent.join("wcenter.desktop");
+        fs::write(
+            &destination,
+            "[Desktop Entry]\nType=Application\nName=wcenter\nExec=/opt/wcenter\nX-Wcenter-Managed=true\n",
+        )
+        .expect("write initial managed entry");
+        let temporary = unique_temporary_path(&parent);
+        fs::write(
+            &temporary,
+            "[Desktop Entry]\nType=Application\nName=wcenter\nExec=/opt/replacement\nX-Wcenter-Managed=true\n",
+        )
+        .expect("write replacement");
+
+        let raced_contents =
+            "[Desktop Entry]\nType=Application\nName=unrelated\nExec=/usr/bin/unrelated\n";
+        let raced_destination = destination.clone();
+        set_before_exchange(move || {
+            fs::write(&raced_destination, raced_contents).expect("swap in unrelated entry");
+        });
+
+        let result = replace_with_verified_exchange(&temporary, &destination);
+        assert!(matches!(
+            result,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists
+        ));
+        assert_eq!(
+            fs::read_to_string(&destination).expect("raced file remains"),
+            raced_contents
+        );
+        assert!(!temporary.exists(), "our temporary file is cleaned up");
+    }
+
+    #[test]
     fn disable_removes_only_a_managed_entry_and_is_idempotent() {
         let temp = TempDir::new();
         let executable = temp.join("wcenter");
@@ -451,6 +968,32 @@ mod tests {
     }
 
     #[test]
+    fn disable_preserves_a_file_swapped_in_before_the_quarantine_rename() {
+        let temp = TempDir::new();
+        let executable = temp.join("wcenter");
+        fs::write(&executable, "").expect("write executable placeholder");
+        make_executable(&executable);
+        let entry = temp.join("autostart/wcenter.desktop");
+        let autostart = XdgAutostart::for_test(entry.clone(), executable);
+        autostart.enable().expect("enable autostart");
+        let raced_contents =
+            "[Desktop Entry]\nType=Application\nName=unrelated\nExec=/usr/bin/unrelated\n";
+        let raced_entry = entry.clone();
+        set_before_exchange(move || {
+            fs::write(&raced_entry, raced_contents).expect("swap in unrelated entry");
+        });
+
+        assert!(matches!(
+            autostart.disable(),
+            Err(AutostartError::Unmanaged(path)) if path == entry
+        ));
+        assert_eq!(
+            fs::read_to_string(&entry).expect("raced entry remains"),
+            raced_contents
+        );
+    }
+
+    #[test]
     fn enable_restores_a_managed_entry_to_the_current_executable() {
         let temp = TempDir::new();
         let executable = temp.join("wcenter");
@@ -462,7 +1005,7 @@ mod tests {
             .expect("create autostart dir");
         fs::write(
             &entry,
-            "[Desktop Entry]\nType=Application\nExec=\"/old/wcenter\"\nX-Wcenter-Managed=true\n",
+            "[Desktop Entry]\nType=Application\nName=wcenter\nExec=\"/old/wcenter\"\nX-Wcenter-Managed=true\n",
         )
         .expect("write stale managed entry");
 
@@ -483,8 +1026,7 @@ mod tests {
         let autostart = XdgAutostart::for_test(entry.clone(), executable);
         fs::create_dir_all(entry.parent().expect("entry has parent"))
             .expect("create autostart dir");
-        let previous =
-            "[Desktop Entry]\nType=Application\nExec=\"/old/wcenter\"\nX-Wcenter-Managed=true\n";
+        let previous = "[Desktop Entry]\nType=Application\nName=wcenter\nExec=\"/old/wcenter\"\nX-Wcenter-Managed=true\n";
         fs::write(&entry, previous).expect("write previous managed entry");
 
         let parent = entry.parent().expect("entry has parent");
@@ -550,16 +1092,32 @@ mod tests {
             std::env::set_var("HOME", "/tmp/wcenter-home");
         }
         assert_eq!(
-            fixed_entry_path(),
+            fixed_entry_path().expect("fixed path from environment"),
             PathBuf::from("/tmp/wcenter-xdg-config/autostart/wcenter.desktop")
         );
         unsafe { std::env::set_var("XDG_CONFIG_HOME", "") };
         assert_eq!(
-            fixed_entry_path(),
+            fixed_entry_path().expect("fixed path from HOME fallback"),
             PathBuf::from("/tmp/wcenter-home/.config/autostart/wcenter.desktop")
         );
         restore_env("XDG_CONFIG_HOME", old_config);
         restore_env("HOME", old_home);
+    }
+
+    #[test]
+    fn fixed_path_rejects_missing_absolute_environment_roots() {
+        assert!(matches!(
+            fixed_entry_path_from(None, None),
+            Err(AutostartError::Environment(_))
+        ));
+        assert!(matches!(
+            fixed_entry_path_from(Some(OsString::new()), None),
+            Err(AutostartError::Environment(_))
+        ));
+        assert!(matches!(
+            fixed_entry_path_from(Some("relative-config".into()), None),
+            Err(AutostartError::Environment(_))
+        ));
     }
 
     fn make_executable(path: &Path) {

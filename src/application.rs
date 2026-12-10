@@ -509,7 +509,7 @@ mod tests {
                 height: 50,
             },
         });
-        let service = ApplicationService::new(fake);
+        let service = ApplicationService::new(fake, FakeAutostart::disabled());
 
         assert_eq!(service.pause(), Response::Paused);
         assert_eq!(service.pause(), Response::Paused);

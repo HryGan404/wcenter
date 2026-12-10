@@ -101,6 +101,39 @@ fn make_executable(path: &Path) {
     let _ = path;
 }
 
+fn decode_desktop_exec(contents: &str) -> Option<String> {
+    let raw = contents
+        .lines()
+        .find_map(|line| line.strip_prefix("Exec="))?;
+    let mut decoded = String::new();
+    let mut characters = raw.chars();
+    while let Some(character) = characters.next() {
+        if character == '\\' {
+            decoded.push(match characters.next()? {
+                '\\' => '\\',
+                'n' => '\n',
+                't' => '\t',
+                'r' => '\r',
+                's' => ' ',
+                _ => return None,
+            });
+        } else {
+            decoded.push(character);
+        }
+    }
+    let value = decoded.strip_prefix('"')?.strip_suffix('"')?;
+    let mut executable = String::new();
+    let mut characters = value.chars();
+    while let Some(character) = characters.next() {
+        if character == '\\' {
+            executable.push(characters.next()?);
+        } else {
+            executable.push(character);
+        }
+    }
+    Some(executable)
+}
+
 fn start_service(context: &TestContext) -> std::thread::JoinHandle<()> {
     let executable = context.executable();
     std::fs::write(&executable, "").expect("write executable placeholder");
@@ -145,7 +178,22 @@ fn autostart_cli_controls_actual_managed_file_state() {
     assert_eq!(String::from_utf8_lossy(&enable.stdout), "autostart: on\n");
     let contents = std::fs::read_to_string(context.entry()).expect("read enabled entry");
     assert!(contents.contains("X-Wcenter-Managed=true"));
-    assert!(contents.contains(&format!("Exec=\"{}\"", context.executable().display())));
+    assert_eq!(
+        decode_desktop_exec(&contents).as_deref(),
+        std::fs::canonicalize(context.executable())
+            .expect("canonicalize current executable")
+            .to_str()
+    );
+    if let Ok(validation) = Command::new("desktop-file-validate")
+        .arg(context.entry())
+        .output()
+    {
+        assert!(
+            validation.status.success(),
+            "desktop-file-validate rejected enabled entry:\n{}",
+            String::from_utf8_lossy(&validation.stderr)
+        );
+    }
 
     let after = context.run(&["autostart", "status"]);
     assert!(after.status.success());
@@ -162,7 +210,7 @@ fn autostart_cli_controls_actual_managed_file_state() {
 
     std::fs::write(
         context.entry(),
-        "[Desktop Entry]\nType=Application\nExec=\"/old/wcenter\"\nX-Wcenter-Managed=true\n",
+        "[Desktop Entry]\nType=Application\nName=wcenter\nExec=\"/old/wcenter\"\nX-Wcenter-Managed=true\n",
     )
     .expect("write managed entry");
     let disable = context.run(&["autostart", "off"]);

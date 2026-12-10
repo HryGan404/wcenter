@@ -2,7 +2,7 @@
 
 `wcenter` 是一个面向 X11 的轻量桌面工具：按一次 `Ctrl+Alt+C`，将当前活动窗口移动到其**工作区**中心，并保持窗口原有尺寸。
 
-> 当前状态：固定 Trigger 居中路径已实现。单实例控制、CLI、X11/EWMH 居中与启动失败语义可用；托盘、Autostart 和完整日志轮转仍由后续票据实现。
+> 当前状态：固定 Trigger 居中路径、单实例控制、CLI、X11/EWMH 居中、启动失败语义和桌面会话 Autostart 已实现；托盘和完整日志轮转仍由后续票据实现。
 
 ## MVP 功能
 
@@ -15,7 +15,7 @@
 - 提供暂停、恢复、状态、退出和自启控制的命令行入口。
 - 日志写入 `${XDG_STATE_HOME:-~/.local/state}/wcenter/wcenter.log`。
 
-当前实现边界：固定 Trigger、单实例、Pause/Resume/Status/Quit、X11/EWMH 居中与必需能力启动门控已完成；StatusNotifier 托盘、Autostart 文件和完整日志轮转尚未实现。
+当前实现边界：固定 Trigger、单实例、Pause/Resume/Status/Quit、X11/EWMH 居中、必需能力启动门控和 Autostart 文件已完成；StatusNotifier 托盘和完整日志轮转尚未实现。
 
 ## 首版范围
 
@@ -99,7 +99,7 @@ autostart: off
 
 ## 自启
 
-自启条目固定为 `${XDG_CONFIG_HOME:-~/.config}/autostart/wcenter.desktop`，菜单和 CLI 的状态都从该文件的实际内容读取：只有存在并且带有 `X-Wcenter-Managed=true` 标记时才算开启。固定路径上若有非 wcenter 管理的文件，程序不会覆盖或删除它。
+自启条目固定为 `${XDG_CONFIG_HOME:-~/.config}/autostart/wcenter.desktop`，菜单和 CLI 的状态都从该文件的实际内容读取：只有存在、是有效的桌面应用条目并且带有唯一一次 `X-Wcenter-Managed=true` 标记时才算开启。固定路径上若有非 wcenter 管理的文件，程序不会覆盖或删除它。
 
 启用时，`Exec=` 使用当前可执行文件的绝对路径。移动二进制后应重新切换自启，否则旧条目可能失效。程序不会安装系统级服务，也不会删除二进制时自动清理自启文件。
 
