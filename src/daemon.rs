@@ -4,8 +4,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use x11rb::connection::Connection;
+use x11rb::protocol::Event;
 
-use crate::application::ApplicationService;
+use crate::application::{ApplicationService, Request, Response};
 use crate::control::{self, Ownership};
 use crate::system::WindowSystem;
 use crate::x11::{X11Error, X11WindowSystem};
@@ -31,6 +32,14 @@ pub struct Resident {
 impl Resident {
     pub fn service(&self) -> Arc<ApplicationService<X11WindowSystem>> {
         Arc::clone(&self.service)
+    }
+
+    fn handle_trigger_event(&self, event: &Event, sink: &crate::logging::DiagnosticSink) {
+        process_trigger_event(
+            &self.service,
+            self.service.window_system().trigger_key_press(event),
+            sink,
+        );
     }
 }
 
@@ -63,6 +72,7 @@ pub fn start() -> Result<Startup, StartupError> {
 pub fn run(resident: Resident) -> Result<(), StartupError> {
     let service = resident.service();
     let connection = service.window_system().connection();
+    let sink: crate::logging::DiagnosticSink = Arc::new(crate::logging::diagnostic);
     resident
         .connection
         .register_object_path(control::OBJECT_PATH)
@@ -100,28 +110,7 @@ pub fn run(resident: Resident) -> Result<(), StartupError> {
             .poll_for_event()
             .map_err(|error| StartupError::X11(X11Error::Connection(error)))?
         {
-            if service.window_system().is_trigger_key_press(&event) {
-                match service.trigger() {
-                    Ok(crate::application::Response::Centered(Some(outcome))) => {
-                        crate::logging::diagnostic(&format!(
-                            "trigger window={} original=({}, {}, {}, {}) target=({}, {}, {}, {})",
-                            outcome.window,
-                            outcome.original.x,
-                            outcome.original.y,
-                            outcome.original.width,
-                            outcome.original.height,
-                            outcome.target.x,
-                            outcome.target.y,
-                            outcome.target.width,
-                            outcome.target.height,
-                        ));
-                    }
-                    Ok(_) => crate::logging::diagnostic("trigger skipped"),
-                    Err(error) => {
-                        crate::logging::diagnostic(&format!("trigger failed: {error}"));
-                    }
-                }
-            }
+            resident.handle_trigger_event(&event, &sink);
         }
         std::thread::sleep(Duration::from_millis(10));
     }
@@ -134,6 +123,39 @@ fn dispatch_control_message<W: WindowSystem>(
     let reply = control::process_message(service, message);
     let quit = control::request_quits(message, &reply);
     (reply, quit)
+}
+
+fn process_trigger_event<W: WindowSystem>(
+    service: &ApplicationService<W>,
+    result: Result<bool, X11Error>,
+    sink: &crate::logging::DiagnosticSink,
+) {
+    let trigger = match result {
+        Ok(trigger) => trigger,
+        Err(error) => {
+            crate::x11::log_trigger_processing_error(&error, sink);
+            return;
+        }
+    };
+    if !trigger {
+        return;
+    }
+    match service.request(Request::Trigger) {
+        Ok(Response::Centered(Some(outcome))) => sink(&format!(
+            "trigger window={} original=({}, {}, {}, {}) target=({}, {}, {}, {})",
+            outcome.window,
+            outcome.original.x,
+            outcome.original.y,
+            outcome.original.width,
+            outcome.original.height,
+            outcome.target.x,
+            outcome.target.y,
+            outcome.target.width,
+            outcome.target.height,
+        )),
+        Ok(_) => sink("trigger skipped"),
+        Err(error) => sink(&format!("trigger failed: {error}")),
+    }
 }
 
 #[cfg(test)]
@@ -220,5 +242,40 @@ mod tests {
         let (reply, quit) = dispatch_control_message(&service, &quit_call);
         assert_eq!(reply.msg_type(), dbus::MessageType::MethodReturn);
         assert!(quit);
+    }
+
+    #[test]
+    fn trigger_processing_failure_is_logged_without_stopping_the_daemon() {
+        let error = X11Error::Operation("allow-events probe failure".into());
+        let captured = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let messages = std::sync::Arc::clone(&captured);
+        let sink: crate::logging::DiagnosticSink = std::sync::Arc::new(move |message| {
+            messages
+                .lock()
+                .expect("diagnostic capture mutex poisoned")
+                .push(message.to_owned());
+        });
+
+        let service = ApplicationService::new(NoopWindowSystem);
+        process_trigger_event(&service, Err(error), &sink);
+        assert!(matches!(
+            service.request(Request::Status),
+            Ok(Response::Status { .. })
+        ));
+        let messages = captured
+            .lock()
+            .expect("diagnostic capture mutex poisoned")
+            .clone();
+        assert_eq!(messages.len(), 1);
+        assert!(messages[0].contains("trigger processing failed"));
+        assert!(messages[0].contains("allow-events probe failure"));
+    }
+
+    #[test]
+    fn successful_trigger_processing_result_is_forwarded_for_dispatch() {
+        let sink: crate::logging::DiagnosticSink = std::sync::Arc::new(|_| {});
+        let service = ApplicationService::new(NoopWindowSystem);
+        process_trigger_event(&service, Ok(false), &sink);
+        assert_eq!(service.state(), crate::application::RunState::Active);
     }
 }

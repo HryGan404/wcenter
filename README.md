@@ -106,7 +106,7 @@ autostart: off
 ## 已知限制
 
 - `Ctrl+Alt+C` 通过 X11 grab 注册。MVP 不保证焦点应用也能收到该快捷键；快捷键已被其他 X11 客户端占用时启动失败，并在标准错误与日志中报告，不会自动重试或改用其他按键。
-- 开发时会对 `ReplayKeyboard` 做隔离实验。只有确认应用恰好收到一次按键且窗口只居中一次，该能力才可作为不改变公开契约的增强；否则保留当前独占式行为。
+- `ReplayKeyboard` 隔离实验未通过：独立目标进程未收到被 grab 的 `c`，只收到 Ctrl/Alt，未满足恰好一次应用按键要求。因此保留 `AsyncKeyboard` 的独占式输入语义；详见 [ADR-0003](docs/adr/0003-keep-trigger-input-non-replaying.md)。公开契约仍不保证焦点应用收到 `Ctrl+Alt+C`。
 - 没有 frame extents 时，使用客户端绝对几何计算中心；GNOME 合成器绘制的阴影不纳入验收。
 - 单一逻辑屏幕是可靠验收范围。独立多显示器会按窗口与工作区的交集选择目标，但不能保证 GNOME 特定布局完全正确。
 - `_GTK_WORKAREAS_D<n>` 的已验证格式是 `CARDINAL[4] = x,y,w,h`；缺失或格式无效时回退到当前桌面的 `_NET_WORKAREA`。
