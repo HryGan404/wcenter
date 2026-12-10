@@ -7,6 +7,7 @@ use x11rb::connection::Connection;
 
 use crate::application::ApplicationService;
 use crate::control::{self, Ownership};
+use crate::system::WindowSystem;
 use crate::x11::{X11Error, X11WindowSystem};
 
 #[derive(Debug, thiserror::Error)]
@@ -82,13 +83,13 @@ pub fn run(resident: Resident) -> Result<(), StartupError> {
                 "control request: {}",
                 member.as_deref().unwrap_or("<unknown>")
             ));
-            let reply = control::control_call(&service, &message)?;
+            let (reply, quit) = dispatch_control_message(&service, &message);
             resident.connection.send(reply).map_err(|_| {
                 StartupError::Control(control::ControlError::Dbus(dbus::Error::new_failed(
                     "failed to send control reply",
                 )))
             })?;
-            if member.as_deref() == Some("Quit") {
+            if quit {
                 return Ok(());
             }
         }
@@ -120,5 +121,97 @@ pub fn run(resident: Resident) -> Result<(), StartupError> {
             }
         }
         std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn dispatch_control_message<W: WindowSystem>(
+    service: &ApplicationService<W>,
+    message: &dbus::Message,
+) -> (dbus::Message, bool) {
+    let reply = control::process_message(service, message);
+    let quit = control::request_quits(message, &reply);
+    (reply, quit)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::application::Rect;
+    use crate::system::{ActiveWindow, SystemError, WindowSystem};
+
+    struct NoopWindowSystem;
+
+    impl WindowSystem for NoopWindowSystem {
+        fn snapshot_active_window(&self) -> Result<Option<ActiveWindow>, SystemError> {
+            Ok(None)
+        }
+
+        fn current_work_area(&self) -> Result<Rect, SystemError> {
+            Ok(Rect {
+                x: 0,
+                y: 0,
+                width: 1,
+                height: 1,
+            })
+        }
+
+        fn move_window_keep_size(&self, _window: u32, _target: Rect) -> Result<(), SystemError> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn unknown_control_member_returns_an_error_without_quitting() {
+        let service = ApplicationService::new(NoopWindowSystem);
+        let mut call = dbus::Message::new_method_call(
+            control::SERVICE_NAME,
+            control::OBJECT_PATH,
+            control::INTERFACE,
+            "Center",
+        )
+        .expect("valid method call");
+        call.set_serial(1);
+
+        let (reply, quit) = dispatch_control_message(&service, &call);
+
+        assert_eq!(reply.msg_type(), dbus::MessageType::Error);
+        assert!(!quit);
+        let mut reply = reply;
+        let error = reply
+            .as_result()
+            .expect_err("unknown member reply is an error");
+        assert_eq!(
+            error.name(),
+            Some("org.freedesktop.DBus.Error.UnknownMethod")
+        );
+    }
+
+    #[test]
+    fn status_is_served_and_only_quit_requests_termination() {
+        let service = ApplicationService::new(NoopWindowSystem);
+        let mut status = dbus::Message::new_method_call(
+            control::SERVICE_NAME,
+            control::OBJECT_PATH,
+            control::INTERFACE,
+            "Status",
+        )
+        .expect("valid method call");
+        status.set_serial(2);
+        let (reply, quit) = dispatch_control_message(&service, &status);
+        assert_eq!(reply.msg_type(), dbus::MessageType::MethodReturn);
+        assert!(!quit);
+        assert_eq!(reply.get2::<&str, bool>(), (Some("active"), Some(false)));
+
+        let mut quit_call = dbus::Message::new_method_call(
+            control::SERVICE_NAME,
+            control::OBJECT_PATH,
+            control::INTERFACE,
+            "Quit",
+        )
+        .expect("valid method call");
+        quit_call.set_serial(3);
+        let (reply, quit) = dispatch_control_message(&service, &quit_call);
+        assert_eq!(reply.msg_type(), dbus::MessageType::MethodReturn);
+        assert!(quit);
     }
 }

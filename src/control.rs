@@ -126,6 +126,11 @@ pub fn process_message<W: WindowSystem>(
     }
 }
 
+pub fn request_quits(request: &Message, reply: &Message) -> bool {
+    request.member().is_some_and(|member| &*member == "Quit")
+        && reply.msg_type() == MessageType::MethodReturn
+}
+
 fn render_error_message(call: &Message, error: &ControlError) -> Message {
     let error_name =
         ErrorName::new("org.freedesktop.DBus.Error.Failed").expect("static D-Bus name is valid");
@@ -153,8 +158,7 @@ pub fn serve<W: WindowSystem>(
             continue;
         }
         let reply = process_message(&service, &message);
-        let quit = message.member().is_some_and(|member| &*member == "Quit")
-            && reply.msg_type() == MessageType::MethodReturn;
+        let quit = request_quits(&message, &reply);
         connection.send(reply).map_err(|_| {
             ControlError::Dbus(dbus::Error::new_failed("failed to send control reply"))
         })?;
