@@ -3,7 +3,7 @@ name = "wcenter"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.85"
-description = "Center the active X11 window with a fixed trigger"
+description = "Center the current X11 window with a fixed trigger"
 license = "MIT"
 
 [[bin]]
