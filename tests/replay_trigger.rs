@@ -21,6 +21,7 @@ use x11rb::protocol::xproto::{
     Atom, AtomEnum, ChangeWindowAttributesAux, ClientMessageEvent, ConfigureWindowAux,
     ConnectionExt as _, EventMask, InputFocus, MapState, PropMode, Window,
 };
+use x11rb::wrapper::ConnectionExt as _;
 
 const WAIT: Duration = Duration::from_secs(5);
 const TARGET_NAME: &str = "wcenter replay target";
@@ -698,6 +699,110 @@ fn two_process_probe_rejects_replay_and_forwards_no_trigger_key() {
     assert_eq!(session.target_key_release_count(), 0);
     assert_eq!(session.assert_no_trigger_keys_held(), 0);
 
+    assert!(session.run(&["quit"]).status.success());
+    assert!(daemon.wait().success());
+}
+
+#[test]
+fn real_trigger_centers_weixin_kde_override_window_without_resizing() {
+    let _serial = SERIAL
+        .get_or_init(Default::default)
+        .lock()
+        .expect("serial replay test lock");
+    let session = ReplaySession::start();
+    let root = session.x11.setup().roots[0].root;
+    session
+        .x11
+        .change_property8(
+            PropMode::REPLACE,
+            session.target,
+            AtomEnum::WM_CLASS,
+            AtomEnum::STRING,
+            b"wechat\0Wechat\0",
+        )
+        .expect("set Weixin WM_CLASS")
+        .check()
+        .expect("Weixin WM_CLASS accepted");
+    set_atom_list(
+        &session.x11,
+        session.target,
+        intern(&session.x11, "_NET_WM_WINDOW_TYPE"),
+        &[
+            intern(&session.x11, "_KDE_NET_WM_WINDOW_TYPE_OVERRIDE"),
+            intern(&session.x11, "_NET_WM_WINDOW_TYPE_NORMAL"),
+        ],
+    );
+    set_u32(
+        &session.x11,
+        session.target,
+        intern(&session.x11, "_NET_WM_ALLOWED_ACTIONS"),
+        AtomEnum::ATOM.into(),
+        &[intern(&session.x11, "_NET_WM_ACTION_MOVE")],
+    );
+    set_u32(
+        &session.x11,
+        session.target,
+        intern(&session.x11, "_NET_WM_STATE"),
+        AtomEnum::ATOM.into(),
+        &[],
+    );
+    set_u32(
+        &session.x11,
+        root,
+        intern(&session.x11, "_NET_ACTIVE_WINDOW"),
+        AtomEnum::WINDOW.into(),
+        &[session.target],
+    );
+    set_u32(
+        &session.x11,
+        root,
+        intern(&session.x11, "_NET_CLIENT_LIST"),
+        AtomEnum::WINDOW.into(),
+        &[session.target],
+    );
+    session.x11.sync().expect("publish Weixin Trigger fixture");
+    let size_before = session
+        .x11
+        .get_geometry(session.target)
+        .expect("read Weixin size before Trigger")
+        .reply()
+        .expect("Weixin size reply before Trigger");
+
+    let wm = MinimalWindowManager::start(&session.display, session.target, session.move_atom);
+    let daemon = session.spawn_start();
+    session.wait_for_control();
+    session.inject_trigger_fully_released();
+
+    assert_eq!(
+        wm.next_move(),
+        MoveRequest {
+            window: session.target,
+            x: 390,
+            y: 362,
+            width: 500,
+            height: 300,
+        }
+    );
+    let size_after = session
+        .x11
+        .get_geometry(session.target)
+        .expect("read Weixin size after Trigger")
+        .reply()
+        .expect("Weixin size reply after Trigger");
+    assert_eq!(
+        (size_after.width, size_after.height),
+        (size_before.width, size_before.height)
+    );
+    assert_eq!(
+        session
+            .x11
+            .get_window_attributes(session.target)
+            .expect("read mapped Weixin state")
+            .reply()
+            .expect("mapped Weixin state reply")
+            .map_state,
+        MapState::VIEWABLE
+    );
     assert!(session.run(&["quit"]).status.success());
     assert!(daemon.wait().success());
 }
