@@ -2,7 +2,10 @@
 
 use std::sync::{Mutex, MutexGuard};
 
-use crate::system::{MoveTarget, SystemError, WindowSystem};
+use crate::system::{
+    Eligibility, MoveTarget, SkipReason as WindowSkipReason, SystemError, WindowSystem,
+    WorkAreaCandidate, WorkAreaSnapshot,
+};
 
 /// The fixed public trigger. It is deliberately not configurable.
 pub const TRIGGER_LABEL: &str = "Ctrl+Alt+C";
@@ -20,6 +23,9 @@ pub struct TriggerOutcome {
     pub window: u32,
     pub original: Rect,
     pub target: Rect,
+    pub work_area: WorkAreaSelection,
+    pub work_area_source: crate::system::WorkAreaSource,
+    pub work_area_source_fallback: Option<crate::system::WorkAreaSourceFallback>,
 }
 
 /// A position and size in the coordinate space named by the containing type.
@@ -52,6 +58,30 @@ impl Rect {
             y: self.y + (self.height as i32 / 2),
         }
     }
+
+    pub fn intersection_area(self, other: Self) -> u128 {
+        let left = i64::from(self.x).max(i64::from(other.x));
+        let top = i64::from(self.y).max(i64::from(other.y));
+        let right = (i64::from(self.x) + i64::from(self.width))
+            .min(i64::from(other.x) + i64::from(other.width));
+        let bottom = (i64::from(self.y) + i64::from(self.height))
+            .min(i64::from(other.y) + i64::from(other.height));
+        let width = (right - left).max(0) as u128;
+        let height = (bottom - top).max(0) as u128;
+        width * height
+    }
+}
+
+impl TriggerSkip {
+    pub fn diagnostic(self) -> String {
+        match self {
+            Self::Paused => "paused".into(),
+            Self::NoActiveWindow => "no active window".into(),
+            Self::IneligibleWindow { window, reason } => {
+                format!("ineligible window={window}: {reason:?}")
+            }
+        }
+    }
 }
 
 /// Errors returned by a service request.
@@ -61,6 +91,8 @@ pub enum ServiceError {
     WindowSystem(#[from] SystemError),
     #[error("the window system reported no active window")]
     NoActiveWindow,
+    #[error("the window system reported no Work area candidates")]
+    NoWorkArea,
 }
 
 /// A request accepted by the service. Control adapters map directly onto these.
@@ -80,7 +112,30 @@ pub enum Response {
     Resumed,
     Status { state: RunState, autostart: bool },
     Centered(Option<TriggerOutcome>),
+    Skipped(TriggerSkip),
     Quit,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum TriggerSkip {
+    Paused,
+    NoActiveWindow,
+    IneligibleWindow {
+        window: u32,
+        reason: WindowSkipReason,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WorkAreaSelectionFallback {
+    ZeroIntersection,
+    Tie,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct WorkAreaSelection {
+    pub candidate: WorkAreaCandidate,
+    pub fallback: Option<WorkAreaSelectionFallback>,
 }
 
 /// The service is the only owner of active/paused state and Trigger policy.
@@ -129,23 +184,22 @@ where
     /// here, on every press, and never during service construction.
     pub fn trigger(&self) -> Result<Response, ServiceError> {
         if self.state() == RunState::Paused {
-            return Ok(Response::Centered(None));
+            return Ok(Response::Skipped(TriggerSkip::Paused));
         }
 
         let snapshot = self.window_system.snapshot_active_window()?;
         let Some(snapshot) = snapshot else {
-            return Ok(Response::Centered(None));
+            return Ok(Response::Skipped(TriggerSkip::NoActiveWindow));
         };
-        if !snapshot.eligible {
-            return Ok(Response::Centered(None));
+        if let Eligibility::Ineligible(reason) = snapshot.eligibility {
+            return Ok(Response::Skipped(TriggerSkip::IneligibleWindow {
+                window: snapshot.window,
+                reason,
+            }));
         }
-        let work_area = match self
-            .window_system
-            .work_area_containing(snapshot.outer_geometry)
-        {
-            Some(work_area) => work_area,
-            None => self.window_system.current_work_area()?,
-        };
+        let work_areas = self.window_system.work_areas()?;
+        let selection = select_work_area(&work_areas, snapshot.outer_geometry)?;
+        let work_area = selection.candidate.rect;
         let target = center(work_area, snapshot.outer_geometry);
         let move_target = MoveTarget {
             outer_x: target.x,
@@ -159,6 +213,9 @@ where
             window: snapshot.window,
             original: snapshot.outer_geometry,
             target,
+            work_area: selection,
+            work_area_source: work_areas.source,
+            work_area_source_fallback: work_areas.source_fallback,
         })))
     }
 
@@ -171,6 +228,60 @@ where
             Request::Quit => Ok(Response::Quit),
         }
     }
+}
+
+pub fn select_work_area(
+    snapshot: &WorkAreaSnapshot,
+    outer: Rect,
+) -> Result<WorkAreaSelection, ServiceError> {
+    let mut by_intersection = snapshot
+        .candidates
+        .iter()
+        .copied()
+        .map(|candidate| (candidate, candidate.rect.intersection_area(outer)))
+        .collect::<Vec<_>>();
+    by_intersection.sort_by_key(|(candidate, _)| candidate.index);
+    let Some((_, maximum)) = by_intersection
+        .iter()
+        .max_by_key(|(_, intersection)| *intersection)
+    else {
+        return Err(ServiceError::NoWorkArea);
+    };
+    if *maximum > 0 {
+        let leaders = by_intersection
+            .iter()
+            .filter(|(_, intersection)| intersection == maximum)
+            .map(|(candidate, _)| *candidate)
+            .collect::<Vec<_>>();
+        if leaders.len() == 1 {
+            return Ok(WorkAreaSelection {
+                candidate: leaders[0],
+                fallback: None,
+            });
+        }
+        if let Some(primary) = snapshot.primary_index.and_then(|index| {
+            leaders
+                .iter()
+                .find(|candidate| candidate.index == index)
+                .copied()
+        }) {
+            return Ok(WorkAreaSelection {
+                candidate: primary,
+                fallback: Some(WorkAreaSelectionFallback::Tie),
+            });
+        }
+        return Ok(WorkAreaSelection {
+            candidate: leaders[0],
+            fallback: Some(WorkAreaSelectionFallback::Tie),
+        });
+    }
+
+    Ok(WorkAreaSelection {
+        candidate: snapshot
+            .stable_candidate()
+            .ok_or(ServiceError::NoWorkArea)?,
+        fallback: Some(WorkAreaSelectionFallback::ZeroIntersection),
+    })
 }
 
 fn state_lock(state: &Mutex<RunState>) -> MutexGuard<'_, RunState> {
@@ -204,7 +315,7 @@ mod tests {
 
     struct FakeWindowSystem {
         snapshot: Option<ActiveWindow>,
-        work_area: Option<Rect>,
+        work_areas: Vec<Rect>,
         work_area_error: bool,
         snapshots: RefCell<u32>,
         moves: RefCell<Vec<(u32, MoveTarget)>>,
@@ -214,7 +325,7 @@ mod tests {
         fn new(snapshot: ActiveWindow) -> Self {
             Self {
                 snapshot: Some(snapshot),
-                work_area: None,
+                work_areas: Vec::new(),
                 work_area_error: false,
                 snapshots: RefCell::new(0),
                 moves: RefCell::new(Vec::new()),
@@ -225,19 +336,38 @@ mod tests {
     impl WindowSystem for FakeWindowSystem {
         fn snapshot_active_window(&self) -> Result<Option<ActiveWindow>, SystemError> {
             *self.snapshots.borrow_mut() += 1;
-            Ok(self.snapshot)
+            Ok(self.snapshot.clone())
         }
 
-        fn current_work_area(&self) -> Result<Rect, SystemError> {
+        fn work_areas(&self) -> Result<WorkAreaSnapshot, SystemError> {
             if self.work_area_error {
                 return Err(SystemError::X11("current work area unavailable".into()));
             }
-            Ok(self.work_area.unwrap_or(Rect {
-                x: 0,
-                y: 0,
-                width: 100,
-                height: 100,
-            }))
+            let candidates = self
+                .work_areas
+                .iter()
+                .copied()
+                .enumerate()
+                .map(|(index, rect)| WorkAreaCandidate { index, rect })
+                .collect::<Vec<_>>();
+            Ok(WorkAreaSnapshot {
+                candidates: if candidates.is_empty() {
+                    vec![WorkAreaCandidate {
+                        index: 0,
+                        rect: Rect {
+                            x: 0,
+                            y: 0,
+                            width: 100,
+                            height: 100,
+                        },
+                    }]
+                } else {
+                    candidates
+                },
+                primary_index: None,
+                source: crate::system::WorkAreaSource::NetCurrentDesktop,
+                source_fallback: None,
+            })
         }
 
         fn move_window_keep_size(
@@ -255,7 +385,7 @@ mod tests {
         let fake = FakeWindowSystem {
             snapshot: Some(ActiveWindow {
                 window: 42,
-                eligible: true,
+                eligibility: Eligibility::Eligible,
                 client_geometry: Rect {
                     x: 20,
                     y: 40,
@@ -269,12 +399,12 @@ mod tests {
                     height: 355,
                 },
             }),
-            work_area: Some(Rect {
+            work_areas: vec![Rect {
                 x: 0,
                 y: 0,
                 width: 1000,
                 height: 800,
-            }),
+            }],
             work_area_error: false,
             snapshots: RefCell::new(0),
             moves: RefCell::new(Vec::new()),
@@ -299,6 +429,20 @@ mod tests {
                     width: 520,
                     height: 355,
                 },
+                work_area: WorkAreaSelection {
+                    candidate: WorkAreaCandidate {
+                        index: 0,
+                        rect: Rect {
+                            x: 0,
+                            y: 0,
+                            width: 1000,
+                            height: 800,
+                        },
+                    },
+                    fallback: None,
+                },
+                work_area_source: crate::system::WorkAreaSource::NetCurrentDesktop,
+                work_area_source_fallback: None,
             }))
         );
         assert_eq!(*service.window_system.snapshots.borrow(), 1);
@@ -320,7 +464,7 @@ mod tests {
     fn every_active_trigger_takes_a_fresh_active_window_snapshot() {
         let fake = FakeWindowSystem::new(ActiveWindow {
             window: 42,
-            eligible: true,
+            eligibility: Eligibility::Eligible,
             client_geometry: Rect {
                 x: 10,
                 y: 20,
@@ -369,7 +513,7 @@ mod tests {
     fn paused_trigger_does_not_take_a_snapshot_or_move_a_window() {
         let fake = FakeWindowSystem::new(ActiveWindow {
             window: 42,
-            eligible: true,
+            eligibility: Eligibility::Eligible,
             client_geometry: Rect {
                 x: 10,
                 y: 20,
@@ -388,7 +532,7 @@ mod tests {
 
         assert_eq!(
             service.trigger().expect("paused trigger is ignored"),
-            Response::Centered(None)
+            Response::Skipped(TriggerSkip::Paused)
         );
         assert_eq!(*service.window_system.snapshots.borrow(), 0);
         assert!(service.window_system.moves.borrow().is_empty());
@@ -399,7 +543,7 @@ mod tests {
         let fake = FakeWindowSystem {
             snapshot: Some(ActiveWindow {
                 window: 42,
-                eligible: true,
+                eligibility: Eligibility::Eligible,
                 client_geometry: Rect {
                     x: 10,
                     y: 20,
@@ -413,7 +557,7 @@ mod tests {
                     height: 50,
                 },
             }),
-            work_area: None,
+            work_areas: Vec::new(),
             work_area_error: true,
             snapshots: RefCell::new(0),
             moves: RefCell::new(Vec::new()),
@@ -435,7 +579,7 @@ mod tests {
     fn ineligible_window_is_skipped_without_moving() {
         let fake = FakeWindowSystem::new(ActiveWindow {
             window: 42,
-            eligible: false,
+            eligibility: Eligibility::Ineligible(WindowSkipReason::Hidden),
             client_geometry: Rect {
                 x: 10,
                 y: 20,
@@ -453,7 +597,10 @@ mod tests {
 
         assert_eq!(
             service.trigger().expect("ineligible trigger is ignored"),
-            Response::Centered(None)
+            Response::Skipped(TriggerSkip::IneligibleWindow {
+                window: 42,
+                reason: WindowSkipReason::Hidden,
+            })
         );
         assert_eq!(*service.window_system.snapshots.borrow(), 1);
         assert!(service.window_system.moves.borrow().is_empty());
@@ -509,5 +656,330 @@ mod tests {
                 height: 300,
             }
         );
+    }
+
+    #[test]
+    fn centering_floors_negative_odd_offsets_toward_the_work_area_origin() {
+        assert_eq!(
+            center(
+                Rect {
+                    x: -1_600,
+                    y: -200,
+                    width: 1_600,
+                    height: 900,
+                },
+                Rect {
+                    x: 0,
+                    y: 0,
+                    width: 801,
+                    height: 601,
+                },
+            ),
+            Rect {
+                x: -1_201,
+                y: -51,
+                width: 801,
+                height: 601,
+            }
+        );
+    }
+
+    #[test]
+    fn trigger_centers_in_the_work_area_with_the_largest_intersection() {
+        let fake = FakeWindowSystem {
+            snapshot: Some(ActiveWindow {
+                window: 42,
+                eligibility: Eligibility::Eligible,
+                client_geometry: Rect {
+                    x: 1_050,
+                    y: 200,
+                    width: 300,
+                    height: 200,
+                },
+                outer_geometry: Rect {
+                    x: 1_040,
+                    y: 180,
+                    width: 320,
+                    height: 240,
+                },
+            }),
+            work_areas: vec![
+                Rect {
+                    x: 0,
+                    y: 0,
+                    width: 1_000,
+                    height: 800,
+                },
+                Rect {
+                    x: 1_000,
+                    y: 0,
+                    width: 800,
+                    height: 800,
+                },
+            ],
+            work_area_error: false,
+            snapshots: RefCell::new(0),
+            moves: RefCell::new(Vec::new()),
+        };
+        let service = ApplicationService::new(fake);
+
+        assert_eq!(
+            service.trigger().expect("trigger succeeds"),
+            Response::Centered(Some(TriggerOutcome {
+                window: 42,
+                original: Rect {
+                    x: 1_040,
+                    y: 180,
+                    width: 320,
+                    height: 240,
+                },
+                target: Rect {
+                    x: 1_240,
+                    y: 280,
+                    width: 320,
+                    height: 240,
+                },
+                work_area: WorkAreaSelection {
+                    candidate: WorkAreaCandidate {
+                        index: 1,
+                        rect: Rect {
+                            x: 1_000,
+                            y: 0,
+                            width: 800,
+                            height: 800,
+                        },
+                    },
+                    fallback: None,
+                },
+                work_area_source: crate::system::WorkAreaSource::NetCurrentDesktop,
+                work_area_source_fallback: None,
+            }))
+        );
+    }
+
+    #[test]
+    fn tied_work_areas_use_a_logged_stable_fallback() {
+        let snapshot = WorkAreaSnapshot {
+            candidates: vec![
+                WorkAreaCandidate {
+                    index: 0,
+                    rect: Rect {
+                        x: 0,
+                        y: 0,
+                        width: 1_000,
+                        height: 800,
+                    },
+                },
+                WorkAreaCandidate {
+                    index: 1,
+                    rect: Rect {
+                        x: 1_000,
+                        y: 0,
+                        width: 1_000,
+                        height: 800,
+                    },
+                },
+            ],
+            primary_index: None,
+            source: crate::system::WorkAreaSource::GtkPerDesktop,
+            source_fallback: None,
+        };
+        let outer = Rect {
+            x: 900,
+            y: 100,
+            width: 200,
+            height: 200,
+        };
+
+        assert_eq!(
+            select_work_area(&snapshot, outer).expect("tie is selectable"),
+            WorkAreaSelection {
+                candidate: snapshot.candidates[0],
+                fallback: Some(WorkAreaSelectionFallback::Tie),
+            }
+        );
+    }
+
+    #[test]
+    fn zero_intersection_is_diagnostic_and_prefers_the_primary_work_area() {
+        let snapshot = WorkAreaSnapshot {
+            candidates: vec![
+                WorkAreaCandidate {
+                    index: 2,
+                    rect: Rect {
+                        x: -2_000,
+                        y: 0,
+                        width: 1_000,
+                        height: 800,
+                    },
+                },
+                WorkAreaCandidate {
+                    index: 5,
+                    rect: Rect {
+                        x: 1_000,
+                        y: 0,
+                        width: 1_000,
+                        height: 800,
+                    },
+                },
+            ],
+            primary_index: Some(5),
+            source: crate::system::WorkAreaSource::GtkPerDesktop,
+            source_fallback: None,
+        };
+        let outer = Rect {
+            x: 300,
+            y: 100,
+            width: 200,
+            height: 200,
+        };
+
+        assert_eq!(
+            select_work_area(&snapshot, outer).expect("zero intersection falls back"),
+            WorkAreaSelection {
+                candidate: snapshot.candidates[1],
+                fallback: Some(WorkAreaSelectionFallback::ZeroIntersection),
+            }
+        );
+    }
+
+    #[test]
+    fn fallback_uses_the_lowest_candidate_index_not_input_vector_order() {
+        let snapshot = WorkAreaSnapshot {
+            candidates: vec![
+                WorkAreaCandidate {
+                    index: 7,
+                    rect: Rect {
+                        x: 100,
+                        y: 0,
+                        width: 100,
+                        height: 100,
+                    },
+                },
+                WorkAreaCandidate {
+                    index: 2,
+                    rect: Rect {
+                        x: 300,
+                        y: 0,
+                        width: 100,
+                        height: 100,
+                    },
+                },
+            ],
+            primary_index: None,
+            source: crate::system::WorkAreaSource::GtkPerDesktop,
+            source_fallback: None,
+        };
+
+        assert_eq!(
+            select_work_area(
+                &snapshot,
+                Rect {
+                    x: 1_000,
+                    y: 1_000,
+                    width: 10,
+                    height: 10,
+                },
+            )
+            .expect("zero intersection falls back"),
+            WorkAreaSelection {
+                candidate: snapshot.candidates[1],
+                fallback: Some(WorkAreaSelectionFallback::ZeroIntersection),
+            }
+        );
+    }
+
+    #[test]
+    fn paused_and_no_active_window_triggers_are_diagnostic_skips() {
+        struct NoActive;
+        impl WindowSystem for NoActive {
+            fn snapshot_active_window(&self) -> Result<Option<ActiveWindow>, SystemError> {
+                Ok(None)
+            }
+
+            fn work_areas(&self) -> Result<WorkAreaSnapshot, SystemError> {
+                Ok(WorkAreaSnapshot {
+                    candidates: vec![],
+                    primary_index: None,
+                    source: crate::system::WorkAreaSource::NetCurrentDesktop,
+                    source_fallback: None,
+                })
+            }
+
+            fn move_window_keep_size(
+                &self,
+                _window: u32,
+                _target: MoveTarget,
+            ) -> Result<(), SystemError> {
+                panic!("skipped Trigger must not move a window");
+            }
+        }
+
+        let service = ApplicationService::new(NoActive);
+        service.pause();
+        assert_eq!(
+            service.trigger().expect("paused Trigger is skipped"),
+            Response::Skipped(TriggerSkip::Paused)
+        );
+        service.resume();
+        assert_eq!(
+            service.trigger().expect("no active window is skipped"),
+            Response::Skipped(TriggerSkip::NoActiveWindow)
+        );
+    }
+
+    #[test]
+    fn each_ineligible_window_reports_an_observable_skip_reason() {
+        let reasons = [
+            WindowSkipReason::SelfWindow,
+            WindowSkipReason::NotInClientList,
+            WindowSkipReason::NotMapped,
+            WindowSkipReason::Hidden,
+            WindowSkipReason::Maximized,
+            WindowSkipReason::Fullscreen,
+            WindowSkipReason::Dialog,
+            WindowSkipReason::Desktop,
+            WindowSkipReason::Dock,
+            WindowSkipReason::Toolbar,
+            WindowSkipReason::Menu,
+            WindowSkipReason::Utility,
+            WindowSkipReason::Splash,
+            WindowSkipReason::DropdownMenu,
+            WindowSkipReason::PopupMenu,
+            WindowSkipReason::Tooltip,
+            WindowSkipReason::Notification,
+            WindowSkipReason::Combo,
+            WindowSkipReason::Dnd,
+            WindowSkipReason::NonNormalType,
+            WindowSkipReason::MoveNotAllowed,
+        ];
+        for reason in reasons {
+            let service = ApplicationService::new(FakeWindowSystem::new(ActiveWindow {
+                window: 42,
+                eligibility: Eligibility::Ineligible(reason),
+                client_geometry: Rect {
+                    x: 10,
+                    y: 20,
+                    width: 100,
+                    height: 50,
+                },
+                outer_geometry: Rect {
+                    x: 10,
+                    y: 20,
+                    width: 100,
+                    height: 50,
+                },
+            }));
+            assert_eq!(
+                service.trigger().expect("ineligible Trigger is skipped"),
+                Response::Skipped(TriggerSkip::IneligibleWindow { window: 42, reason })
+            );
+            assert!(service.window_system.moves.borrow().is_empty());
+            assert!(
+                TriggerSkip::IneligibleWindow { window: 42, reason }
+                    .diagnostic()
+                    .contains(&format!("{reason:?}"))
+            );
+        }
     }
 }

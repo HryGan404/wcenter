@@ -2,12 +2,84 @@
 
 use crate::application::Rect;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ActiveWindow {
     pub window: u32,
-    pub eligible: bool,
+    pub eligibility: Eligibility,
     pub client_geometry: Rect,
     pub outer_geometry: Rect,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Eligibility {
+    Eligible,
+    Ineligible(SkipReason),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SkipReason {
+    SelfWindow,
+    NotInClientList,
+    NotMapped,
+    Hidden,
+    Maximized,
+    Fullscreen,
+    Dialog,
+    Desktop,
+    Dock,
+    Toolbar,
+    Menu,
+    Utility,
+    Splash,
+    DropdownMenu,
+    PopupMenu,
+    Tooltip,
+    Notification,
+    Combo,
+    Dnd,
+    NonNormalType,
+    MoveNotAllowed,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct WorkAreaCandidate {
+    pub index: usize,
+    pub rect: Rect,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WorkAreaSource {
+    GtkPerDesktop,
+    NetCurrentDesktop,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WorkAreaSourceFallback {
+    GtkMissing,
+    GtkMalformed,
+    GtkUnavailable,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct WorkAreaSnapshot {
+    pub candidates: Vec<WorkAreaCandidate>,
+    pub primary_index: Option<usize>,
+    pub source: WorkAreaSource,
+    pub source_fallback: Option<WorkAreaSourceFallback>,
+}
+
+impl WorkAreaSnapshot {
+    pub fn stable_candidate(&self) -> Option<WorkAreaCandidate> {
+        let mut sorted = self.candidates.to_vec();
+        sorted.sort_by_key(|candidate| candidate.index);
+        let primary = self.primary_index.and_then(|index| {
+            sorted
+                .iter()
+                .copied()
+                .find(|candidate| candidate.index == index)
+        });
+        primary.or_else(|| sorted.first().copied())
+    }
 }
 
 /// A move expressed in the two coordinate domains required by EWMH.
@@ -29,9 +101,6 @@ pub enum SystemError {
 /// own active/paused state or centering policy.
 pub trait WindowSystem {
     fn snapshot_active_window(&self) -> Result<Option<ActiveWindow>, SystemError>;
-    fn current_work_area(&self) -> Result<Rect, SystemError>;
-    fn work_area_containing(&self, _outer: Rect) -> Option<Rect> {
-        None
-    }
+    fn work_areas(&self) -> Result<WorkAreaSnapshot, SystemError>;
     fn move_window_keep_size(&self, window: u32, target: MoveTarget) -> Result<(), SystemError>;
 }

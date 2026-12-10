@@ -94,7 +94,7 @@ pub fn render_response(call: &Message, response: Response) -> Message {
         Response::Status { state, autostart } => call
             .method_return()
             .append2(run_state_label(state), autostart),
-        Response::Centered(_) => call.method_return(),
+        Response::Centered(_) | Response::Skipped(_) => call.method_return(),
     }
 }
 
@@ -181,7 +181,9 @@ pub fn call_control(member: &str) -> Result<Message, ControlError> {
 mod tests {
     use super::*;
     use crate::application::Rect;
-    use crate::system::{ActiveWindow, MoveTarget, SystemError};
+    use crate::system::{
+        ActiveWindow, MoveTarget, SystemError, WorkAreaCandidate, WorkAreaSnapshot, WorkAreaSource,
+    };
     use dbus::ffidisp::RequestNameReply;
     use std::io::{BufRead, BufReader};
     use std::process::{Command, Stdio};
@@ -195,12 +197,20 @@ mod tests {
             Err(SystemError::X11("unexpected Trigger".into()))
         }
 
-        fn current_work_area(&self) -> Result<Rect, SystemError> {
-            Ok(Rect {
-                x: 0,
-                y: 0,
-                width: 1,
-                height: 1,
+        fn work_areas(&self) -> Result<WorkAreaSnapshot, SystemError> {
+            Ok(WorkAreaSnapshot {
+                candidates: vec![WorkAreaCandidate {
+                    index: 0,
+                    rect: Rect {
+                        x: 0,
+                        y: 0,
+                        width: 1,
+                        height: 1,
+                    },
+                }],
+                primary_index: None,
+                source: WorkAreaSource::NetCurrentDesktop,
+                source_fallback: None,
             })
         }
 

@@ -112,8 +112,25 @@ pub fn run(resident: Resident) -> Result<(), StartupError> {
                             outcome.target.width,
                             outcome.target.height,
                         ));
+                        crate::logging::diagnostic(&format!(
+                            "trigger work_area={} rect=({}, {}, {}, {}) source={:?} source_fallback={:?} selection_fallback={:?}",
+                            outcome.work_area.candidate.index,
+                            outcome.work_area.candidate.rect.x,
+                            outcome.work_area.candidate.rect.y,
+                            outcome.work_area.candidate.rect.width,
+                            outcome.work_area.candidate.rect.height,
+                            outcome.work_area_source,
+                            outcome.work_area_source_fallback,
+                            outcome.work_area.fallback,
+                        ));
                     }
-                    Ok(_) => crate::logging::diagnostic("trigger skipped"),
+                    Ok(crate::application::Response::Skipped(reason)) => {
+                        crate::logging::diagnostic(&format!(
+                            "trigger skipped: {}",
+                            reason.diagnostic()
+                        ));
+                    }
+                    Ok(_) => {}
                     Err(error) => {
                         crate::logging::diagnostic(&format!("trigger failed: {error}"));
                     }
@@ -137,7 +154,10 @@ fn dispatch_control_message<W: WindowSystem>(
 mod tests {
     use super::*;
     use crate::application::Rect;
-    use crate::system::{ActiveWindow, MoveTarget, SystemError, WindowSystem};
+    use crate::system::{
+        ActiveWindow, MoveTarget, SystemError, WindowSystem, WorkAreaCandidate, WorkAreaSnapshot,
+        WorkAreaSource,
+    };
 
     struct NoopWindowSystem;
 
@@ -146,12 +166,20 @@ mod tests {
             Ok(None)
         }
 
-        fn current_work_area(&self) -> Result<Rect, SystemError> {
-            Ok(Rect {
-                x: 0,
-                y: 0,
-                width: 1,
-                height: 1,
+        fn work_areas(&self) -> Result<WorkAreaSnapshot, SystemError> {
+            Ok(WorkAreaSnapshot {
+                candidates: vec![WorkAreaCandidate {
+                    index: 0,
+                    rect: Rect {
+                        x: 0,
+                        y: 0,
+                        width: 1,
+                        height: 1,
+                    },
+                }],
+                primary_index: None,
+                source: WorkAreaSource::NetCurrentDesktop,
+                source_fallback: None,
             })
         }
 
