@@ -36,6 +36,9 @@ impl Resident {
 
 impl Drop for Resident {
     fn drop(&mut self) {
+        // A replacement may acquire the name immediately. Make its Trigger
+        // available before another process can decide it is safe to start.
+        self.service.window_system().ungrab_trigger();
         control::release_singleton_name(&self.connection);
     }
 }
