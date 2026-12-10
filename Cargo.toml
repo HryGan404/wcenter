@@ -1,0 +1,25 @@
+[package]
+name = "wcenter"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "Center the current X11 window with a fixed trigger"
+license = "MIT"
+
+[[bin]]
+name = "wcenter"
+path = "src/main.rs"
+
+[lib]
+name = "wcenter"
+path = "src/lib.rs"
+
+[dependencies]
+dbus = "0.9"
+libc = "0.2"
+thiserror = "2"
+x11rb = { version = "0.13", features = ["randr"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+appindicator3 = "0.3"
+gtk = "0.18"

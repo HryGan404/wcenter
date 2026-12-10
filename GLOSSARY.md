@@ -1,6 +1,6 @@
 # Wcenter
 
-Wcenter is an X11 desktop utility that centers the currently active window without resizing it.
+Wcenter is an X11 desktop utility that centers the Current window without resizing it.
 
 ## Language
 
@@ -9,7 +9,7 @@ Moving the **Current window** without resizing it so that its outer frame is cen
 _Avoid_: Maximizing, filling, resizing to center
 
 **Current window**:
-The **Eligible window** reported as active when the **Trigger** occurs.
+The top-level client reported by `_NET_ACTIVE_WINDOW` when the **Trigger** occurs.
 _Avoid_: Last focused window, most recently used window
 
 **Eligible window**:
