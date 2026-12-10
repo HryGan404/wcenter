@@ -12,7 +12,7 @@ use x11rb::protocol::xproto::{
 use x11rb::rust_connection::RustConnection;
 
 use crate::application::Rect;
-use crate::system::{ActiveWindow, SystemError, WindowSystem};
+use crate::system::{ActiveWindow, MoveTarget, SystemError, WindowSystem};
 
 const NET_ACTIVE_WINDOW: &str = "_NET_ACTIVE_WINDOW";
 const NET_WORKAREA: &str = "_NET_WORKAREA";
@@ -47,6 +47,8 @@ pub enum X11Error {
     Connection(#[from] x11rb::errors::ConnectionError),
     #[error("required EWMH support is missing: {0}")]
     MissingCapability(&'static str),
+    #[error("required EWMH property is invalid: {0}")]
+    InvalidCapability(&'static str),
     #[error("failed to register Ctrl+Alt+C (the shortcut may already be in use)")]
     TriggerConflict,
     #[error("X11 operation failed: {0}")]
@@ -193,6 +195,21 @@ impl X11WindowSystem {
         self.read_property_u32_as(window, property, AtomEnum::ANY.into())
     }
 
+    fn read_optional_property_u32(
+        &self,
+        window: Window,
+        property: Atom,
+    ) -> Result<Vec<u32>, X11Error> {
+        let reply = self
+            .connection
+            .get_property(false, window, property, AtomEnum::ANY, 0, u32::MAX)?
+            .reply()?;
+        if reply.type_ == AtomEnum::NONE.into() {
+            return Ok(Vec::new());
+        }
+        decode_property_u32(&reply, AtomEnum::ANY.into())
+    }
+
     fn read_property_u32_as(
         &self,
         window: Window,
@@ -206,9 +223,37 @@ impl X11WindowSystem {
         decode_property_u32(&reply, expected_type)
     }
 
+    fn read_nonempty_property_u32_as(
+        &self,
+        window: Window,
+        property: Atom,
+        expected_type: Atom,
+    ) -> Result<Vec<u32>, X11Error> {
+        let reply = self
+            .connection
+            .get_property(false, window, property, AtomEnum::ANY, 0, u32::MAX)?
+            .reply()?;
+        if reply.type_ == AtomEnum::NONE.into() {
+            return Err(X11Error::Operation("X11 property is missing".into()));
+        }
+        decode_property_u32(&reply, expected_type)
+    }
+
+    fn read_gtk_work_area(&self, desktop: u32) -> Result<Option<Vec<u32>>, X11Error> {
+        let atom = intern(&self.connection, &gtk_workarea_property_name(desktop))?;
+        let reply = self
+            .connection
+            .get_property(false, self.root, atom, AtomEnum::CARDINAL, 0, u32::MAX)?
+            .reply()?;
+        if reply.type_ == AtomEnum::NONE.into() {
+            return Ok(None);
+        }
+        decode_property_u32(&reply, AtomEnum::CARDINAL.into()).map(Some)
+    }
+
     fn active_window_id(&self) -> Result<Option<Window>, X11Error> {
         let id = self
-            .read_property_u32(self.root, self.atoms.active_window)?
+            .read_optional_property_u32(self.root, self.atoms.active_window)?
             .first()
             .copied()
             .unwrap_or(0);
@@ -232,13 +277,13 @@ impl X11WindowSystem {
 
     fn has_atom(&self, window: Window, property: Atom, required: Atom) -> Result<bool, X11Error> {
         Ok(self
-            .read_property_u32(window, property)?
+            .read_optional_property_u32(window, property)?
             .contains(&required))
     }
 
     fn is_window_transient(&self, window: Window) -> Result<bool, X11Error> {
         Ok(self
-            .read_property_u32(window, self.atoms.transient_for)?
+            .read_optional_property_u32(window, self.atoms.transient_for)?
             .first()
             .copied()
             .is_some_and(|transient_for| transient_for != 0))
@@ -259,9 +304,9 @@ impl X11WindowSystem {
     }
 
     fn outer_geometry(&self, window: Window, client: Rect) -> Result<Rect, X11Error> {
-        let mut extents = self.read_property_u32(window, self.atoms.net_frame_extents)?;
+        let mut extents = self.read_optional_property_u32(window, self.atoms.net_frame_extents)?;
         if extents.len() != 4 {
-            extents = self.read_property_u32(window, self.atoms.gtk_frame_extents)?;
+            extents = self.read_optional_property_u32(window, self.atoms.gtk_frame_extents)?;
         }
         if extents.len() != 4 {
             return Ok(client);
@@ -288,7 +333,7 @@ impl X11WindowSystem {
         if self.has_atom(window, self.atoms.state, self.atoms.hidden)? {
             return Ok(false);
         }
-        let states = self.read_property_u32(window, self.atoms.state)?;
+        let states = self.read_optional_property_u32(window, self.atoms.state)?;
         if has_prohibited_state(
             &states,
             self.atoms.maximized_horz,
@@ -297,7 +342,7 @@ impl X11WindowSystem {
         ) {
             return Ok(false);
         }
-        let types = self.read_property_u32(window, self.atoms.window_type)?;
+        let types = self.read_optional_property_u32(window, self.atoms.window_type)?;
         let types = effective_window_types(
             &types,
             managed,
@@ -321,11 +366,12 @@ impl WindowSystem for X11WindowSystem {
         };
         let eligible = self.eligible(window)?;
         let client = self.client_geometry(window)?;
-        let geometry = self.outer_geometry(window, client)?;
+        let outer = self.outer_geometry(window, client)?;
         Ok(Some(ActiveWindow {
             window,
             eligible,
-            geometry,
+            client_geometry: client,
+            outer_geometry: outer,
         }))
     }
 
@@ -334,7 +380,7 @@ impl WindowSystem for X11WindowSystem {
             .map_err(SystemError::from)
     }
 
-    fn move_window_keep_size(&self, window: Window, target: Rect) -> Result<(), SystemError> {
+    fn move_window_keep_size(&self, window: Window, target: MoveTarget) -> Result<(), SystemError> {
         let event = move_resize_event(window, self.atoms.move_resize_window, target);
         self.connection
             .send_event(
@@ -352,12 +398,12 @@ impl WindowSystem for X11WindowSystem {
 
 impl X11WindowSystem {
     fn work_area_for_current_desktop(&self) -> Result<Rect, X11Error> {
-        let desktop_values = self.read_property_u32_as(
+        let desktop_values = self.read_nonempty_property_u32_as(
             self.root,
             self.atoms.current_desktop,
             AtomEnum::CARDINAL.into(),
         )?;
-        let desktop_count_values = self.read_property_u32_as(
+        let desktop_count_values = self.read_nonempty_property_u32_as(
             self.root,
             self.atoms.number_of_desktops,
             AtomEnum::CARDINAL.into(),
@@ -368,9 +414,11 @@ impl X11WindowSystem {
 
         // The probe established _GTK_WORKAREAS_D<n>: CARDINAL[4] x,y,w,h.
         // Do not parse the bare _GTK_WORKAREAS property or infer another layout.
-        let gtk_values = gtk_work_area_values(&self.connection, self.root, desktop);
-        let gtk_property_exists = gtk_values.is_ok();
-        let gtk_values = gtk_values.unwrap_or_default();
+        let gtk_values = self.read_gtk_work_area(desktop);
+        let (gtk_property_exists, gtk_values) = match gtk_values {
+            Ok(Some(values)) => (true, values),
+            Ok(None) | Err(_) => (false, Vec::new()),
+        };
         let valid_gtk_area = parse_work_area(&gtk_values);
         match choose_work_area_source(&gtk_values, gtk_property_exists && valid_gtk_area.is_some())
         {
@@ -378,8 +426,11 @@ impl X11WindowSystem {
             WorkAreaSource::Net => {}
         }
 
-        let values =
-            self.read_property_u32_as(self.root, self.atoms.workarea, AtomEnum::CARDINAL.into())?;
+        let values = self.read_nonempty_property_u32_as(
+            self.root,
+            self.atoms.workarea,
+            AtomEnum::CARDINAL.into(),
+        )?;
         net_work_area(&values, desktop).map_err(X11Error::Operation)
     }
 }
@@ -411,14 +462,12 @@ impl Atoms {
 
     fn verify_mandatory(&self, connection: &RustConnection, root: Window) -> Result<(), X11Error> {
         let supported_atom = intern(connection, "_NET_SUPPORTED")?;
-        let supported = connection
+        let reply = connection
             .get_property(false, root, supported_atom, AtomEnum::ATOM, 0, u32::MAX)?
             .reply()?;
-        let supported: HashSet<u32> = supported
-            .value
-            .chunks_exact(4)
-            .map(|bytes| u32::from_ne_bytes(bytes.try_into().expect("four-byte chunk")))
-            .collect();
+        let supported = decode_property_u32(&reply, AtomEnum::ATOM.into())
+            .map_err(|_| X11Error::InvalidCapability("_NET_SUPPORTED"))?;
+        let supported: HashSet<u32> = supported.into_iter().collect();
         for (atom, name) in [
             (self.active_window, NET_ACTIVE_WINDOW),
             (self.workarea, NET_WORKAREA),
@@ -428,8 +477,52 @@ impl Atoms {
                 return Err(X11Error::MissingCapability(name));
             }
         }
+
+        let active_reply = connection
+            .get_property(
+                false,
+                root,
+                self.active_window,
+                AtomEnum::WINDOW,
+                0,
+                u32::MAX,
+            )?
+            .reply()?;
+        validate_required_property(
+            &active_reply,
+            AtomEnum::WINDOW.into(),
+            NET_ACTIVE_WINDOW,
+            |values| values.len() == 1,
+        )?;
+
+        let workarea_reply = connection
+            .get_property(false, root, self.workarea, AtomEnum::CARDINAL, 0, u32::MAX)?
+            .reply()?;
+        validate_required_property(
+            &workarea_reply,
+            AtomEnum::CARDINAL.into(),
+            NET_WORKAREA,
+            |values| values.len() >= 4 && values.len() % 4 == 0,
+        )?;
         Ok(())
     }
+}
+
+fn validate_required_property(
+    reply: &x11rb::protocol::xproto::GetPropertyReply,
+    expected_type: Atom,
+    name: &'static str,
+    valid_length: impl FnOnce(&[u32]) -> bool,
+) -> Result<(), X11Error> {
+    if reply.type_ == AtomEnum::NONE.into() {
+        return Err(X11Error::MissingCapability(name));
+    }
+    let values =
+        decode_property_u32(reply, expected_type).map_err(|_| X11Error::InvalidCapability(name))?;
+    if !valid_length(&values) {
+        return Err(X11Error::InvalidCapability(name));
+    }
+    Ok(())
 }
 
 fn intern(connection: &RustConnection, name: &str) -> Result<Atom, X11Error> {
@@ -486,25 +579,25 @@ fn gtk_workarea_property_name(desktop: u32) -> String {
     format!("_GTK_WORKAREAS_D{desktop}")
 }
 
-fn gtk_work_area_values(
-    connection: &RustConnection,
-    root: Window,
-    desktop: u32,
-) -> Result<Vec<u32>, X11Error> {
-    let atom = intern(connection, &gtk_workarea_property_name(desktop))?;
-    if atom == 0 {
-        return Ok(Vec::new());
-    }
-    let reply = connection
-        .get_property(false, root, atom, AtomEnum::CARDINAL, 0, u32::MAX)?
-        .reply()?;
-    decode_property_u32(&reply, AtomEnum::CARDINAL.into())
-}
-
 fn decode_property_u32(
     reply: &x11rb::protocol::xproto::GetPropertyReply,
     expected_type: Atom,
 ) -> Result<Vec<u32>, X11Error> {
+    validate_property_u32(reply, expected_type)?;
+    Ok(reply
+        .value
+        .chunks_exact(4)
+        .map(|bytes| u32::from_ne_bytes(bytes.try_into().expect("four-byte chunk")))
+        .collect())
+}
+
+fn validate_property_u32(
+    reply: &x11rb::protocol::xproto::GetPropertyReply,
+    expected_type: Atom,
+) -> Result<(), X11Error> {
+    if reply.type_ == AtomEnum::NONE.into() {
+        return Err(X11Error::Operation("X11 property is missing".into()));
+    }
     let any_type = AtomEnum::ANY.into();
     let accepted_type = if expected_type == any_type {
         [AtomEnum::WINDOW, AtomEnum::ATOM, AtomEnum::CARDINAL]
@@ -514,19 +607,25 @@ fn decode_property_u32(
     } else {
         reply.type_ == expected_type
     };
-    if reply.bytes_after != 0
-        || !accepted_type
-        || reply.format != 32
-        || reply.value_len != (reply.value.len() / 4) as u32
-        || reply.value.len() % 4 != 0
-    {
-        return Ok(Vec::new());
+    if !accepted_type {
+        return Err(X11Error::Operation(
+            "X11 property has an unexpected type".into(),
+        ));
     }
-    Ok(reply
-        .value
-        .chunks_exact(4)
-        .map(|bytes| u32::from_ne_bytes(bytes.try_into().expect("four-byte chunk")))
-        .collect())
+    if reply.format != 32 {
+        return Err(X11Error::Operation(
+            "X11 property has an unexpected format".into(),
+        ));
+    }
+    if reply.bytes_after != 0 {
+        return Err(X11Error::Operation("X11 property has trailing data".into()));
+    }
+    if reply.value_len != (reply.value.len() / 4) as u32 || reply.value.len() % 4 != 0 {
+        return Err(X11Error::Operation(
+            "X11 property has an invalid length".into(),
+        ));
+    }
+    Ok(())
 }
 
 fn has_prohibited_state(
@@ -612,17 +711,17 @@ fn move_resize_flags() -> u32 {
     (0b1111u32 << 8) | gravity
 }
 
-fn move_resize_event(window: Window, atom: Atom, target: Rect) -> ClientMessageEvent {
+fn move_resize_event(window: Window, atom: Atom, target: MoveTarget) -> ClientMessageEvent {
     ClientMessageEvent::new(
         32,
         window,
         atom,
         ClientMessageData::from([
             move_resize_flags(),
-            target.x as u32,
-            target.y as u32,
-            target.width,
-            target.height,
+            target.outer_x as u32,
+            target.outer_y as u32,
+            target.client_width,
+            target.client_height,
         ]),
     )
 }
@@ -729,9 +828,8 @@ mod tests {
         ];
         for reply in replies {
             assert!(
-                decode_property_u32(&reply, cardinal)
-                    .expect("metadata is handled as unavailable")
-                    .is_empty()
+                decode_property_u32(&reply, cardinal).is_err(),
+                "invalid property metadata must be rejected"
             );
         }
     }
@@ -759,9 +857,8 @@ mod tests {
         ];
         for reply in replies {
             assert!(
-                decode_property_u32(&reply, any)
-                    .expect("invalid property is unavailable")
-                    .is_empty()
+                decode_property_u32(&reply, any).is_err(),
+                "invalid property metadata must be rejected"
             );
         }
     }
@@ -770,10 +867,79 @@ mod tests {
     fn any_type_u32_properties_reject_unexpected_32_bit_types() {
         let reply = property_reply(AtomEnum::STRING.into(), 32, 0, 1, vec![0; 4]);
         assert!(
-            decode_property_u32(&reply, AtomEnum::ANY.into())
-                .expect("unexpected property type is unavailable")
-                .is_empty()
+            decode_property_u32(&reply, AtomEnum::ANY.into()).is_err(),
+            "unexpected property type must be rejected"
         );
+    }
+
+    #[test]
+    fn required_supported_atoms_must_have_atom_32_metadata_and_no_truncation() {
+        let atom = AtomEnum::ATOM.into();
+        let replies = [
+            property_reply(AtomEnum::NONE.into(), 0, 0, 0, Vec::new()),
+            property_reply(AtomEnum::CARDINAL.into(), 32, 0, 4, vec![0; 16]),
+            property_reply(atom, 8, 0, 4, vec![0; 4]),
+            property_reply(atom, 32, 1, 4, vec![0; 16]),
+            property_reply(atom, 32, 0, 4, vec![0; 8]),
+        ];
+        for reply in replies {
+            assert!(
+                validate_property_u32(&reply, atom).is_err(),
+                "invalid _NET_SUPPORTED must fail startup"
+            );
+        }
+    }
+
+    #[test]
+    fn required_root_properties_distinguish_missing_wrong_type_format_and_truncation() {
+        let missing = property_reply(AtomEnum::NONE.into(), 0, 0, 0, Vec::new());
+        let wrong_type = property_reply(AtomEnum::STRING.into(), 32, 0, 1, vec![0; 4]);
+        let wrong_format = property_reply(AtomEnum::WINDOW.into(), 8, 0, 1, vec![0; 1]);
+        let truncated = property_reply(AtomEnum::WINDOW.into(), 32, 4, 1, vec![0; 4]);
+
+        assert!(matches!(
+            validate_required_property(
+                &missing,
+                AtomEnum::WINDOW.into(),
+                NET_ACTIVE_WINDOW,
+                |values| values.len() == 1,
+            ),
+            Err(X11Error::MissingCapability(NET_ACTIVE_WINDOW))
+        ));
+        for reply in [wrong_type, wrong_format, truncated] {
+            assert!(matches!(
+                validate_required_property(
+                    &reply,
+                    AtomEnum::WINDOW.into(),
+                    NET_ACTIVE_WINDOW,
+                    |values| values.len() == 1,
+                ),
+                Err(X11Error::InvalidCapability(NET_ACTIVE_WINDOW))
+            ));
+        }
+    }
+
+    #[test]
+    fn required_workarea_has_at_least_one_complete_rectangle() {
+        let cardinal = AtomEnum::CARDINAL.into();
+        let valid = property_reply(cardinal, 32, 0, 4, u32_values_bytes(&[1, 2, 3, 4]));
+        assert!(
+            validate_required_property(&valid, cardinal, NET_WORKAREA, |values| {
+                values.len() >= 4 && values.len() % 4 == 0
+            })
+            .is_ok()
+        );
+
+        let too_short = property_reply(cardinal, 32, 0, 3, vec![0; 12]);
+        let partial_rectangle = property_reply(cardinal, 32, 0, 5, vec![0; 20]);
+        for reply in [too_short, partial_rectangle] {
+            assert!(matches!(
+                validate_required_property(&reply, cardinal, NET_WORKAREA, |values| {
+                    values.len() >= 4 && values.len() % 4 == 0
+                }),
+                Err(X11Error::InvalidCapability(NET_WORKAREA))
+            ));
+        }
     }
 
     #[test]
@@ -851,7 +1017,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires an isolated Xvfb display through WCENTER_TEST_DISPLAY"]
+    #[ignore = "mutates X11 root properties; run serially on isolated Xvfb"]
     fn isolated_x11_workarea_validation_and_transient_dialog_classification() {
         let display = std::env::var("WCENTER_TEST_DISPLAY")
             .expect("set WCENTER_TEST_DISPLAY to an isolated Xvfb display");
@@ -875,6 +1041,14 @@ mod tests {
             .expect("set supported atoms")
             .check()
             .expect("supported atoms accepted");
+        set_property32(
+            &connection,
+            root,
+            atoms.active_window,
+            AtomEnum::WINDOW.into(),
+            &[0],
+        );
+        set_cardinal(&connection, root, atoms.workarea, &[0, 0, 1, 1]);
         atoms
             .verify_mandatory(&connection, root)
             .expect("mandatory atoms accepted");
@@ -914,6 +1088,20 @@ mod tests {
             &[10, 20, 1800, 1000, 30, 40, 1700, 900],
         );
         assert_eq!(
+            read_property(&system.connection, system.root, system.atoms.workarea),
+            vec![10, 20, 1800, 1000, 30, 40, 1700, 900,]
+        );
+        let raw = system
+            .read_nonempty_property_u32_as(
+                system.root,
+                system.atoms.workarea,
+                AtomEnum::CARDINAL.into(),
+            )
+            .expect("raw work area decodes");
+        assert_eq!(raw, vec![10, 20, 1800, 1000, 30, 40, 1700, 900]);
+        let gtk = system.read_gtk_work_area(1);
+        assert!(matches!(gtk, Ok(None)));
+        assert_eq!(
             system
                 .work_area_for_current_desktop()
                 .expect("desktop 1 work area"),
@@ -924,6 +1112,33 @@ mod tests {
                 height: 900,
             }
         );
+
+        set_cardinal(
+            &system.connection,
+            system.root,
+            intern(&system.connection, "_GTK_WORKAREAS_D1").expect("intern GTK work area"),
+            &[30, 40, 1700, 900],
+        );
+        assert_eq!(
+            system
+                .work_area_for_current_desktop()
+                .expect("desktop 1 GTK work area"),
+            Rect {
+                x: 30,
+                y: 40,
+                width: 1700,
+                height: 900,
+            }
+        );
+        system
+            .connection
+            .delete_property(
+                system.root,
+                intern(&system.connection, "_GTK_WORKAREAS_D1").expect("intern GTK work area"),
+            )
+            .expect("delete GTK work area")
+            .check()
+            .expect("GTK work area deleted");
 
         set_cardinal(
             &system.connection,
@@ -962,7 +1177,95 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires an isolated Xvfb display through WCENTER_TEST_DISPLAY"]
+    #[ignore = "mutates X11 root properties; run serially on isolated Xvfb"]
+    fn isolated_x11_startup_capabilities_reject_invalid_root_properties() {
+        let display = std::env::var("WCENTER_TEST_DISPLAY")
+            .expect("set WCENTER_TEST_DISPLAY to an isolated Xvfb display");
+        let (connection, screen_number) =
+            x11rb::connect(Some(&display)).expect("connect to isolated Xvfb");
+        let root = connection.setup().roots[screen_number].root;
+        let atoms = Atoms::intern(&connection).expect("intern EWMH atoms");
+        let supported = intern(&connection, "_NET_SUPPORTED").expect("intern supported");
+        set_property32(
+            &connection,
+            root,
+            supported,
+            AtomEnum::ATOM.into(),
+            &[
+                atoms.active_window,
+                atoms.workarea,
+                atoms.move_resize_window,
+            ],
+        );
+        set_property32(
+            &connection,
+            root,
+            atoms.active_window,
+            AtomEnum::WINDOW.into(),
+            &[0],
+        );
+        set_cardinal(&connection, root, atoms.workarea, &[0, 0, 1920, 1080]);
+        atoms
+            .verify_mandatory(&connection, root)
+            .expect("missing, zero, and malformed dynamic values remain ready");
+
+        for (property, type_, values) in [
+            (supported, AtomEnum::CARDINAL.into(), vec![0]),
+            (atoms.active_window, AtomEnum::STRING.into(), vec![0]),
+            (atoms.workarea, AtomEnum::WINDOW.into(), vec![0]),
+        ] {
+            set_property32(&connection, root, property, type_, &values);
+            assert!(
+                atoms.verify_mandatory(&connection, root).is_err(),
+                "wrong type must fail readiness"
+            );
+        }
+
+        set_cardinal(&connection, root, atoms.workarea, &[0, 0, 1920, 1080, 1, 2]);
+        assert!(
+            atoms.verify_mandatory(&connection, root).is_err(),
+            "partial Work area rectangle must fail readiness"
+        );
+
+        set_property32(
+            &connection,
+            root,
+            supported,
+            AtomEnum::ATOM.into(),
+            &[
+                atoms.active_window,
+                atoms.workarea,
+                atoms.move_resize_window,
+            ],
+        );
+        set_cardinal(&connection, root, atoms.workarea, &[0, 0, 1920, 1080]);
+        let active_window = make_window(&connection, root);
+        set_property32(
+            &connection,
+            root,
+            atoms.active_window,
+            AtomEnum::WINDOW.into(),
+            &[active_window],
+        );
+        connection
+            .delete_property(root, atoms.workarea)
+            .expect("delete work area")
+            .check()
+            .expect("delete property accepted");
+        assert!(matches!(
+            atoms.verify_mandatory(&connection, root),
+            Err(X11Error::MissingCapability(NET_WORKAREA))
+        ));
+
+        connection
+            .destroy_window(active_window)
+            .expect("destroy active window")
+            .check()
+            .expect("active window destroyed");
+    }
+
+    #[test]
+    #[ignore = "mutates X11 root properties; run serially on isolated Xvfb"]
     fn isolated_x11_snapshot_reads_window_atom_and_cardinal_properties() {
         let display = std::env::var("WCENTER_TEST_DISPLAY")
             .expect("set WCENTER_TEST_DISPLAY to an isolated Xvfb display");
@@ -1027,9 +1330,7 @@ mod tests {
                 .reply()
                 .expect("property reply");
             assert!(
-                decode_property_u32(&reply, AtomEnum::ANY.into())
-                    .expect("unset property is unavailable")
-                    .is_empty(),
+                reply.type_ == AtomEnum::NONE.into(),
                 "a property set on another window must not appear on this window"
             );
         }
@@ -1062,6 +1363,13 @@ mod tests {
             value_len,
             value,
         }
+    }
+
+    fn u32_values_bytes(values: &[u32]) -> Vec<u8> {
+        values
+            .iter()
+            .flat_map(|value| value.to_ne_bytes())
+            .collect()
     }
 
     fn set_cardinal(connection: &RustConnection, window: Window, property: Atom, values: &[u32]) {
@@ -1100,6 +1408,9 @@ mod tests {
             .expect("read property")
             .reply()
             .expect("property reply");
+        if reply.type_ == AtomEnum::NONE.into() {
+            return Vec::new();
+        }
         decode_property_u32(&reply, reply.type_).expect("decode property")
     }
 
@@ -1135,11 +1446,11 @@ mod tests {
         let event = move_resize_event(
             0x1234_5678,
             0x9abc_def0,
-            Rect {
-                x: -73,
-                y: 41,
-                width: 640,
-                height: 480,
+            MoveTarget {
+                outer_x: -73,
+                outer_y: 41,
+                client_width: 500,
+                client_height: 300,
             },
         );
 
@@ -1148,7 +1459,7 @@ mod tests {
         assert_eq!(event.type_, 0x9abc_def0);
         assert_eq!(
             event.data.as_data32(),
-            [0x0f0a, (-73_i32) as u32, 41, 640, 480,]
+            [0x0f0a, (-73_i32) as u32, 41, 500, 300,]
         );
     }
 

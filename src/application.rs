@@ -2,7 +2,7 @@
 
 use std::sync::{Mutex, MutexGuard};
 
-use crate::system::{SystemError, WindowSystem};
+use crate::system::{MoveTarget, SystemError, WindowSystem};
 
 /// The fixed public trigger. It is deliberately not configurable.
 pub const TRIGGER_LABEL: &str = "Ctrl+Alt+C";
@@ -139,16 +139,25 @@ where
         if !snapshot.eligible {
             return Ok(Response::Centered(None));
         }
-        let work_area = match self.window_system.work_area_containing(snapshot.geometry) {
+        let work_area = match self
+            .window_system
+            .work_area_containing(snapshot.outer_geometry)
+        {
             Some(work_area) => work_area,
             None => self.window_system.current_work_area()?,
         };
-        let target = center(work_area, snapshot.geometry);
+        let target = center(work_area, snapshot.outer_geometry);
+        let move_target = MoveTarget {
+            outer_x: target.x,
+            outer_y: target.y,
+            client_width: snapshot.client_geometry.width,
+            client_height: snapshot.client_geometry.height,
+        };
         self.window_system
-            .move_window_keep_size(snapshot.window, target)?;
+            .move_window_keep_size(snapshot.window, move_target)?;
         Ok(Response::Centered(Some(TriggerOutcome {
             window: snapshot.window,
-            original: snapshot.geometry,
+            original: snapshot.outer_geometry,
             target,
         })))
     }
@@ -190,7 +199,7 @@ fn floor_half(value: i64) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::system::{ActiveWindow, SystemError};
+    use crate::system::{ActiveWindow, MoveTarget, SystemError};
     use std::cell::RefCell;
 
     struct FakeWindowSystem {
@@ -198,7 +207,7 @@ mod tests {
         work_area: Option<Rect>,
         work_area_error: bool,
         snapshots: RefCell<u32>,
-        moves: RefCell<Vec<(u32, Rect)>>,
+        moves: RefCell<Vec<(u32, MoveTarget)>>,
     }
 
     impl FakeWindowSystem {
@@ -231,30 +240,40 @@ mod tests {
             }))
         }
 
-        fn move_window_keep_size(&self, window: u32, target: Rect) -> Result<(), SystemError> {
+        fn move_window_keep_size(
+            &self,
+            window: u32,
+            target: MoveTarget,
+        ) -> Result<(), SystemError> {
             self.moves.borrow_mut().push((window, target));
             Ok(())
         }
     }
 
     #[test]
-    fn trigger_centers_the_snapshot_window_without_resizing_it() {
+    fn trigger_centers_outer_frame_and_keeps_original_client_size() {
         let fake = FakeWindowSystem {
             snapshot: Some(ActiveWindow {
                 window: 42,
                 eligible: true,
-                geometry: Rect {
+                client_geometry: Rect {
+                    x: 20,
+                    y: 40,
+                    width: 500,
+                    height: 300,
+                },
+                outer_geometry: Rect {
                     x: 10,
-                    y: 20,
-                    width: 100,
-                    height: 50,
+                    y: 3,
+                    width: 520,
+                    height: 355,
                 },
             }),
             work_area: Some(Rect {
                 x: 0,
                 y: 0,
-                width: 100,
-                height: 100,
+                width: 1000,
+                height: 800,
             }),
             work_area_error: false,
             snapshots: RefCell::new(0),
@@ -270,15 +289,15 @@ mod tests {
                 window: 42,
                 original: Rect {
                     x: 10,
-                    y: 20,
-                    width: 100,
-                    height: 50,
+                    y: 3,
+                    width: 520,
+                    height: 355,
                 },
                 target: Rect {
-                    x: 0,
-                    y: 25,
-                    width: 100,
-                    height: 50,
+                    x: 240,
+                    y: 222,
+                    width: 520,
+                    height: 355,
                 },
             }))
         );
@@ -287,11 +306,11 @@ mod tests {
             *service.window_system.moves.borrow(),
             vec![(
                 42,
-                Rect {
-                    x: 0,
-                    y: 25,
-                    width: 100,
-                    height: 50,
+                MoveTarget {
+                    outer_x: 240,
+                    outer_y: 222,
+                    client_width: 500,
+                    client_height: 300,
                 }
             )]
         );
@@ -302,7 +321,13 @@ mod tests {
         let fake = FakeWindowSystem::new(ActiveWindow {
             window: 42,
             eligible: true,
-            geometry: Rect {
+            client_geometry: Rect {
+                x: 10,
+                y: 20,
+                width: 100,
+                height: 50,
+            },
+            outer_geometry: Rect {
                 x: 10,
                 y: 20,
                 width: 100,
@@ -320,20 +345,20 @@ mod tests {
             vec![
                 (
                     42,
-                    Rect {
-                        x: 0,
-                        y: 25,
-                        width: 100,
-                        height: 50,
+                    MoveTarget {
+                        outer_x: 0,
+                        outer_y: 25,
+                        client_width: 100,
+                        client_height: 50,
                     }
                 ),
                 (
                     42,
-                    Rect {
-                        x: 0,
-                        y: 25,
-                        width: 100,
-                        height: 50,
+                    MoveTarget {
+                        outer_x: 0,
+                        outer_y: 25,
+                        client_width: 100,
+                        client_height: 50,
                     }
                 ),
             ]
@@ -345,7 +370,13 @@ mod tests {
         let fake = FakeWindowSystem::new(ActiveWindow {
             window: 42,
             eligible: true,
-            geometry: Rect {
+            client_geometry: Rect {
+                x: 10,
+                y: 20,
+                width: 100,
+                height: 50,
+            },
+            outer_geometry: Rect {
                 x: 10,
                 y: 20,
                 width: 100,
@@ -369,7 +400,13 @@ mod tests {
             snapshot: Some(ActiveWindow {
                 window: 42,
                 eligible: true,
-                geometry: Rect {
+                client_geometry: Rect {
+                    x: 10,
+                    y: 20,
+                    width: 100,
+                    height: 50,
+                },
+                outer_geometry: Rect {
                     x: 10,
                     y: 20,
                     width: 100,
@@ -399,7 +436,13 @@ mod tests {
         let fake = FakeWindowSystem::new(ActiveWindow {
             window: 42,
             eligible: false,
-            geometry: Rect {
+            client_geometry: Rect {
+                x: 10,
+                y: 20,
+                width: 100,
+                height: 50,
+            },
+            outer_geometry: Rect {
                 x: 10,
                 y: 20,
                 width: 100,

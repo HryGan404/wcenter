@@ -137,7 +137,7 @@ fn dispatch_control_message<W: WindowSystem>(
 mod tests {
     use super::*;
     use crate::application::Rect;
-    use crate::system::{ActiveWindow, SystemError, WindowSystem};
+    use crate::system::{ActiveWindow, MoveTarget, SystemError, WindowSystem};
 
     struct NoopWindowSystem;
 
@@ -155,7 +155,11 @@ mod tests {
             })
         }
 
-        fn move_window_keep_size(&self, _window: u32, _target: Rect) -> Result<(), SystemError> {
+        fn move_window_keep_size(
+            &self,
+            _window: u32,
+            _target: MoveTarget,
+        ) -> Result<(), SystemError> {
             Ok(())
         }
     }

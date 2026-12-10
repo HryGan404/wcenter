@@ -181,7 +181,7 @@ pub fn call_control(member: &str) -> Result<Message, ControlError> {
 mod tests {
     use super::*;
     use crate::application::Rect;
-    use crate::system::{ActiveWindow, SystemError};
+    use crate::system::{ActiveWindow, MoveTarget, SystemError};
     use dbus::ffidisp::RequestNameReply;
     use std::io::{BufRead, BufReader};
     use std::process::{Command, Stdio};
@@ -204,7 +204,11 @@ mod tests {
             })
         }
 
-        fn move_window_keep_size(&self, _window: u32, _target: Rect) -> Result<(), SystemError> {
+        fn move_window_keep_size(
+            &self,
+            _window: u32,
+            _target: MoveTarget,
+        ) -> Result<(), SystemError> {
             Err(SystemError::X11("unexpected move".into()))
         }
     }
