@@ -182,17 +182,40 @@ pub fn serve<W: WindowSystem>(
 }
 
 pub fn call_control(member: &str) -> Result<Message, ControlError> {
+    call_control_on_bus(SERVICE_NAME, OBJECT_PATH, INTERFACE, member, &[] as &[u8])
+}
+
+pub fn call_control_on_bus<A>(
+    destination: &str,
+    path: &str,
+    interface: &str,
+    member: &str,
+    args: &[A],
+) -> Result<Message, ControlError>
+where
+    A: dbus::arg::RefArg,
+{
     let connection = Connection::new_session()?;
-    let message = control_request_message(member)?;
+    let message = control_request_message(destination, path, interface, member, args)?;
     connection
         .send_with_reply_and_block(message, std::time::Duration::from_secs(5))
         .map_err(Into::into)
 }
 
-fn control_request_message(member: &str) -> Result<Message, ControlError> {
-    let mut message = Message::new_method_call(SERVICE_NAME, OBJECT_PATH, INTERFACE, member)
+fn control_request_message<A>(
+    destination: &str,
+    path: &str,
+    interface: &str,
+    member: &str,
+    args: &[A],
+) -> Result<Message, ControlError>
+where
+    A: dbus::arg::RefArg,
+{
+    let mut message = Message::new_method_call(destination, path, interface, member)
         .map_err(|error| ControlError::Dbus(dbus::Error::new_failed(&error)))?;
     message.set_auto_start(false);
+    message = message.append_ref(args);
     Ok(message)
 }
 
@@ -309,7 +332,9 @@ mod tests {
 
     #[test]
     fn control_calls_never_allow_the_bus_to_start_an_instance() {
-        let message = control_request_message("Status").expect("valid control request");
+        let message =
+            control_request_message(SERVICE_NAME, OBJECT_PATH, INTERFACE, "Status", &[] as &[u8])
+                .expect("valid control request");
 
         assert!(!message.get_auto_start());
     }

@@ -50,6 +50,8 @@ struct TestSession {
     state_home: PathBuf,
     config_home: PathBuf,
     x11: x11rb::rust_connection::RustConnection,
+    watcher_thread: Option<std::thread::JoinHandle<()>>,
+    registrations_path: PathBuf,
 }
 
 impl TestSession {
@@ -116,6 +118,12 @@ impl TestSession {
             state_home,
             config_home,
             x11,
+            watcher_thread: None,
+            registrations_path: std::env::temp_dir().join(format!(
+                "wcenter-registrations-{}-{}",
+                std::process::id(),
+                display_number
+            )),
         };
         session.set_root_properties();
         std::thread::sleep(Duration::from_millis(100));
@@ -127,6 +135,7 @@ impl TestSession {
         command
             .env("DBUS_SESSION_BUS_ADDRESS", &self.bus_address)
             .env("DISPLAY", &self.display)
+            .env("GDK_BACKEND", "x11")
             .env("XDG_STATE_HOME", &self.state_home)
             .env("XDG_CONFIG_HOME", &self.config_home)
             .env("HOME", self.config_home.join("home"))
@@ -143,6 +152,10 @@ impl TestSession {
             .expect("run wcenter")
     }
 
+    fn managed_autostart_path(&self) -> PathBuf {
+        self.config_home.join("autostart/wcenter.desktop")
+    }
+
     fn spawn_start(&self) -> ChildGuard {
         let stderr = std::fs::File::create(&self.stderr_path).expect("create fixture stderr");
         ChildGuard::new(
@@ -151,6 +164,70 @@ impl TestSession {
                 .spawn()
                 .expect("spawn wcenter"),
         )
+    }
+
+    fn with_status_notifier_host(mut self) -> Self {
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let address = self.bus_address.clone();
+        let registrations_path = self.registrations_path.clone();
+        let thread = std::thread::spawn(move || {
+            let connection = dbus::ffidisp::Connection::open_private(&address)
+                .expect("watcher opens private bus");
+            connection.register().expect("watcher registers");
+            assert_eq!(
+                connection
+                    .register_name("org.kde.StatusNotifierWatcher", 4)
+                    .expect("watcher requests name"),
+                dbus::ffidisp::RequestNameReply::PrimaryOwner
+            );
+            connection
+                .register_object_path("/StatusNotifierWatcher")
+                .expect("watcher object path");
+            ready_tx.send(()).expect("watcher ready");
+            for item in connection.iter(100) {
+                let dbus::ffidisp::ConnectionItem::MethodCall(message) = item else {
+                    continue;
+                };
+                let reply = match message.member().as_deref() {
+                    Some("Get") => {
+                        let (_, property) = message.get2::<String, String>();
+                        match property.as_deref() {
+                            Some("IsStatusNotifierHostRegistered") => {
+                                message.method_return().append1(dbus::arg::Variant(true))
+                            }
+                            _ => message
+                                .method_return()
+                                .append1(dbus::arg::Variant(Vec::<String>::new())),
+                        }
+                    }
+                    Some("RegisterStatusNotifierItem") => {
+                        let item = message.get1::<String>().unwrap_or_default();
+                        let mut file = std::fs::OpenOptions::new()
+                            .create(true)
+                            .append(true)
+                            .open(&registrations_path)
+                            .expect("open registration log");
+                        use std::io::Write;
+                        writeln!(file, "{item}").expect("record registration");
+                        message.method_return()
+                    }
+                    Some("RegisterStatusNotifierHost") => message.method_return(),
+                    _ => message.method_return(),
+                };
+                connection.send(reply).expect("send watcher reply");
+            }
+        });
+        ready_rx.recv_timeout(WAIT).expect("watcher ready");
+        self.watcher_thread = Some(thread);
+        self
+    }
+
+    fn read_registrations(&self) -> Vec<String> {
+        std::fs::read_to_string(&self.registrations_path)
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect()
     }
 
     fn spawn_start_without_home(&self) -> ChildGuard {
@@ -189,7 +266,27 @@ impl TestSession {
         );
     }
 
+    fn wait_for_stderr_requires(&self, expected: &str) {
+        let deadline = Instant::now() + WAIT;
+        while Instant::now() < deadline {
+            if std::fs::read_to_string(&self.stderr_path)
+                .is_ok_and(|stderr| stderr.contains(expected))
+            {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        panic!(
+            "wcenter did not log {expected:?}:\n{}",
+            std::fs::read_to_string(&self.stderr_path).unwrap_or_default()
+        );
+    }
+
     fn name_is_owned(&self) -> bool {
+        self.name_owned(SERVICE_NAME)
+    }
+
+    fn name_owned(&self, name: &str) -> bool {
         let connection = Connection::new_address(&self.bus_address).expect("connect test client");
         let message = Message::new_method_call(
             "org.freedesktop.DBus",
@@ -198,7 +295,7 @@ impl TestSession {
             "NameHasOwner",
         )
         .expect("build NameHasOwner")
-        .append1(SERVICE_NAME);
+        .append1(name);
         connection
             .send_with_reply_and_block(message, Duration::from_secs(1))
             .ok()
@@ -371,12 +468,16 @@ impl TestSession {
 
 impl Drop for TestSession {
     fn drop(&mut self) {
-        let _ = self.xvfb.kill();
-        let _ = self.xvfb.wait();
         let _ = self.bus.kill();
         let _ = self.bus.wait();
+        if let Some(thread) = self.watcher_thread.take() {
+            let _ = thread.join();
+        }
+        let _ = self.xvfb.kill();
+        let _ = self.xvfb.wait();
         let _ = std::fs::remove_dir_all(&self.state_home);
         let _ = std::fs::remove_dir_all(&self.config_home);
+        remove_file_if_exists(&self.registrations_path);
         remove_file_if_exists(&self.stderr_path);
     }
 }
@@ -511,6 +612,98 @@ fn real_binary_controls_without_an_instance_fail_without_starting_core() {
     }
 
     assert!(!session.name_is_owned());
+}
+
+#[test]
+fn missing_tray_host_warns_and_leaves_control_available() {
+    let _serial = SERIAL
+        .get_or_init(Default::default)
+        .lock()
+        .expect("serial test lock");
+    let session = TestSession::start();
+    let resident = session.spawn_start();
+
+    session.wait_for_stderr_requires(
+        "warning: StatusNotifier host is unavailable; continuing without tray",
+    );
+    session.wait_for_control();
+    assert_running_status(&session.run(&["status"]), "active");
+    assert_success(&session.run(&["pause"]));
+    assert_success(&session.run(&["quit"]));
+
+    let mut resident = resident;
+    assert!(resident.wait().success());
+}
+
+#[test]
+fn tray_registers_with_a_status_notifier_host() {
+    let _serial = SERIAL
+        .get_or_init(Default::default)
+        .lock()
+        .expect("serial test lock");
+    let session = TestSession::start().with_status_notifier_host();
+    let resident = session.spawn_start();
+    session.wait_for_control();
+
+    let deadline = Instant::now() + WAIT;
+    while Instant::now() < deadline && std::fs::read_to_string(&session.registrations_path).is_err()
+    {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let registrations = session.read_registrations();
+    assert!(
+        registrations
+            .iter()
+            .any(|item| item.starts_with("/org/ayatana")),
+        "tray did not register a StatusNotifierItem: {registrations:?}\n{}",
+        std::fs::read_to_string(&session.stderr_path).unwrap_or_default()
+    );
+    assert_success(&session.run(&["quit"]));
+    let mut resident = resident;
+    assert!(resident.wait().success());
+}
+
+#[test]
+fn tray_initial_label_reads_managed_autostart_state() {
+    let _serial = SERIAL
+        .get_or_init(Default::default)
+        .lock()
+        .expect("serial test lock");
+    let session = TestSession::start();
+    let resident = session.spawn_start();
+    session.wait_for_control();
+    std::fs::create_dir_all(
+        session
+            .managed_autostart_path()
+            .parent()
+            .expect("autostart path has parent"),
+    )
+    .expect("create managed autostart directory");
+    std::fs::write(
+        session.managed_autostart_path(),
+        "[Desktop Entry]\nType=Application\nName=wcenter\nExec=\"/bin/true\"\nX-Wcenter-Managed=true\n",
+    )
+    .expect("write managed autostart fixture");
+    let status = session.run(&["status"]);
+    assert_success(&status);
+    assert!(
+        String::from_utf8_lossy(&status.stdout).contains("autostart: on\n"),
+        "status did not read managed state: {}",
+        TestSession::output_text(&status)
+    );
+    let paused = session.run(&["pause"]);
+    assert_success(&paused);
+    let status = session.run(&["status"]);
+    assert_success(&status);
+    assert!(
+        String::from_utf8_lossy(&status.stdout).contains("running (paused)\n"),
+        "pause control did not reach the service: {}",
+        TestSession::output_text(&status)
+    );
+    assert_success(&session.run(&["quit"]));
+
+    let mut resident = resident;
+    assert!(resident.wait().success());
 }
 
 #[test]

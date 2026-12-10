@@ -15,7 +15,7 @@
 - 提供暂停、恢复、状态、退出和自启控制的命令行入口。
 - 日志写入 `${XDG_STATE_HOME:-~/.local/state}/wcenter/wcenter.log`。
 
-当前实现边界：固定 Trigger、单实例、Pause/Resume/Status/Quit、X11/EWMH 居中、必需能力启动门控和 Autostart 文件已完成；StatusNotifier 托盘和完整日志轮转尚未实现。
+当前实现边界：固定 Trigger、单实例、Pause/Resume/Status/Quit、X11/EWMH 居中、必需能力启动门控、Autostart 文件和 StatusNotifier 托盘已完成；完整日志轮转尚未实现。
 
 ## 首版范围
 
@@ -102,6 +102,8 @@ autostart: off
 自启条目固定为 `${XDG_CONFIG_HOME:-~/.config}/autostart/wcenter.desktop`，菜单和 CLI 的状态都从该文件的实际内容读取：只有存在、是有效的桌面应用条目并且带有唯一一次 `X-Wcenter-Managed=true` 标记时才算开启。固定路径上若有非 wcenter 管理的文件，程序不会覆盖或删除它。
 
 启用时，`Exec=` 使用当前可执行文件的绝对路径。移动二进制后应重新切换自启，否则旧条目可能失效。程序不会安装系统级服务，也不会删除二进制时自动清理自启文件。
+
+构建完整 tray 支持需要 GTK 3 与 Ayatana AppIndicator 的开发文件；当前环境缺少系统 pkg-config metadata 时，验证使用 `/tmp` 中解包的开发包 sysroot，不把该临时路径写入仓库。正常的 Ubuntu 22.04 开发环境应安装 `libgtk-3-dev` 与 `libayatana-appindicator3-dev`。
 
 ## 已知限制
 

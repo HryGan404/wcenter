@@ -26,12 +26,14 @@ pub enum Startup {
 }
 
 pub struct Resident {
-    service: Arc<ApplicationService<X11WindowSystem>>,
+    service: Arc<ApplicationService<Arc<X11WindowSystem>>>,
+    _window_system: Arc<X11WindowSystem>,
     connection: dbus::ffidisp::Connection,
+    _tray: Option<crate::tray::TrayRuntime<Arc<X11WindowSystem>>>,
 }
 
 impl Resident {
-    pub fn service(&self) -> Arc<ApplicationService<X11WindowSystem>> {
+    pub fn service(&self) -> Arc<ApplicationService<Arc<X11WindowSystem>>> {
         Arc::clone(&self.service)
     }
 
@@ -60,14 +62,33 @@ pub fn start() -> Result<Startup, StartupError> {
         Ownership::AlreadyRunning => return Ok(Startup::AlreadyRunning),
         Ownership::Acquired(connection) => connection,
     };
-    let window_system = X11WindowSystem::connect_and_grab()?;
+    let window_system = Arc::new(X11WindowSystem::connect_and_grab()?);
     crate::logging::diagnostic("started; trigger Ctrl+Alt+C registered");
+    let autostart = XdgAutostart::from_environment();
+    let service = Arc::new(ApplicationService::new(
+        Arc::clone(&window_system),
+        autostart,
+    ));
+    let host = crate::tray::probe_host_state();
+    let tray = match crate::tray::initialize_with_host_state(Arc::clone(&service), host) {
+        Ok(initialization) => initialization.into_runtime(),
+        Err(error) => {
+            crate::logging::diagnostic(&format!(
+                "warning: tray initialization failed; continuing without tray: {error}"
+            ));
+            None
+        }
+    };
+    if host == crate::tray::HostState::Missing {
+        crate::logging::diagnostic(
+            "warning: StatusNotifier host is unavailable; continuing without tray",
+        );
+    }
     Ok(Startup::Started(Resident {
-        service: Arc::new(ApplicationService::new(
-            window_system,
-            XdgAutostart::from_environment(),
-        )),
+        service,
+        _window_system: window_system,
         connection,
+        _tray: tray,
     }))
 }
 
@@ -82,6 +103,9 @@ pub fn run(resident: Resident) -> Result<(), StartupError> {
         .register_object_path(control::OBJECT_PATH)
         .map_err(|error| StartupError::Control(control::ControlError::Dbus(error)))?;
     loop {
+        if let Some(tray) = &resident._tray {
+            tray.pump();
+        }
         if let Some(message) = resident.connection.incoming(100).next() {
             if message
                 .path()
@@ -101,6 +125,9 @@ pub fn run(resident: Resident) -> Result<(), StartupError> {
                 member.as_deref().unwrap_or("<unknown>")
             ));
             let (reply, quit) = dispatch_control_message(&service, &message);
+            if let Some(tray) = &resident._tray {
+                tray.refresh();
+            }
             resident.connection.send(reply).map_err(|_| {
                 StartupError::Control(control::ControlError::Dbus(dbus::Error::new_failed(
                     "failed to send control reply",
