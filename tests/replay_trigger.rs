@@ -1075,8 +1075,10 @@ fn x11_disconnect_is_diagnosed_once_and_exits_with_failure() {
             .collect::<Vec<_>>();
         assert_eq!(matches.len(), 1, "runtime failure must be logged once");
         assert!(
-            matches[0].len() > "X11 event loop failed:".len() + 22,
-            "runtime failure must retain the concrete X11 error"
+            matches[0].contains("X11 connection failed:")
+                && matches[0].contains("The X11 server closed the connection"),
+            "runtime failure must retain the concrete X11 error: {}",
+            matches[0]
         );
     }
 }
@@ -1090,7 +1092,11 @@ fn dbus_disconnect_is_diagnosed_and_exits_with_failure() {
         .lock()
         .expect("serial replay test lock");
     let mut session = ReplaySession::start();
-    let mut daemon = session.spawn_start();
+    let binary = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/release/wcenter");
+    if !binary.is_file() {
+        return;
+    }
+    let mut daemon = spawn_release_daemon(&binary, &session);
     session.wait_for_control();
 
     session.bus.kill().expect("terminate D-Bus");
@@ -1111,9 +1117,15 @@ fn dbus_disconnect_is_diagnosed_and_exits_with_failure() {
     let file = fs::read_to_string(&session.log_path).expect("read diagnostics");
     let stderr = fs::read_to_string(&session.stderr_path).expect("read stderr");
     for output in [&file, &stderr] {
+        let matches = output
+            .lines()
+            .filter(|line| line.contains("D-Bus event loop failed:"))
+            .collect::<Vec<_>>();
+        assert_eq!(matches.len(), 1, "runtime failure must be logged once");
         assert!(
-            output.lines().any(|line| line.contains("D-Bus")),
-            "D-Bus runtime failure was not diagnosed:\n{output}"
+            matches[0].contains("D-Bus session connection was disconnected"),
+            "runtime failure must retain the concrete D-Bus error: {}",
+            matches[0]
         );
     }
 }

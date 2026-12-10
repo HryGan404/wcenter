@@ -15,7 +15,7 @@
 - 提供暂停、恢复、状态、退出和自启控制的命令行入口。
 - 日志写入 `${XDG_STATE_HOME:-~/.local/state}/wcenter/wcenter.log`。
 
-当前实现边界：固定 Trigger、单实例、Pause/Resume/Status/Quit、X11/EWMH 居中、必需能力启动门控、Autostart 文件和有界诊断日志已完成；StatusNotifier 托盘尚未实现。
+当前实现边界：固定 Trigger、单实例、Pause/Resume/Status/Quit、X11/EWMH 居中、必需能力启动门控、Autostart 文件、StatusNotifier 托盘和有界诊断日志已完成。
 
 ## 首版范围
 
@@ -108,6 +108,8 @@ autostart: off
 诊断信息同时写入标准错误和 `${XDG_STATE_HOME:-~/.local/state}/wcenter/wcenter.log`。日志使用本地时间，记录生命周期、固定 Trigger 的注册与结果、窗口 ID、原始/目标坐标、跳过原因以及 X11、D-Bus、托盘、自启和日志错误；不会记录窗口标题、应用名称或其他按键。
 
 当前日志在写入下一条消息会超过 1 MiB 时，旧文件轮转为 `wcenter.log.1`，只保留这一份旧日志。日志目录不可写时程序继续居中，信息仍写入标准错误。
+
+构建完整 tray 支持需要 GTK 3 与 Ayatana AppIndicator 的开发文件；当前环境缺少系统 pkg-config metadata 时，验证使用 `/tmp` 中解包的开发包 sysroot，不把该临时路径写入仓库。正常的 Ubuntu 22.04 开发环境应安装 `libgtk-3-dev` 与 `libayatana-appindicator3-dev`。
 
 ## 已知限制
 

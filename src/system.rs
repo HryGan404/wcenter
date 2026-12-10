@@ -1,6 +1,7 @@
 //! Platform-facing window-system port.
 
 use crate::application::Rect;
+use std::sync::Arc;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ActiveWindow {
@@ -120,4 +121,21 @@ pub trait WindowSystem {
     fn snapshot_active_window(&self) -> Result<Option<ActiveWindow>, SystemError>;
     fn work_areas(&self) -> Result<WorkAreaSnapshot, SystemError>;
     fn move_window_keep_size(&self, window: u32, target: MoveTarget) -> Result<(), SystemError>;
+}
+
+impl<T> WindowSystem for Arc<T>
+where
+    T: WindowSystem + ?Sized,
+{
+    fn snapshot_active_window(&self) -> Result<Option<ActiveWindow>, SystemError> {
+        (**self).snapshot_active_window()
+    }
+
+    fn work_areas(&self) -> Result<WorkAreaSnapshot, SystemError> {
+        (**self).work_areas()
+    }
+
+    fn move_window_keep_size(&self, window: u32, target: MoveTarget) -> Result<(), SystemError> {
+        (**self).move_window_keep_size(window, target)
+    }
 }
