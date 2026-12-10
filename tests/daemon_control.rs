@@ -3,7 +3,7 @@
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
-use std::sync::OnceLock;
+use std::sync::{OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
 use dbus::arg::Variant;
@@ -59,6 +59,7 @@ struct TestSession {
     config_home: PathBuf,
     x11: x11rb::rust_connection::RustConnection,
     watcher_thread: Option<std::thread::JoinHandle<()>>,
+    watcher_stop: Option<mpsc::Sender<()>>,
     registrations_path: PathBuf,
 }
 
@@ -128,6 +129,7 @@ impl TestSession {
             config_home,
             x11,
             watcher_thread: None,
+            watcher_stop: None,
             registrations_path: std::env::temp_dir().join(format!(
                 "wcenter-registrations-{}-{}",
                 std::process::id(),
@@ -177,6 +179,7 @@ impl TestSession {
 
     fn with_status_notifier_host(mut self) -> Self {
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let (stop_tx, stop_rx) = mpsc::channel();
         let address = self.bus_address.clone();
         let registrations_path = self.registrations_path.clone();
         let thread = std::thread::spawn(move || {
@@ -193,10 +196,16 @@ impl TestSession {
                 .register_object_path("/StatusNotifierWatcher")
                 .expect("watcher object path");
             ready_tx.send(()).expect("watcher ready");
-            for item in connection.iter(100) {
-                let dbus::ffidisp::ConnectionItem::MethodCall(message) = item else {
+            loop {
+                if stop_rx.try_recv().is_ok() {
+                    return;
+                }
+                let Some(message) = connection.incoming(100).next() else {
                     continue;
                 };
+                if message.msg_type() != dbus::MessageType::MethodCall {
+                    continue;
+                }
                 match message.member().as_deref() {
                     Some("Get") => {
                         let (_, property) = message.get2::<String, String>();
@@ -242,7 +251,25 @@ impl TestSession {
         });
         ready_rx.recv_timeout(WAIT).expect("watcher ready");
         self.watcher_thread = Some(thread);
+        self.watcher_stop = Some(stop_tx);
         self
+    }
+
+    fn stop_status_notifier_host(&mut self) {
+        if let Some(stop) = self.watcher_stop.take() {
+            stop.send(()).expect("stop StatusNotifier watcher loop");
+        }
+        if let Some(thread) = self.watcher_thread.take() {
+            thread.join().expect("stop StatusNotifier watcher");
+        }
+        let deadline = Instant::now() + WAIT;
+        while Instant::now() < deadline {
+            if !self.name_owned("org.kde.StatusNotifierWatcher") {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        panic!("StatusNotifier watcher did not release its bus name");
     }
 
     fn read_registrations(&self) -> Vec<String> {
@@ -683,6 +710,9 @@ impl TestSession {
 
 impl Drop for TestSession {
     fn drop(&mut self) {
+        if let Some(stop) = self.watcher_stop.take() {
+            let _ = stop.send(());
+        }
         let _ = self.bus.kill();
         let _ = self.bus.wait();
         if let Some(thread) = self.watcher_thread.take() {
@@ -990,6 +1020,60 @@ fn tray_pause_resume_and_autostart_events_delegate_to_the_service() {
     );
     let entries = session.tray_menu_items(&owner, &menu_path);
     assert_eq!(entries[1].checked, Some(0));
+
+    assert_success(&session.run(&["quit"]));
+    let status = session.wait_for_exit(&mut resident);
+    assert!(status.success(), "wcenter exited with {status}");
+}
+
+#[test]
+fn tray_is_not_restored_after_the_status_notifier_host_restarts() {
+    let _serial = SERIAL
+        .get_or_init(Default::default)
+        .lock()
+        .expect("serial test lock");
+    let mut session = TestSession::start();
+    session.wait_for_empty_control();
+    session = session.with_status_notifier_host();
+    let mut resident = session.spawn_start();
+    session.wait_for_control();
+
+    let deadline = Instant::now() + WAIT;
+    while Instant::now() < deadline && session.read_registrations().is_empty() {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(
+        session
+            .read_registrations()
+            .iter()
+            .filter(|line| line
+                .split_once('\t')
+                .is_some_and(|(_, item)| item.ends_with("/org/ayatana/NotificationItem/wcenter")))
+            .count(),
+        1
+    );
+
+    session.stop_status_notifier_host();
+    std::thread::sleep(Duration::from_millis(250));
+    session = session.with_status_notifier_host();
+    std::thread::sleep(Duration::from_millis(500));
+
+    assert_eq!(
+        session
+            .read_registrations()
+            .iter()
+            .filter(|line| line
+                .split_once('\t')
+                .is_some_and(|(_, item)| item.ends_with("/org/ayatana/NotificationItem/wcenter")))
+            .count(),
+        1,
+        "tray must not dynamically register with a restarted host:\n{}",
+        std::fs::read_to_string(&session.stderr_path).unwrap_or_default()
+    );
+    assert_eq!(session.status_state(), "running (active)");
+    assert_success(&session.run(&["pause"]));
+    assert_eq!(session.status_state(), "running (paused)");
+    assert_success(&session.run(&["resume"]));
 
     assert_success(&session.run(&["quit"]));
     let status = session.wait_for_exit(&mut resident);

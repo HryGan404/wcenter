@@ -139,7 +139,9 @@ where
     W: WindowSystem + Send + Sync + 'static,
 {
     service: std::sync::Arc<ApplicationService<W>>,
-    _indicator: appindicator3::Indicator,
+    // Keep the indicator alive while connected. `connection-changed(false)`
+    // permanently removes it so it cannot reconnect to a later watcher.
+    _indicator: std::rc::Rc<std::cell::RefCell<Option<appindicator3::Indicator>>>,
     _menu: gtk::Menu,
     pause: gtk::MenuItem,
     autostart: gtk::CheckMenuItem,
@@ -307,6 +309,32 @@ where
     indicator.set_title(Some("wcenter"));
     indicator.set_menu(Some(&menu));
     indicator.set_status(appindicator3::IndicatorStatus::Active);
+    let indicator = std::rc::Rc::new(std::cell::RefCell::new(Some(indicator)));
+    let had_connection = std::rc::Rc::new(std::cell::Cell::new(false));
+    {
+        let indicator_slot = std::rc::Rc::clone(&indicator);
+        indicator
+            .borrow()
+            .as_ref()
+            .expect("tray indicator is initialized")
+            .connect_connection_changed(move |_, connected| {
+                if connected {
+                    had_connection.set(true);
+                    return;
+                }
+                if !had_connection.get() {
+                    return;
+                }
+                let indicator = {
+                    let mut slot = indicator_slot.borrow_mut();
+                    slot.take()
+                };
+                if let Some(indicator) = indicator {
+                    indicator.set_status(appindicator3::IndicatorStatus::Passive);
+                    drop(indicator);
+                }
+            });
+    }
     indicator_app_ready();
 
     let runtime = TrayRuntime {
