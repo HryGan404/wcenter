@@ -6,9 +6,10 @@ use std::time::Duration;
 use x11rb::connection::Connection;
 use x11rb::protocol::Event;
 
-use crate::application::{ApplicationService, Request, Response};
+use crate::application::{ApplicationService, Request};
 use crate::autostart::XdgAutostart;
 use crate::control::{self, Ownership};
+use crate::logging::Diagnostics;
 use crate::system::WindowSystem;
 use crate::x11::{X11Error, X11WindowSystem};
 
@@ -18,6 +19,12 @@ pub enum StartupError {
     Control(#[from] control::ControlError),
     #[error("{0}")]
     X11(#[from] X11Error),
+}
+
+impl StartupError {
+    pub fn already_diagnosed(&self) -> bool {
+        matches!(self, Self::X11(_))
+    }
 }
 
 pub enum Startup {
@@ -30,22 +37,78 @@ pub struct Resident {
     connection: dbus::ffidisp::Connection,
 }
 
+struct TeeDiagnostics(Arc<crate::logging::FileDiagnostics>);
+
+impl Diagnostics for TeeDiagnostics {
+    fn started(&self) {
+        self.0.started();
+    }
+
+    fn stopped(&self) {
+        self.0.stopped();
+    }
+
+    fn paused(&self) {
+        self.0.paused();
+    }
+
+    fn resumed(&self) {
+        self.0.resumed();
+    }
+
+    fn trigger_registered(&self) {
+        self.0.trigger_registered();
+    }
+
+    fn trigger_registration_failed(&self, error: &str) {
+        self.0.trigger_registration_failed(error);
+    }
+
+    fn trigger_succeeded(&self, outcome: crate::application::TriggerOutcome) {
+        self.0.trigger_succeeded(outcome);
+    }
+
+    fn trigger_skipped(&self, window: Option<u32>, reason: &str) {
+        self.0.trigger_skipped(window, reason);
+    }
+
+    fn x11_warning(&self, message: &str) {
+        self.0.x11_warning(message);
+    }
+
+    fn x11_error(&self, error: &str) {
+        self.0.x11_error(error);
+    }
+
+    fn dbus_error(&self, error: &str) {
+        self.0.dbus_error(error);
+    }
+
+    fn tray_error(&self, error: &str) {
+        self.0.tray_error(error);
+    }
+
+    fn autostart_error(&self, error: &str) {
+        self.0.autostart_error(error);
+    }
+}
+
 impl Resident {
     pub fn service(&self) -> Arc<ApplicationService<X11WindowSystem>> {
         Arc::clone(&self.service)
     }
 
-    fn handle_trigger_event(&self, event: &Event, sink: &crate::logging::DiagnosticSink) {
+    fn handle_trigger_event(&self, event: &Event) {
         process_trigger_event(
             &self.service,
             self.service.window_system().trigger_key_press(event),
-            sink,
         );
     }
 }
 
 impl Drop for Resident {
     fn drop(&mut self) {
+        self.service.stopped();
         // A replacement may acquire the name immediately. Make its Trigger
         // available before another process can decide it is safe to start.
         self.service.window_system().ungrab_trigger();
@@ -56,17 +119,39 @@ impl Drop for Resident {
 /// Ownership acquisition is intentionally first. A duplicate process must
 /// not touch X11 or the Trigger.
 pub fn start() -> Result<Startup, StartupError> {
-    let connection = match control::acquire_singleton_name()? {
-        Ownership::AlreadyRunning => return Ok(Startup::AlreadyRunning),
-        Ownership::Acquired(connection) => connection,
+    let diagnostics = Arc::new(crate::logging::FileDiagnostics::with_clock(
+        crate::logging::log_path(),
+        Arc::new(crate::logging::local_timestamp),
+        Arc::new(|message| eprintln!("{message}")),
+    ));
+    let connection = match control::acquire_singleton_name() {
+        Ok(Ownership::AlreadyRunning) => return Ok(Startup::AlreadyRunning),
+        Ok(Ownership::Acquired(connection)) => connection,
+        Err(error) => {
+            diagnostics.dbus_error(&error.to_string());
+            return Err(StartupError::Control(error));
+        }
     };
-    let window_system = X11WindowSystem::connect_and_grab()?;
-    crate::logging::diagnostic("started; trigger Ctrl+Alt+C registered");
+    let window_system = match X11WindowSystem::connect_and_grab() {
+        Ok(window_system) => window_system,
+        Err(error) => {
+            if matches!(error, X11Error::TriggerConflict) {
+                diagnostics.trigger_registration_failed(&error.to_string());
+            } else {
+                diagnostics.x11_error(&error.to_string());
+            }
+            return Err(StartupError::X11(error));
+        }
+    };
+    let service_primary = Arc::clone(&diagnostics);
+    let service = Arc::new(ApplicationService::with_diagnostics(
+        window_system,
+        XdgAutostart::from_environment(),
+        TeeDiagnostics(service_primary),
+    ));
+    service.started();
     Ok(Startup::Started(Resident {
-        service: Arc::new(ApplicationService::new(
-            window_system,
-            XdgAutostart::from_environment(),
-        )),
+        service,
         connection,
     }))
 }
@@ -76,7 +161,6 @@ pub fn start() -> Result<Startup, StartupError> {
 pub fn run(resident: Resident) -> Result<(), StartupError> {
     let service = resident.service();
     let connection = service.window_system().connection();
-    let sink: crate::logging::DiagnosticSink = Arc::new(crate::logging::diagnostic);
     resident
         .connection
         .register_object_path(control::OBJECT_PATH)
@@ -95,16 +179,26 @@ pub fn run(resident: Resident) -> Result<(), StartupError> {
             {
                 continue;
             }
-            let member = message.member().map(|member| member.to_string());
-            crate::logging::diagnostic(&format!(
-                "control request: {}",
-                member.as_deref().unwrap_or("<unknown>")
-            ));
+            if message
+                .member()
+                .is_some_and(|member| !control::is_control_member(&member))
+            {
+                service.diagnostics().dbus_error(&format!(
+                    "unsupported control member {:?}",
+                    message.member()
+                ));
+            }
             let (reply, quit) = dispatch_control_message(&service, &message);
+            if reply.msg_type() == dbus::MessageType::Error {
+                service.diagnostics().dbus_error(&format!(
+                    "control member {:?} returned an error",
+                    message.member()
+                ));
+            }
             resident.connection.send(reply).map_err(|_| {
-                StartupError::Control(control::ControlError::Dbus(dbus::Error::new_failed(
-                    "failed to send control reply",
-                )))
+                let error = dbus::Error::new_failed("failed to send control reply");
+                service.diagnostics().dbus_error(&error.to_string());
+                StartupError::Control(control::ControlError::Dbus(error))
             })?;
             if quit {
                 return Ok(());
@@ -114,7 +208,7 @@ pub fn run(resident: Resident) -> Result<(), StartupError> {
             .poll_for_event()
             .map_err(|error| StartupError::X11(X11Error::Connection(error)))?
         {
-            resident.handle_trigger_event(&event, &sink);
+            resident.handle_trigger_event(&event);
         }
         std::thread::sleep(Duration::from_millis(10));
     }
@@ -132,57 +226,26 @@ fn dispatch_control_message<W: WindowSystem>(
 fn process_trigger_event<W: WindowSystem>(
     service: &ApplicationService<W>,
     result: Result<bool, X11Error>,
-    sink: &crate::logging::DiagnosticSink,
 ) {
     let trigger = match result {
         Ok(trigger) => trigger,
         Err(error) => {
-            crate::x11::log_trigger_processing_error(&error, sink);
+            service.diagnostics().x11_error(&error.to_string());
             return;
         }
     };
     if !trigger {
         return;
     }
-    match service.request(Request::Trigger) {
-        Ok(Response::Centered(Some(outcome))) => {
-            sink(&format!(
-                "trigger window={} original=({}, {}, {}, {}) target=({}, {}, {}, {})",
-                outcome.window,
-                outcome.original.x,
-                outcome.original.y,
-                outcome.original.width,
-                outcome.original.height,
-                outcome.target.x,
-                outcome.target.y,
-                outcome.target.width,
-                outcome.target.height,
-            ));
-            sink(&format!(
-                "trigger work_area={} rect=({}, {}, {}, {}) source={:?} source_fallback={:?} selection_fallback={:?}",
-                outcome.work_area.candidate.index,
-                outcome.work_area.candidate.rect.x,
-                outcome.work_area.candidate.rect.y,
-                outcome.work_area.candidate.rect.width,
-                outcome.work_area.candidate.rect.height,
-                outcome.work_area_source,
-                outcome.work_area_source_fallback,
-                outcome.work_area.fallback,
-            ));
-        }
-        Ok(Response::Skipped(reason)) => {
-            sink(&format!("trigger skipped: {}", reason.diagnostic()));
-        }
-        Ok(_) => {}
-        Err(error) => sink(&format!("trigger failed: {error}")),
-    }
+    let _ = service.request(Request::Trigger);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::application::Rect;
+    use crate::application::{Rect, Response};
     use crate::autostart::{Autostart, AutostartError};
+    use crate::logging::Diagnostics;
     use crate::system::{
         ActiveWindow, MoveTarget, SystemError, WindowSystem, WorkAreaCandidate, WorkAreaSnapshot,
         WorkAreaSource,
@@ -225,6 +288,7 @@ mod tests {
                 primary_index: None,
                 source: WorkAreaSource::NetCurrentDesktop,
                 source_fallback: None,
+                diagnostics: Vec::new(),
             })
         }
 
@@ -304,8 +368,12 @@ mod tests {
                 .push(message.to_owned());
         });
 
-        let service = ApplicationService::new(NoopWindowSystem, NoopAutostart);
-        process_trigger_event(&service, Err(error), &sink);
+        let service = ApplicationService::with_diagnostics(
+            NoopWindowSystem,
+            NoopAutostart,
+            TestDiagnostics(sink),
+        );
+        process_trigger_event(&service, Err(error));
         assert!(matches!(
             service.request(Request::Status),
             Ok(Response::Status { .. })
@@ -321,9 +389,32 @@ mod tests {
 
     #[test]
     fn successful_trigger_processing_result_is_forwarded_for_dispatch() {
-        let sink: crate::logging::DiagnosticSink = std::sync::Arc::new(|_| {});
-        let service = ApplicationService::new(NoopWindowSystem, NoopAutostart);
-        process_trigger_event(&service, Ok(false), &sink);
+        let service = ApplicationService::with_diagnostics(
+            NoopWindowSystem,
+            NoopAutostart,
+            TestDiagnostics(std::sync::Arc::new(|_| {})),
+        );
+        process_trigger_event(&service, Ok(false));
         assert_eq!(service.state(), crate::application::RunState::Active);
+    }
+
+    struct TestDiagnostics(crate::logging::DiagnosticSink);
+
+    impl Diagnostics for TestDiagnostics {
+        fn started(&self) {}
+        fn stopped(&self) {}
+        fn paused(&self) {}
+        fn resumed(&self) {}
+        fn trigger_registered(&self) {}
+        fn trigger_registration_failed(&self, _error: &str) {}
+        fn trigger_succeeded(&self, _outcome: crate::application::TriggerOutcome) {}
+        fn trigger_skipped(&self, _window: Option<u32>, _reason: &str) {}
+        fn x11_warning(&self, _message: &str) {}
+        fn x11_error(&self, error: &str) {
+            (self.0)(&format!("trigger processing failed: {error}"));
+        }
+        fn dbus_error(&self, _error: &str) {}
+        fn tray_error(&self, _error: &str) {}
+        fn autostart_error(&self, _error: &str) {}
     }
 }

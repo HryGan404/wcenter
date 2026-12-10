@@ -35,6 +35,7 @@ impl WindowSystem for NoopWindowSystem {
             primary_index: None,
             source: WorkAreaSource::NetCurrentDesktop,
             source_fallback: None,
+            diagnostics: Vec::new(),
         })
     }
 

@@ -14,8 +14,8 @@ use x11rb::rust_connection::RustConnection;
 
 use crate::application::Rect;
 use crate::system::{
-    ActiveWindow, Eligibility, FrameExtents, MoveTarget, SkipReason, SystemError, WindowSystem,
-    WorkAreaCandidate, WorkAreaSnapshot, WorkAreaSource, WorkAreaSourceFallback,
+    ActiveWindow, Eligibility, FrameExtents, MoveTarget, SkipReason, SystemDiagnostic, SystemError,
+    WindowSystem, WorkAreaCandidate, WorkAreaSnapshot, WorkAreaSource, WorkAreaSourceFallback,
 };
 
 const NET_ACTIVE_WINDOW: &str = "_NET_ACTIVE_WINDOW";
@@ -63,10 +63,6 @@ impl From<X11Error> for SystemError {
     fn from(value: X11Error) -> Self {
         SystemError::X11(value.to_string())
     }
-}
-
-pub fn log_trigger_processing_error(error: &X11Error, sink: &crate::logging::DiagnosticSink) {
-    sink(&format!("trigger processing failed: {error}"));
 }
 
 pub struct X11WindowSystem {
@@ -515,29 +511,34 @@ impl X11WindowSystem {
         // The probe established _GTK_WORKAREAS_D<n>: CARDINAL[4] x,y,w,h.
         // Do not parse the bare _GTK_WORKAREAS property or infer another layout.
         let gtk_values = self.read_gtk_work_area(desktop);
+        let mut diagnostics = Vec::new();
         let (gtk_property_exists, gtk_values, gtk_read_error) = match gtk_values {
             Ok(Some(values)) => (true, values, None),
             Ok(None) => (false, Vec::new(), None),
             Err(error) => {
-                crate::logging::diagnostic(&format!(
+                diagnostics.push(SystemDiagnostic::WorkAreaFallback(format!(
                     "_GTK_WORKAREAS_D{desktop} unavailable; falling back to _NET_WORKAREA: {error}"
-                ));
+                )));
                 (false, Vec::new(), Some(error))
             }
         };
         if gtk_property_exists && parse_gtk_work_areas(&gtk_values).is_none() {
-            crate::logging::diagnostic(&format!(
+            diagnostics.push(SystemDiagnostic::WorkAreaFallback(format!(
                 "_GTK_WORKAREAS_D{desktop} has an invalid layout; falling back to _NET_WORKAREA"
-            ));
+            )));
         }
         match choose_work_area_source(&gtk_values, gtk_property_exists, gtk_read_error.is_some()) {
             WorkAreaSourceChoice::Gtk(candidates) => {
-                let primary_index = self.primary_candidate_index(&candidates);
+                let (primary_index, primary_diagnostic) = self.primary_candidate_index(&candidates);
+                if let Some(message) = primary_diagnostic {
+                    diagnostics.push(SystemDiagnostic::PrimaryWorkAreaUnavailable(message));
+                }
                 Ok(WorkAreaSnapshot {
                     primary_index,
                     candidates,
                     source: WorkAreaSource::GtkPerDesktop,
                     source_fallback: None,
+                    diagnostics,
                 })
             }
             WorkAreaSourceChoice::Net(source_fallback) => {
@@ -551,27 +552,34 @@ impl X11WindowSystem {
                     index: 0,
                     rect: area,
                 }];
-                let primary_index = self.primary_candidate_index(&candidates);
+                let (primary_index, primary_diagnostic) = self.primary_candidate_index(&candidates);
+                if let Some(message) = primary_diagnostic {
+                    diagnostics.push(SystemDiagnostic::PrimaryWorkAreaUnavailable(message));
+                }
                 Ok(WorkAreaSnapshot {
                     candidates,
                     primary_index,
                     source: WorkAreaSource::NetCurrentDesktop,
                     source_fallback: Some(source_fallback),
+                    diagnostics,
                 })
             }
         }
     }
 
-    fn primary_candidate_index(&self, candidates: &[WorkAreaCandidate]) -> Option<usize> {
+    fn primary_candidate_index(
+        &self,
+        candidates: &[WorkAreaCandidate],
+    ) -> (Option<usize>, Option<String>) {
         match self.randr_primary_monitor() {
-            Ok(Some(primary)) => primary_candidate_index(candidates, &[primary]),
-            Ok(None) => None,
-            Err(error) => {
-                crate::logging::diagnostic(&format!(
+            Ok(Some(primary)) => (primary_candidate_index(candidates, &[primary]), None),
+            Ok(None) => (None, None),
+            Err(error) => (
+                None,
+                Some(format!(
                     "RandR primary monitor unavailable; leaving primary Work area unknown: {error}"
-                ));
-                None
-            }
+                )),
+            ),
         }
     }
 }
@@ -1679,6 +1687,7 @@ mod tests {
                 primary_index: None,
                 source: WorkAreaSource::NetCurrentDesktop,
                 source_fallback: Some(WorkAreaSourceFallback::GtkMissing),
+                diagnostics: Vec::new(),
             }
         );
 
@@ -1716,6 +1725,7 @@ mod tests {
                 primary_index: None,
                 source: WorkAreaSource::GtkPerDesktop,
                 source_fallback: None,
+                diagnostics: Vec::new(),
             }
         );
         system
@@ -2071,7 +2081,7 @@ mod tests {
                 rect: desktop_work_area,
             },
         ];
-        assert_eq!(system.primary_candidate_index(&candidates), Some(1));
+        assert_eq!(system.primary_candidate_index(&candidates).0, Some(1));
     }
 
     #[test]

@@ -78,6 +78,19 @@ pub fn request_from_member(member: &str) -> Result<Request, ControlError> {
     }
 }
 
+pub fn is_control_member(member: &str) -> bool {
+    matches!(
+        member,
+        "Pause"
+            | "Resume"
+            | "Status"
+            | "AutostartStatus"
+            | "EnableAutostart"
+            | "DisableAutostart"
+            | "Quit"
+    )
+}
+
 pub fn autostart_member(operation: AutostartRequest) -> &'static str {
     match operation {
         AutostartRequest::On => "EnableAutostart",
@@ -96,7 +109,9 @@ pub fn control_call<W: WindowSystem>(
         .ok_or(ControlError::InvalidRequest)?
         .to_string();
     let request = request_from_member(&member)?;
-    let response = service.request(request)?;
+    let response = service.request(request).inspect_err(|error| {
+        service.diagnostics().dbus_error(&error.to_string());
+    })?;
     Ok(render_response(message, response))
 }
 
@@ -247,6 +262,7 @@ mod tests {
                 primary_index: None,
                 source: WorkAreaSource::NetCurrentDesktop,
                 source_fallback: None,
+                diagnostics: Vec::new(),
             })
         }
 

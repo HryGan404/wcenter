@@ -161,6 +161,7 @@ struct ReplaySession {
     stderr_path: PathBuf,
     state_home: PathBuf,
     target_log_path: PathBuf,
+    log_path: PathBuf,
     target: Window,
     x11: x11rb::rust_connection::RustConnection,
     move_atom: Atom,
@@ -209,6 +210,7 @@ impl ReplaySession {
         let stderr_path = run_dir.join("wcenter.stderr");
         let state_home = run_dir.join("state");
         let target_log_path = run_dir.join("target.log");
+        let log_path = state_home.join("wcenter/wcenter.log");
         fs::create_dir_all(&state_home).expect("create replay state directory");
 
         let target_file = File::create(&target_log_path).expect("create target log");
@@ -241,6 +243,7 @@ impl ReplaySession {
             stderr_path,
             state_home,
             target_log_path,
+            log_path,
             target,
             x11,
             move_atom,
@@ -468,6 +471,10 @@ impl ReplaySession {
             .filter(|line| line.starts_with("trigger window="))
             .count()
     }
+
+    fn diagnostics(&self) -> String {
+        fs::read_to_string(&self.log_path).expect("read bounded diagnostics")
+    }
 }
 
 impl Drop for ReplaySession {
@@ -643,6 +650,22 @@ fn two_process_probe_rejects_replay_and_forwards_no_trigger_key() {
     );
     assert_eq!(session.target_key_press_count(), 0);
     assert_eq!(session.daemon_action_count(), 1);
+    let diagnostics = session.diagnostics();
+    assert!(diagnostics.contains("trigger Ctrl+Alt+C registered"));
+    let expected_trigger = format!(
+        "trigger window={} original=(102, 102, 500, 300) target=(390, 362, 500, 300)",
+        session.target
+    );
+    assert!(diagnostics.contains(&expected_trigger));
+    assert!(!diagnostics.contains(TARGET_NAME));
+    for line in diagnostics.lines() {
+        assert!(
+            line.starts_with('[') && line.as_bytes().get(20) == Some(&b']'),
+            "diagnostic has no local timestamp: {line}"
+        );
+    }
+    let stderr = fs::read_to_string(&session.stderr_path).expect("read daemon stderr");
+    assert!(stderr.contains(&expected_trigger));
     assert_eq!(session.target_key_release_count(), 0);
     assert_eq!(session.assert_no_trigger_keys_held(), 0);
 

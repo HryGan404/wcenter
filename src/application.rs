@@ -3,9 +3,10 @@
 use std::sync::{Mutex, MutexGuard};
 
 use crate::autostart::{Autostart, AutostartError};
+use crate::logging::{Diagnostics, NoopDiagnostics};
 use crate::system::{
-    Eligibility, MoveTarget, SkipReason as WindowSkipReason, SystemError, WindowSystem,
-    WorkAreaCandidate, WorkAreaSnapshot,
+    Eligibility, MoveTarget, SkipReason as WindowSkipReason, SystemDiagnostic, SystemError,
+    WindowSystem, WorkAreaCandidate, WorkAreaSnapshot,
 };
 
 /// The fixed public trigger. It is deliberately not configurable.
@@ -154,6 +155,7 @@ pub struct WorkAreaSelection {
 pub struct ApplicationService<W> {
     window_system: W,
     autostart: Box<dyn Autostart + Send + Sync>,
+    diagnostics: Box<dyn Diagnostics + Send + Sync>,
     state: Mutex<RunState>,
 }
 
@@ -165,9 +167,18 @@ where
     where
         A: Autostart + Send + Sync + 'static,
     {
+        Self::with_diagnostics(window_system, autostart, NoopDiagnostics)
+    }
+
+    pub fn with_diagnostics<A, D>(window_system: W, autostart: A, diagnostics: D) -> Self
+    where
+        A: Autostart + Send + Sync + 'static,
+        D: Diagnostics + Send + Sync + 'static,
+    {
         Self {
             window_system,
             autostart: Box::new(autostart),
+            diagnostics: Box::new(diagnostics),
             state: Mutex::new(RunState::Active),
         }
     }
@@ -180,50 +191,86 @@ where
         &self.window_system
     }
 
+    pub fn diagnostics(&self) -> &(dyn Diagnostics + Send + Sync) {
+        self.diagnostics.as_ref()
+    }
+
     pub fn status(&self) -> Result<Response, ServiceError> {
         Ok(Response::Status {
             state: self.state(),
-            autostart: self.autostart.status()?,
+            autostart: self.autostart_status()?,
         })
     }
 
     pub fn pause(&self) -> Response {
-        *state_lock(&self.state) = RunState::Paused;
+        let mut state = state_lock(&self.state);
+        if *state != RunState::Paused {
+            *state = RunState::Paused;
+            self.diagnostics.paused();
+        }
         Response::Paused
     }
 
     pub fn resume(&self) -> Response {
-        *state_lock(&self.state) = RunState::Active;
+        let mut state = state_lock(&self.state);
+        if *state != RunState::Active {
+            *state = RunState::Active;
+            self.diagnostics.resumed();
+        }
         Response::Resumed
     }
 
     pub fn autostart(&self, request: AutostartRequest) -> Result<Response, ServiceError> {
         match request {
-            AutostartRequest::On => self.autostart.enable()?,
-            AutostartRequest::Off => self.autostart.disable()?,
+            AutostartRequest::On => self
+                .autostart
+                .enable()
+                .map_err(|error| self.autostart_failure(error))?,
+            AutostartRequest::Off => self
+                .autostart
+                .disable()
+                .map_err(|error| self.autostart_failure(error))?,
             AutostartRequest::Status => {}
         }
-        Ok(Response::Autostart(self.autostart.status()?))
+        Ok(Response::Autostart(self.autostart_status()?))
     }
 
     /// Handles exactly one Trigger event. The active-window snapshot is taken
     /// here, on every press, and never during service construction.
     pub fn trigger(&self) -> Result<Response, ServiceError> {
+        self.try_trigger().inspect_err(|error| {
+            self.diagnostics.x11_error(&error.to_string());
+        })
+    }
+
+    fn try_trigger(&self) -> Result<Response, ServiceError> {
         if self.state() == RunState::Paused {
+            let reason = TriggerSkip::Paused.diagnostic();
+            self.diagnostics.trigger_skipped(None, &reason);
             return Ok(Response::Skipped(TriggerSkip::Paused));
         }
 
         let snapshot = self.window_system.snapshot_active_window()?;
         let Some(snapshot) = snapshot else {
+            let reason = TriggerSkip::NoActiveWindow.diagnostic();
+            self.diagnostics.trigger_skipped(None, &reason);
             return Ok(Response::Skipped(TriggerSkip::NoActiveWindow));
         };
         if let Eligibility::Ineligible(reason) = snapshot.eligibility {
+            let diagnostic = TriggerSkip::IneligibleWindow {
+                window: snapshot.window,
+                reason,
+            }
+            .diagnostic();
+            self.diagnostics
+                .trigger_skipped(Some(snapshot.window), &diagnostic);
             return Ok(Response::Skipped(TriggerSkip::IneligibleWindow {
                 window: snapshot.window,
                 reason,
             }));
         }
         let work_areas = self.window_system.work_areas()?;
+        self.record_system_diagnostics(&work_areas.diagnostics);
         let selection = select_work_area(&work_areas, snapshot.outer_geometry)?;
         let work_area = selection.candidate.rect;
         let target = center(work_area, snapshot.outer_geometry);
@@ -236,6 +283,14 @@ where
         };
         self.window_system
             .move_window_keep_size(snapshot.window, move_target)?;
+        self.diagnostics.trigger_succeeded(TriggerOutcome {
+            window: snapshot.window,
+            original: snapshot.outer_geometry,
+            target,
+            work_area: selection,
+            work_area_source: work_areas.source,
+            work_area_source_fallback: work_areas.source_fallback,
+        });
         Ok(Response::Centered(Some(TriggerOutcome {
             window: snapshot.window,
             original: snapshot.outer_geometry,
@@ -244,6 +299,37 @@ where
             work_area_source: work_areas.source,
             work_area_source_fallback: work_areas.source_fallback,
         })))
+    }
+
+    pub fn started(&self) {
+        self.diagnostics.started();
+        self.diagnostics.trigger_registered();
+    }
+
+    pub fn stopped(&self) {
+        self.diagnostics.stopped();
+    }
+
+    fn autostart_status(&self) -> Result<bool, ServiceError> {
+        self.autostart
+            .status()
+            .map_err(|error| self.autostart_failure(error))
+    }
+
+    fn autostart_failure(&self, error: AutostartError) -> ServiceError {
+        self.diagnostics.autostart_error(&error.to_string());
+        ServiceError::Autostart(error)
+    }
+
+    fn record_system_diagnostics(&self, diagnostics: &[SystemDiagnostic]) {
+        for diagnostic in diagnostics {
+            match diagnostic {
+                SystemDiagnostic::WorkAreaFallback(message)
+                | SystemDiagnostic::PrimaryWorkAreaUnavailable(message) => {
+                    self.diagnostics.x11_warning(message);
+                }
+            }
+        }
     }
 
     pub fn request(&self, request: Request) -> Result<Response, ServiceError> {
@@ -339,6 +425,7 @@ fn floor_half(value: i64) -> i32 {
 mod tests {
     use super::*;
     use crate::autostart::{Autostart, AutostartError};
+    use crate::logging::Diagnostics;
     use crate::system::{ActiveWindow, FrameExtents, MoveTarget, SystemError};
     use std::cell::RefCell;
     use std::sync::Mutex;
@@ -347,6 +434,140 @@ mod tests {
         enabled: Mutex<bool>,
         fail_enable: bool,
         fail_disable: bool,
+    }
+
+    #[derive(Default)]
+    struct FakeDiagnostics {
+        messages: Mutex<Vec<String>>,
+    }
+
+    impl FakeDiagnostics {
+        fn messages(&self) -> Vec<String> {
+            self.messages
+                .lock()
+                .expect("fake diagnostics mutex poisoned")
+                .clone()
+        }
+
+        fn record(&self, message: impl Into<String>) {
+            self.messages
+                .lock()
+                .expect("fake diagnostics mutex poisoned")
+                .push(message.into());
+        }
+    }
+
+    impl Diagnostics for FakeDiagnostics {
+        fn started(&self) {
+            self.record("started");
+        }
+
+        fn stopped(&self) {
+            self.record("stopped");
+        }
+
+        fn paused(&self) {
+            self.record("paused");
+        }
+
+        fn resumed(&self) {
+            self.record("resumed");
+        }
+
+        fn trigger_registered(&self) {
+            self.record("trigger registered");
+        }
+
+        fn trigger_registration_failed(&self, error: &str) {
+            self.record(format!("trigger registration failed: {error}"));
+        }
+
+        fn trigger_succeeded(&self, outcome: TriggerOutcome) {
+            self.record(format!(
+                "trigger window={} original={:?} target={:?}",
+                outcome.window, outcome.original, outcome.target
+            ));
+        }
+
+        fn trigger_skipped(&self, window: Option<u32>, reason: &str) {
+            self.record(format!("trigger skipped window={window:?}: {reason}"));
+        }
+
+        fn x11_warning(&self, message: &str) {
+            self.record(format!("X11 warning: {message}"));
+        }
+
+        fn x11_error(&self, error: &str) {
+            self.record(format!("X11 error: {error}"));
+        }
+
+        fn dbus_error(&self, error: &str) {
+            self.record(format!("D-Bus error: {error}"));
+        }
+
+        fn tray_error(&self, error: &str) {
+            self.record(format!("tray error: {error}"));
+        }
+
+        fn autostart_error(&self, error: &str) {
+            self.record(format!("autostart error: {error}"));
+        }
+    }
+
+    struct CapturedDiagnostics(std::sync::Arc<FakeDiagnostics>);
+
+    impl Diagnostics for CapturedDiagnostics {
+        fn started(&self) {
+            self.0.started();
+        }
+
+        fn stopped(&self) {
+            self.0.stopped();
+        }
+
+        fn paused(&self) {
+            self.0.paused();
+        }
+
+        fn resumed(&self) {
+            self.0.resumed();
+        }
+
+        fn trigger_registered(&self) {
+            self.0.trigger_registered();
+        }
+
+        fn trigger_registration_failed(&self, error: &str) {
+            self.0.trigger_registration_failed(error);
+        }
+
+        fn trigger_succeeded(&self, outcome: TriggerOutcome) {
+            self.0.trigger_succeeded(outcome);
+        }
+
+        fn trigger_skipped(&self, window: Option<u32>, reason: &str) {
+            self.0.trigger_skipped(window, reason);
+        }
+
+        fn x11_warning(&self, message: &str) {
+            self.0.x11_warning(message);
+        }
+
+        fn x11_error(&self, error: &str) {
+            self.0.x11_error(error);
+        }
+
+        fn dbus_error(&self, error: &str) {
+            self.0.dbus_error(error);
+        }
+
+        fn tray_error(&self, error: &str) {
+            self.0.tray_error(error);
+        }
+
+        fn autostart_error(&self, error: &str) {
+            self.0.autostart_error(error);
+        }
     }
 
     impl FakeAutostart {
@@ -414,6 +635,7 @@ mod tests {
     struct FakeWindowSystem {
         snapshot: Option<ActiveWindow>,
         work_areas: Vec<Rect>,
+        work_area_diagnostics: Vec<SystemDiagnostic>,
         work_area_error: bool,
         snapshots: RefCell<u32>,
         moves: RefCell<Vec<(u32, MoveTarget)>>,
@@ -424,6 +646,7 @@ mod tests {
             Self {
                 snapshot: Some(snapshot),
                 work_areas: Vec::new(),
+                work_area_diagnostics: Vec::new(),
                 work_area_error: false,
                 snapshots: RefCell::new(0),
                 moves: RefCell::new(Vec::new()),
@@ -465,6 +688,7 @@ mod tests {
                 primary_index: None,
                 source: crate::system::WorkAreaSource::NetCurrentDesktop,
                 source_fallback: None,
+                diagnostics: self.work_area_diagnostics.clone(),
             })
         }
 
@@ -509,6 +733,7 @@ mod tests {
                 width: 1000,
                 height: 800,
             }],
+            work_area_diagnostics: Vec::new(),
             work_area_error: false,
             snapshots: RefCell::new(0),
             moves: RefCell::new(Vec::new()),
@@ -567,6 +792,198 @@ mod tests {
                     },
                 }
             )]
+        );
+    }
+
+    #[test]
+    fn successful_trigger_records_window_original_and_target_coordinates() {
+        let diagnostics = std::sync::Arc::new(FakeDiagnostics::default());
+        let service = ApplicationService::with_diagnostics(
+            FakeWindowSystem {
+                snapshot: Some(ActiveWindow {
+                    window: 42,
+                    eligibility: Eligibility::Eligible,
+                    client_geometry: Rect {
+                        x: 20,
+                        y: 40,
+                        width: 500,
+                        height: 300,
+                    },
+                    outer_geometry: Rect {
+                        x: 10,
+                        y: 3,
+                        width: 520,
+                        height: 355,
+                    },
+                    frame_extents: FrameExtents::default(),
+                }),
+                work_areas: vec![Rect {
+                    x: 0,
+                    y: 0,
+                    width: 1000,
+                    height: 800,
+                }],
+                work_area_diagnostics: Vec::new(),
+                work_area_error: false,
+                snapshots: RefCell::new(0),
+                moves: RefCell::new(Vec::new()),
+            },
+            FakeAutostart::disabled(),
+            CapturedDiagnostics(std::sync::Arc::clone(&diagnostics)),
+        );
+
+        service.trigger().expect("trigger succeeds");
+
+        let messages = diagnostics.messages();
+        assert_eq!(
+            messages,
+            vec![
+            "trigger window=42 original=Rect { x: 10, y: 3, width: 520, height: 355 } target=Rect { x: 240, y: 222, width: 520, height: 355 }"
+                .to_owned()
+            ]
+        );
+        let all = messages.join("\n");
+        for forbidden in ["Window title", "Firefox", "private document", "keystrokes"] {
+            assert!(
+                !all.contains(forbidden),
+                "forbidden diagnostic: {forbidden}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_failing_diagnostic_effect_does_not_block_centering() {
+        let fake = FakeWindowSystem::new(ActiveWindow {
+            window: 42,
+            eligibility: Eligibility::Eligible,
+            client_geometry: Rect {
+                x: 10,
+                y: 20,
+                width: 100,
+                height: 50,
+            },
+            outer_geometry: Rect {
+                x: 10,
+                y: 20,
+                width: 100,
+                height: 50,
+            },
+            frame_extents: FrameExtents::default(),
+        });
+        let directory = std::env::temp_dir().join(format!(
+            "wcenter-application-log-failure-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).expect("create log failure fixture directory");
+        let blocked_parent = directory.join("unavailable");
+        std::fs::write(&blocked_parent, "not a directory").expect("block log directory");
+        let service = ApplicationService::with_diagnostics(
+            fake,
+            FakeAutostart::disabled(),
+            crate::logging::FileDiagnostics::with_clock(
+                blocked_parent.join("wcenter.log"),
+                std::sync::Arc::new(|| "2026-01-02 03:04:05".to_owned()),
+                std::sync::Arc::new(|_| {}),
+            ),
+        );
+
+        assert!(matches!(
+            service.trigger().expect("logging failure is best effort"),
+            Response::Centered(Some(TriggerOutcome { window: 42, .. }))
+        ));
+        assert_eq!(service.window_system.moves.borrow().len(), 1);
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn work_area_fallbacks_are_recorded_through_the_diagnostic_port() {
+        let diagnostics = std::sync::Arc::new(FakeDiagnostics::default());
+        let fake = FakeWindowSystem::new(ActiveWindow {
+            window: 42,
+            eligibility: Eligibility::Eligible,
+            client_geometry: Rect {
+                x: 10,
+                y: 20,
+                width: 100,
+                height: 50,
+            },
+            outer_geometry: Rect {
+                x: 10,
+                y: 20,
+                width: 100,
+                height: 50,
+            },
+            frame_extents: FrameExtents::default(),
+        });
+        let mut fake = fake;
+        fake.work_area_diagnostics = vec![
+            crate::system::SystemDiagnostic::WorkAreaFallback(
+                "_GTK_WORKAREAS_D0 unavailable; falling back to _NET_WORKAREA".into(),
+            ),
+            crate::system::SystemDiagnostic::PrimaryWorkAreaUnavailable(
+                "RandR primary monitor unavailable".into(),
+            ),
+        ];
+        let service = ApplicationService::with_diagnostics(
+            fake,
+            FakeAutostart::disabled(),
+            CapturedDiagnostics(std::sync::Arc::clone(&diagnostics)),
+        );
+
+        service
+            .trigger()
+            .expect("fallback does not block centering");
+
+        let messages = diagnostics.messages();
+        assert!(
+            messages
+                .iter()
+                .any(|message| { message.contains("X11 warning: _GTK_WORKAREAS_D0 unavailable") })
+        );
+        assert!(
+            messages
+                .iter()
+                .any(|message| message.contains("X11 warning: RandR primary monitor unavailable"))
+        );
+        assert_eq!(service.window_system.moves.borrow().len(), 1);
+    }
+
+    #[test]
+    fn autostart_failures_are_recorded_through_the_diagnostic_port() {
+        let diagnostics = std::sync::Arc::new(FakeDiagnostics::default());
+        let service = ApplicationService::with_diagnostics(
+            FakeWindowSystem::new(ActiveWindow {
+                window: 42,
+                eligibility: Eligibility::Eligible,
+                client_geometry: Rect {
+                    x: 10,
+                    y: 20,
+                    width: 100,
+                    height: 50,
+                },
+                outer_geometry: Rect {
+                    x: 10,
+                    y: 20,
+                    width: 100,
+                    height: 50,
+                },
+                frame_extents: FrameExtents::default(),
+            }),
+            FakeAutostart::failing_enable(),
+            CapturedDiagnostics(std::sync::Arc::clone(&diagnostics)),
+        );
+
+        assert!(
+            service
+                .request(Request::Autostart(AutostartRequest::On))
+                .is_err()
+        );
+        let messages = diagnostics.messages();
+        assert!(
+            messages
+                .iter()
+                .any(|message| message.contains("autostart error: cannot write"))
         );
     }
 
@@ -704,6 +1121,7 @@ mod tests {
                 frame_extents: FrameExtents::default(),
             }),
             work_areas: Vec::new(),
+            work_area_diagnostics: Vec::new(),
             work_area_error: true,
             snapshots: RefCell::new(0),
             moves: RefCell::new(Vec::new()),
@@ -870,6 +1288,7 @@ mod tests {
                     height: 800,
                 },
             ],
+            work_area_diagnostics: Vec::new(),
             work_area_error: false,
             snapshots: RefCell::new(0),
             moves: RefCell::new(Vec::new()),
@@ -936,6 +1355,7 @@ mod tests {
             primary_index: None,
             source: crate::system::WorkAreaSource::GtkPerDesktop,
             source_fallback: None,
+            diagnostics: Vec::new(),
         };
         let outer = Rect {
             x: 900,
@@ -979,6 +1399,7 @@ mod tests {
             primary_index: Some(8),
             source: crate::system::WorkAreaSource::GtkPerDesktop,
             source_fallback: None,
+            diagnostics: Vec::new(),
         };
         let outer = Rect {
             x: 900,
@@ -1022,6 +1443,7 @@ mod tests {
             primary_index: Some(5),
             source: crate::system::WorkAreaSource::GtkPerDesktop,
             source_fallback: None,
+            diagnostics: Vec::new(),
         };
         let outer = Rect {
             x: 300,
@@ -1065,6 +1487,7 @@ mod tests {
             primary_index: None,
             source: crate::system::WorkAreaSource::GtkPerDesktop,
             source_fallback: None,
+            diagnostics: Vec::new(),
         };
 
         assert_eq!(
@@ -1099,6 +1522,7 @@ mod tests {
                     primary_index: None,
                     source: crate::system::WorkAreaSource::NetCurrentDesktop,
                     source_fallback: None,
+                    diagnostics: Vec::new(),
                 })
             }
 

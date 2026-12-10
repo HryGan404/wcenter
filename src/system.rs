@@ -75,6 +75,13 @@ pub struct WorkAreaSnapshot {
     pub primary_index: Option<usize>,
     pub source: WorkAreaSource,
     pub source_fallback: Option<WorkAreaSourceFallback>,
+    pub diagnostics: Vec<SystemDiagnostic>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum SystemDiagnostic {
+    WorkAreaFallback(String),
+    PrimaryWorkAreaUnavailable(String),
 }
 
 impl WorkAreaSnapshot {
