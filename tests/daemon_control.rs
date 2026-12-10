@@ -156,6 +156,12 @@ impl TestSession {
         command
     }
 
+    fn command_ignoring_fixture_stderr(&self) -> Command {
+        let mut command = self.command();
+        command.stderr(Stdio::null());
+        command
+    }
+
     fn run(&self, arguments: &[&str]) -> Output {
         self.command()
             .args(arguments)
@@ -325,6 +331,23 @@ impl TestSession {
             "wcenter control surface did not become ready:\n{}",
             std::fs::read_to_string(&self.stderr_path).unwrap_or_default()
         );
+    }
+
+    fn wait_for_control_without_stderr_file(&self) {
+        let deadline = Instant::now() + WAIT;
+        while Instant::now() < deadline {
+            if self.name_is_owned()
+                && self
+                    .command_ignoring_fixture_stderr()
+                    .args(["status"])
+                    .output()
+                    .is_ok_and(|output| output.status.success())
+            {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        panic!("wcenter control surface did not become ready");
     }
 
     fn wait_for_empty_control(&self) {
@@ -1203,6 +1226,44 @@ fn real_binary_autostart_reports_missing_home_without_touching_files() {
     assert_success(&session.run(&["quit"]));
     let mut first = first;
     assert!(first.wait().success());
+}
+
+#[test]
+fn release_environment_without_usable_state_root_does_not_write_in_the_current_directory() {
+    let _guard = SERIAL
+        .get_or_init(Default::default)
+        .lock()
+        .expect("serial test lock");
+    let session = TestSession::start();
+    let cwd = session.state_home.join("working-directory");
+    std::fs::create_dir_all(&cwd).expect("create isolated working directory");
+    let env_cases = [
+        ("empty-xdg", "", ""),
+        ("missing-home", "", "HOME"),
+        ("relative-home", "", "relative"),
+        ("relative-xdg", "relative/state", ""),
+    ];
+    for (label, xdg, home) in env_cases {
+        let stderr = session.state_home.join(format!("{label}.stderr"));
+        let mut command = session.command();
+        command.current_dir(&cwd).env("XDG_STATE_HOME", xdg);
+        if home == "HOME" {
+            command.env_remove("HOME");
+        } else {
+            command.env("HOME", home);
+        }
+        command.stderr(Stdio::from(
+            std::fs::File::create(&stderr).expect("create stderr"),
+        ));
+        let mut daemon = ChildGuard::new(command.spawn().expect("spawn wcenter"));
+        session.wait_for_control_without_stderr_file();
+        assert!(session.run(&["quit"]).status.success());
+        assert!(daemon.wait().success());
+        assert!(
+            !cwd.join(".local").exists(),
+            "{label} must not write under the current directory"
+        );
+    }
 }
 
 #[test]
