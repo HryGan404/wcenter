@@ -4,7 +4,9 @@
 //! behavior can be tested without a display or system tray host.
 
 use crate::application::{ApplicationService, Request, Response, RunState};
+use crate::logging::{DiagnosticSink, Diagnostics};
 use crate::system::WindowSystem;
+use std::sync::Arc;
 
 const WATCHER_NAME: &str = "org.kde.StatusNotifierWatcher";
 const WATCHER_PATH: &str = "/StatusNotifierWatcher";
@@ -138,7 +140,8 @@ pub struct TrayRuntime<W>
 where
     W: WindowSystem + Send + Sync + 'static,
 {
-    service: std::sync::Arc<ApplicationService<W>>,
+    service: Arc<ApplicationService<W>>,
+    diagnostics: Arc<dyn Diagnostics + Send + Sync>,
     // Keep the indicator alive while connected. `connection-changed(false)`
     // permanently removes it so it cannot reconnect to a later watcher.
     _indicator: std::rc::Rc<std::cell::RefCell<Option<appindicator3::Indicator>>>,
@@ -148,23 +151,6 @@ where
     _quit: gtk::MenuItem,
     syncing_autostart: std::rc::Rc<std::cell::Cell<bool>>,
     last_refresh: std::cell::Cell<std::time::Instant>,
-    quit_requested: std::sync::Arc<std::sync::atomic::AtomicBool>,
-}
-
-pub struct TrayInitialization<W>
-where
-    W: WindowSystem + Send + Sync + 'static,
-{
-    runtime: Option<TrayRuntime<W>>,
-}
-
-impl<W> TrayInitialization<W>
-where
-    W: WindowSystem + Send + Sync + 'static,
-{
-    pub fn into_runtime(self) -> Option<TrayRuntime<W>> {
-        self.runtime
-    }
 }
 
 impl<W> TrayRuntime<W>
@@ -172,9 +158,8 @@ where
     W: WindowSystem + Send + Sync + 'static,
 {
     pub fn refresh(&self) {
-        if let Ok(model) = MenuModel::from_service(&self.service) {
-            apply_menu_model(self, &model);
-        }
+        let callback_effects = TrayCallbackEffects::for_diagnostics(Arc::clone(&self.diagnostics));
+        refresh_with_effects(self, &callback_effects);
         self.last_refresh.set(std::time::Instant::now());
     }
 
@@ -186,28 +171,110 @@ where
             self.refresh();
         }
     }
+}
 
-    pub fn quit_requested(&self) -> bool {
-        self.quit_requested
-            .load(std::sync::atomic::Ordering::Acquire)
+#[derive(Clone)]
+struct TrayDiagnosticSink(Arc<dyn Diagnostics + Send + Sync>);
+
+impl TrayDiagnosticSink {
+    fn tray_error(&self, error: &str) {
+        self.0.tray_error(error);
     }
 }
 
-fn apply_menu_model<W>(runtime: &TrayRuntime<W>, model: &MenuModel)
-where
-    W: WindowSystem + Send + Sync + 'static,
+#[derive(Clone)]
+struct TrayCallbackEffects {
+    diagnostics: TrayDiagnosticSink,
+    stderr: DiagnosticSink,
+}
+
+impl TrayCallbackEffects {
+    fn for_diagnostics(diagnostics: Arc<dyn Diagnostics + Send + Sync>) -> Self {
+        Self {
+            diagnostics: TrayDiagnosticSink(diagnostics),
+            stderr: Arc::new(crate::logging::stderr_diagnostic),
+        }
+    }
+
+    fn error(&self, error: impl std::fmt::Display) {
+        let message = format!("tray error: {error}");
+        let logger = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.diagnostics.tray_error(&error.to_string());
+        }));
+        if logger.is_err() {
+            (self.stderr)(&message);
+        }
+    }
+}
+
+fn update_autostart_with_effects<W>(
+    service: &ApplicationService<W>,
+    pause: &gtk::MenuItem,
+    autostart: &gtk::CheckMenuItem,
+    syncing: &std::cell::Cell<bool>,
+    effects: &TrayCallbackEffects,
+) where
+    W: WindowSystem,
+{
+    if let Err(error) = dispatch(service, MenuAction::ToggleAutostart) {
+        effects.error(&error);
+    }
+    sync_menu_item_with_effects(service, pause, autostart, syncing, effects);
+}
+
+fn sync_pause_label_with_effects<W>(
+    service: &ApplicationService<W>,
+    pause: &gtk::MenuItem,
+    effects: &TrayCallbackEffects,
+) where
+    W: WindowSystem,
 {
     use gtk::prelude::*;
 
-    runtime.pause.set_label(model.items[0].label);
-    runtime.syncing_autostart.set(true);
-    let checked = model.items[1].checked.unwrap_or(false);
-    if runtime.autostart.is_active() == checked {
-        runtime.autostart.set_inconsistent(false);
-    } else {
-        runtime.autostart.set_active(checked);
+    match MenuModel::from_service(service) {
+        Ok(model) => pause.set_label(model.items[0].label),
+        Err(error) => effects.error(&error),
     }
-    runtime.syncing_autostart.set(false);
+}
+
+fn sync_menu_item_with_effects<W>(
+    service: &ApplicationService<W>,
+    pause: &gtk::MenuItem,
+    autostart: &gtk::CheckMenuItem,
+    syncing: &std::cell::Cell<bool>,
+    effects: &TrayCallbackEffects,
+) where
+    W: WindowSystem,
+{
+    use gtk::prelude::*;
+
+    match MenuModel::from_service(service) {
+        Ok(model) => {
+            pause.set_label(model.items[0].label);
+            syncing.set(true);
+            let checked = model.items[1].checked.unwrap_or(false);
+            if autostart.is_active() == checked {
+                autostart.set_inconsistent(false);
+            } else {
+                autostart.set_active(checked);
+            }
+            syncing.set(false);
+        }
+        Err(error) => effects.error(&error),
+    }
+}
+
+fn refresh_with_effects<W>(runtime: &TrayRuntime<W>, effects: &TrayCallbackEffects)
+where
+    W: WindowSystem + Send + Sync + 'static,
+{
+    sync_menu_item_with_effects(
+        &runtime.service,
+        &runtime.pause,
+        &runtime.autostart,
+        &runtime.syncing_autostart,
+        effects,
+    );
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -216,19 +283,11 @@ pub enum TrayError {
     Gtk(String),
 }
 
-pub fn initialize<W>(
-    service: std::sync::Arc<ApplicationService<W>>,
-) -> Result<TrayInitialization<W>, TrayError>
-where
-    W: WindowSystem + Send + Sync + 'static,
-{
-    initialize_with_host_state(service, detect_host())
-}
-
 pub fn initialize_with_host_state<W>(
-    service: std::sync::Arc<ApplicationService<W>>,
+    service: Arc<ApplicationService<W>>,
+    diagnostics: Arc<dyn Diagnostics + Send + Sync>,
     host: HostState,
-) -> Result<TrayInitialization<W>, TrayError>
+) -> Result<Option<TrayRuntime<W>>, TrayError>
 where
     W: WindowSystem + Send + Sync + 'static,
 {
@@ -236,11 +295,11 @@ where
     use gtk::prelude::*;
 
     if startup_action(host) == StartupAction::WarnAndContinue {
-        return Ok(TrayInitialization { runtime: None });
+        return Ok(None);
     }
 
     gtk::init().map_err(|error| TrayError::Gtk(error.to_string()))?;
-    let quit_requested = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let callback_effects = TrayCallbackEffects::for_diagnostics(Arc::clone(&diagnostics));
 
     let menu = gtk::Menu::new();
     let pause = gtk::MenuItem::with_label("Pause");
@@ -253,17 +312,17 @@ where
 
     let syncing_autostart = std::rc::Rc::new(std::cell::Cell::new(false));
     {
-        let service_pause = std::sync::Arc::clone(&service);
+        let service_pause = Arc::clone(&service);
+        let diagnostics_pause = callback_effects.clone();
         let pause_item = pause.clone();
         pause.connect_activate(move |_| {
             if let Err(error) = dispatch(&service_pause, MenuAction::TogglePause) {
-                crate::logging::diagnostic(&format!("tray pause/resume failed: {error}"));
+                diagnostics_pause.error(&error);
             }
-            if let Ok(model) = MenuModel::from_service(&service_pause) {
-                pause_item.set_label(model.items[0].label);
-            }
+            sync_pause_label_with_effects(&service_pause, &pause_item, &diagnostics_pause);
         });
-        let service_autostart = std::sync::Arc::clone(&service);
+        let service_autostart = Arc::clone(&service);
+        let diagnostics_autostart = callback_effects.clone();
         let autostart_syncing = std::rc::Rc::clone(&syncing_autostart);
         let runtime_for_autostart = (pause.clone(), autostart.clone(), autostart_syncing.clone());
         autostart.connect_toggled(move |item| {
@@ -271,32 +330,23 @@ where
                 gtk::glib::signal_stop_emission_by_name(item, "toggled");
                 return;
             }
-            if let Err(error) = dispatch(&service_autostart, MenuAction::ToggleAutostart) {
-                crate::logging::diagnostic(&format!("tray autostart failed: {error}"));
-            }
-            if let Ok(model) = MenuModel::from_service(&service_autostart) {
-                let (pause, _, syncing) = &runtime_for_autostart;
-                pause.set_label(model.items[0].label);
-                syncing.set(true);
-                let checked = model.items[1].checked.unwrap_or(false);
-                if item.is_active() == checked {
-                    item.set_inconsistent(false);
-                } else {
-                    item.set_active(checked);
-                }
-                gtk::glib::signal_stop_emission_by_name(item, "toggled");
-                syncing.set(false);
-            }
+            let (pause, _, syncing) = &runtime_for_autostart;
+            update_autostart_with_effects(
+                &service_autostart,
+                pause,
+                item,
+                syncing,
+                &diagnostics_autostart,
+            );
+            gtk::glib::signal_stop_emission_by_name(item, "toggled");
         });
-        let service_quit = std::sync::Arc::clone(&service);
-        let quit_requested_for_callback = std::sync::Arc::clone(&quit_requested);
+        let service_quit = Arc::clone(&service);
+        let diagnostics_quit = callback_effects.clone();
         quit.connect_activate(move |_| match dispatch(&service_quit, MenuAction::Quit) {
-            Ok(MenuActionOutcome::QuitRequested) => {
-                quit_requested_for_callback.store(true, std::sync::atomic::Ordering::Release);
-            }
+            Ok(MenuActionOutcome::QuitRequested) => {}
             Ok(MenuActionOutcome::Continue) => {}
             Err(error) => {
-                crate::logging::diagnostic(&format!("tray quit failed: {error}"));
+                diagnostics_quit.error(&error);
             }
         });
     }
@@ -339,6 +389,7 @@ where
 
     let runtime = TrayRuntime {
         service,
+        diagnostics,
         _indicator: indicator,
         _menu: menu,
         pause,
@@ -346,12 +397,9 @@ where
         _quit: quit,
         syncing_autostart,
         last_refresh: std::cell::Cell::new(std::time::Instant::now()),
-        quit_requested,
     };
     runtime.refresh();
-    Ok(TrayInitialization {
-        runtime: Some(runtime),
-    })
+    Ok(Some(runtime))
 }
 
 fn indicator_app_ready() {
@@ -360,7 +408,7 @@ fn indicator_app_ready() {
     }
 }
 
-fn detect_host() -> HostState {
+pub fn probe_host_state() -> HostState {
     let available = crate::control::call_control_on_bus(
         WATCHER_NAME,
         WATCHER_PATH,
@@ -384,17 +432,13 @@ fn detect_host() -> HostState {
     }
 }
 
-pub fn probe_host_state() -> HostState {
-    detect_host()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::application::Rect;
     use crate::autostart::{Autostart, AutostartError};
     use crate::system::{
-        ActiveWindow, MoveTarget, SystemError, WorkAreaCandidate, WorkAreaSnapshot, WorkAreaSource,
+        CurrentWindow, MoveTarget, SystemError, WorkAreaCandidate, WorkAreaSnapshot, WorkAreaSource,
     };
 
     struct NoopWindowSystem;
@@ -427,7 +471,7 @@ mod tests {
     }
 
     impl WindowSystem for NoopWindowSystem {
-        fn snapshot_active_window(&self) -> Result<Option<ActiveWindow>, SystemError> {
+        fn snapshot_current_window(&self) -> Result<Option<CurrentWindow>, SystemError> {
             Ok(None)
         }
 
@@ -456,6 +500,36 @@ mod tests {
         ) -> Result<(), SystemError> {
             Ok(())
         }
+    }
+
+    #[derive(Default)]
+    struct FakeDiagnostics {
+        errors: std::sync::Mutex<Vec<String>>,
+        panic_on_error: bool,
+    }
+
+    impl Diagnostics for FakeDiagnostics {
+        fn started(&self) {}
+        fn stopped(&self) {}
+        fn paused(&self) {}
+        fn resumed(&self) {}
+        fn trigger_registered(&self) {}
+        fn trigger_registration_failed(&self, _error: &str) {}
+        fn trigger_succeeded(&self, _outcome: crate::application::TriggerOutcome) {}
+        fn trigger_skipped(&self, _window: Option<u32>, _reason: &str) {}
+        fn x11_warning(&self, _message: &str) {}
+        fn x11_error(&self, _error: &str) {}
+        fn dbus_error(&self, _error: &str) {}
+        fn tray_error(&self, error: &str) {
+            if self.panic_on_error {
+                panic!("fake diagnostics unavailable");
+            }
+            self.errors
+                .lock()
+                .expect("fake diagnostics mutex poisoned")
+                .push(error.to_owned());
+        }
+        fn autostart_error(&self, _error: &str) {}
     }
 
     #[test]
@@ -524,9 +598,83 @@ mod tests {
     fn quit_action_requests_quit_without_centering() {
         let service = ApplicationService::new(NoopWindowSystem, FakeAutostart::disabled());
 
+        assert!(!service.shutdown().requested());
         assert_eq!(
             dispatch(&service, MenuAction::Quit).expect("quit through tray"),
             MenuActionOutcome::QuitRequested
+        );
+        assert!(service.shutdown().requested());
+    }
+
+    #[test]
+    fn callback_errors_use_the_injected_diagnostic_port() {
+        let diagnostics = Arc::new(FakeDiagnostics::default());
+        let effects = TrayCallbackEffects::for_diagnostics(
+            Arc::clone(&diagnostics) as Arc<dyn Diagnostics + Send + Sync>
+        );
+
+        effects.error("menu callback failed");
+
+        assert_eq!(
+            *diagnostics
+                .errors
+                .lock()
+                .expect("fake diagnostics mutex poisoned"),
+            vec!["menu callback failed"]
+        );
+    }
+
+    #[test]
+    fn tray_failures_use_the_shared_diagnostics_and_stderr_fallback() {
+        let diagnostics = Arc::new(FakeDiagnostics::default());
+        let fallback = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let fallback_messages = Arc::clone(&fallback);
+        let effects = TrayCallbackEffects {
+            diagnostics: TrayDiagnosticSink(
+                Arc::clone(&diagnostics) as Arc<dyn Diagnostics + Send + Sync>
+            ),
+            stderr: Arc::new(move |message| {
+                fallback_messages
+                    .lock()
+                    .expect("fallback mutex poisoned")
+                    .push(message.to_owned());
+            }),
+        };
+
+        effects.error("menu callback failed");
+
+        assert_eq!(
+            *diagnostics
+                .errors
+                .lock()
+                .expect("fake diagnostics mutex poisoned"),
+            vec!["menu callback failed"]
+        );
+        assert!(fallback.lock().expect("fallback mutex poisoned").is_empty());
+    }
+
+    #[test]
+    fn tray_failure_logging_falls_back_to_stderr_when_the_diagnostic_port_panics() {
+        let fallback = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let fallback_messages = Arc::clone(&fallback);
+        let effects = TrayCallbackEffects {
+            diagnostics: TrayDiagnosticSink(Arc::new(FakeDiagnostics {
+                errors: std::sync::Mutex::new(Vec::new()),
+                panic_on_error: true,
+            })),
+            stderr: Arc::new(move |message| {
+                fallback_messages
+                    .lock()
+                    .expect("fallback mutex poisoned")
+                    .push(message.to_owned());
+            }),
+        };
+
+        effects.error("menu callback failed");
+
+        assert_eq!(
+            *fallback.lock().expect("fallback mutex poisoned"),
+            vec!["tray error: menu callback failed"]
         );
     }
 

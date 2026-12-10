@@ -14,8 +14,9 @@ use x11rb::rust_connection::RustConnection;
 
 use crate::application::Rect;
 use crate::system::{
-    ActiveWindow, Eligibility, FrameExtents, MoveTarget, SkipReason, SystemDiagnostic, SystemError,
-    WindowSystem, WorkAreaCandidate, WorkAreaSnapshot, WorkAreaSource, WorkAreaSourceFallback,
+    CurrentWindow, Eligibility, FrameExtents, MoveTarget, SkipReason, SystemDiagnostic,
+    SystemError, WindowSystem, WorkAreaCandidate, WorkAreaSnapshot, WorkAreaSource,
+    WorkAreaSourceFallback,
 };
 
 const NET_ACTIVE_WINDOW: &str = "_NET_ACTIVE_WINDOW";
@@ -81,7 +82,7 @@ impl Drop for X11WindowSystem {
 
 #[derive(Clone, Copy)]
 struct Atoms {
-    active_window: Atom,
+    current_window: Atom,
     workarea: Atom,
     move_resize_window: Atom,
     client_list: Atom,
@@ -262,9 +263,9 @@ impl X11WindowSystem {
         decode_property_u32(&reply, AtomEnum::CARDINAL.into()).map(Some)
     }
 
-    fn active_window_id(&self) -> Result<Option<Window>, X11Error> {
+    fn current_window_id(&self) -> Result<Option<Window>, X11Error> {
         let id = self
-            .read_optional_property_u32(self.root, self.atoms.active_window)?
+            .read_optional_property_u32(self.root, self.atoms.current_window)?
             .first()
             .copied()
             .unwrap_or(0);
@@ -340,13 +341,13 @@ impl X11WindowSystem {
         window >= setup.resource_id_base && window < end
     }
 
-    fn is_mapped(&self, window: Window) -> bool {
+    fn is_mapped(&self, window: Window) -> Result<bool, X11Error> {
         self.connection
             .get_window_attributes(window)
-            .map(|cookie| cookie.reply())
-            .ok()
-            .and_then(Result::ok)
-            .is_some_and(|reply| reply.map_state == MapState::VIEWABLE)
+            .map_err(X11Error::from)?
+            .reply()
+            .map(|reply| reply.map_state == MapState::VIEWABLE)
+            .map_err(X11Error::from)
     }
 
     fn has_atom(&self, window: Window, property: Atom, required: Atom) -> Result<bool, X11Error> {
@@ -389,10 +390,10 @@ impl X11WindowSystem {
         Ok((client, extents, outer_geometry(client, extents)))
     }
 
-    fn read_window_snapshot(&self, window: Window) -> Result<Option<ActiveWindow>, X11Error> {
+    fn read_window_snapshot(&self, window: Window) -> Result<Option<CurrentWindow>, X11Error> {
         let eligibility = self.eligibility(window)?;
         let (client, frame_extents, outer) = self.window_geometry(window)?;
-        Ok(Some(ActiveWindow {
+        Ok(Some(CurrentWindow {
             window,
             eligibility,
             client_geometry: client,
@@ -406,7 +407,7 @@ impl X11WindowSystem {
         if !managed {
             return Ok(Eligibility::Ineligible(SkipReason::NotInClientList));
         }
-        if !self.is_mapped(window) {
+        if !self.is_mapped(window)? {
             return Ok(Eligibility::Ineligible(SkipReason::NotMapped));
         }
         if self.has_atom(window, self.atoms.state, self.atoms.hidden)? {
@@ -445,12 +446,12 @@ impl X11WindowSystem {
 }
 
 impl WindowSystem for X11WindowSystem {
-    fn snapshot_active_window(&self) -> Result<Option<ActiveWindow>, SystemError> {
-        let Some(window) = self.active_window_id()? else {
+    fn snapshot_current_window(&self) -> Result<Option<CurrentWindow>, SystemError> {
+        let Some(window) = self.current_window_id()? else {
             return Ok(None);
         };
         if self.owns_window(window) {
-            return Ok(Some(ActiveWindow {
+            return Ok(Some(CurrentWindow {
                 window,
                 eligibility: Eligibility::Ineligible(SkipReason::SelfWindow),
                 client_geometry: Rect {
@@ -605,7 +606,7 @@ impl Atoms {
 
     fn intern(connection: &RustConnection) -> Result<Self, X11Error> {
         Ok(Self {
-            active_window: intern(connection, NET_ACTIVE_WINDOW)?,
+            current_window: intern(connection, NET_ACTIVE_WINDOW)?,
             workarea: intern(connection, NET_WORKAREA)?,
             move_resize_window: intern(connection, NET_MOVERESIZE_WINDOW)?,
             client_list: intern(connection, NET_CLIENT_LIST)?,
@@ -648,7 +649,7 @@ impl Atoms {
             .map_err(|_| X11Error::InvalidCapability("_NET_SUPPORTED"))?;
         let supported: HashSet<u32> = supported.into_iter().collect();
         for (atom, name) in [
-            (self.active_window, NET_ACTIVE_WINDOW),
+            (self.current_window, NET_ACTIVE_WINDOW),
             (self.workarea, NET_WORKAREA),
             (self.move_resize_window, NET_MOVERESIZE_WINDOW),
         ] {
@@ -661,7 +662,7 @@ impl Atoms {
             .get_property(
                 false,
                 root,
-                self.active_window,
+                self.current_window,
                 AtomEnum::WINDOW,
                 0,
                 u32::MAX,
@@ -1599,7 +1600,7 @@ mod tests {
                 supported,
                 AtomEnum::ATOM,
                 &[
-                    atoms.active_window,
+                    atoms.current_window,
                     atoms.workarea,
                     atoms.move_resize_window,
                 ],
@@ -1610,7 +1611,7 @@ mod tests {
         set_property32(
             &connection,
             root,
-            atoms.active_window,
+            atoms.current_window,
             AtomEnum::WINDOW.into(),
             &[0],
         );
@@ -1791,7 +1792,7 @@ mod tests {
             supported,
             AtomEnum::ATOM.into(),
             &[
-                atoms.active_window,
+                atoms.current_window,
                 atoms.workarea,
                 atoms.move_resize_window,
             ],
@@ -1799,7 +1800,7 @@ mod tests {
         set_property32(
             &connection,
             root,
-            atoms.active_window,
+            atoms.current_window,
             AtomEnum::WINDOW.into(),
             &[0],
         );
@@ -1810,7 +1811,7 @@ mod tests {
 
         for (property, type_, values) in [
             (supported, AtomEnum::CARDINAL.into(), vec![0]),
-            (atoms.active_window, AtomEnum::STRING.into(), vec![0]),
+            (atoms.current_window, AtomEnum::STRING.into(), vec![0]),
             (atoms.workarea, AtomEnum::WINDOW.into(), vec![0]),
         ] {
             set_property32(&connection, root, property, type_, &values);
@@ -1832,19 +1833,19 @@ mod tests {
             supported,
             AtomEnum::ATOM.into(),
             &[
-                atoms.active_window,
+                atoms.current_window,
                 atoms.workarea,
                 atoms.move_resize_window,
             ],
         );
         set_cardinal(&connection, root, atoms.workarea, &[0, 0, 1920, 1080]);
-        let active_window = make_window(&connection, root);
+        let current_window = make_window(&connection, root);
         set_property32(
             &connection,
             root,
-            atoms.active_window,
+            atoms.current_window,
             AtomEnum::WINDOW.into(),
-            &[active_window],
+            &[current_window],
         );
         connection
             .delete_property(root, atoms.workarea)
@@ -1857,10 +1858,10 @@ mod tests {
         ));
 
         connection
-            .destroy_window(active_window)
-            .expect("destroy active window")
+            .destroy_window(current_window)
+            .expect("destroy current window")
             .check()
-            .expect("active window destroyed");
+            .expect("current window destroyed");
     }
 
     #[test]
@@ -1881,7 +1882,7 @@ mod tests {
                 supported,
                 AtomEnum::ATOM,
                 &[
-                    atoms.active_window,
+                    atoms.current_window,
                     atoms.workarea,
                     atoms.move_resize_window,
                 ],
@@ -1895,12 +1896,12 @@ mod tests {
         set_property32(
             &connection,
             root,
-            atoms.active_window,
+            atoms.current_window,
             AtomEnum::WINDOW.into(),
             &[window],
         );
-        let active = read_property(&connection, root, atoms.active_window);
-        assert_eq!(active, vec![window]);
+        let current = read_property(&connection, root, atoms.current_window);
+        assert_eq!(current, vec![window]);
 
         set_property32(
             &connection,
@@ -1981,7 +1982,7 @@ mod tests {
             supported,
             AtomEnum::ATOM.into(),
             &[
-                atoms.active_window,
+                atoms.current_window,
                 atoms.workarea,
                 atoms.move_resize_window,
             ],
@@ -1989,7 +1990,7 @@ mod tests {
         set_property32(
             connection,
             root,
-            atoms.active_window,
+            atoms.current_window,
             AtomEnum::WINDOW.into(),
             &[0],
         );
@@ -2086,7 +2087,7 @@ mod tests {
 
     #[test]
     #[ignore = "requires isolated Xvfb; run with WCENTER_TEST_DISPLAY"]
-    fn isolated_x11_trigger_snapshot_rereads_desktop_active_window_and_work_areas() {
+    fn isolated_x11_trigger_snapshot_rereads_desktop_current_window_and_work_areas() {
         let _serial = isolated_x11_test_lock();
         let (client, screen_number) = connect_isolated_x11();
         let (connection, _) = connect_isolated_x11();
@@ -2106,7 +2107,7 @@ mod tests {
         set_property32(
             &client,
             root,
-            atoms.active_window,
+            atoms.current_window,
             AtomEnum::WINDOW.into(),
             &[first],
         );
@@ -2165,9 +2166,9 @@ mod tests {
         );
         assert_eq!(
             system
-                .snapshot_active_window()
+                .snapshot_current_window()
                 .expect("first snapshot")
-                .expect("active window")
+                .expect("window")
                 .window,
             first
         );
@@ -2176,7 +2177,7 @@ mod tests {
         set_property32(
             &client,
             system.root,
-            system.atoms.active_window,
+            system.atoms.current_window,
             AtomEnum::WINDOW.into(),
             &[second],
         );
@@ -2208,9 +2209,9 @@ mod tests {
         );
         assert_eq!(
             system
-                .snapshot_active_window()
+                .snapshot_current_window()
                 .expect("second snapshot")
-                .expect("active window")
+                .expect("window")
                 .window,
             second
         );
@@ -2353,7 +2354,7 @@ mod tests {
         set_property32(
             &client,
             root,
-            atoms.active_window,
+            atoms.current_window,
             AtomEnum::WINDOW.into(),
             &[window],
         );
@@ -2441,7 +2442,7 @@ mod tests {
         set_property32(
             &client,
             root,
-            atoms.active_window,
+            atoms.current_window,
             AtomEnum::WINDOW.into(),
             &[window],
         );
@@ -2455,11 +2456,41 @@ mod tests {
         };
         assert_eq!(
             system
-                .snapshot_active_window()
+                .snapshot_current_window()
                 .expect("eligible snapshot")
-                .expect("active window")
+                .expect("window")
                 .eligibility,
             Eligibility::Eligible
+        );
+
+        client
+            .destroy_window(window)
+            .expect("destroy window")
+            .check()
+            .expect("window destroyed");
+        client.sync().expect("synchronize window destruction");
+        let error = system
+            .snapshot_current_window()
+            .expect_err("attribute lookup for a vanished window must not look like NotMapped");
+        assert!(
+            error.to_string().contains("X11"),
+            "X11 query failure must retain its concrete error: {error}"
+        );
+
+        let window = make_managed_normal_window(&client, root, &atoms, 20, 30, 300, 200);
+        set_property32(
+            &client,
+            root,
+            system.atoms.client_list,
+            AtomEnum::WINDOW.into(),
+            &[window],
+        );
+        set_property32(
+            &client,
+            root,
+            system.atoms.current_window,
+            AtomEnum::WINDOW.into(),
+            &[window],
         );
 
         for (property, values, expected) in [
@@ -2525,9 +2556,9 @@ mod tests {
             set_property32(&client, window, property, AtomEnum::ATOM.into(), &values);
             assert_eq!(
                 system
-                    .snapshot_active_window()
+                    .snapshot_current_window()
                     .expect("ineligible snapshot")
-                    .expect("active window")
+                    .expect("window")
                     .eligibility,
                 Eligibility::Ineligible(expected)
             );
@@ -2555,9 +2586,9 @@ mod tests {
         );
         assert_eq!(
             system
-                .snapshot_active_window()
+                .snapshot_current_window()
                 .expect("special window snapshot")
-                .expect("active window")
+                .expect("window")
                 .eligibility,
             Eligibility::Ineligible(SkipReason::Dock)
         );
@@ -2577,9 +2608,9 @@ mod tests {
         client.sync().expect("synchronize unmap");
         assert_eq!(
             system
-                .snapshot_active_window()
+                .snapshot_current_window()
                 .expect("unmapped snapshot")
-                .expect("active window")
+                .expect("window")
                 .eligibility,
             Eligibility::Ineligible(SkipReason::NotMapped)
         );
@@ -2593,9 +2624,9 @@ mod tests {
         );
         assert_eq!(
             system
-                .snapshot_active_window()
+                .snapshot_current_window()
                 .expect("unmanaged snapshot")
-                .expect("active window")
+                .expect("window")
                 .eligibility,
             Eligibility::Ineligible(SkipReason::NotInClientList)
         );
@@ -2629,7 +2660,7 @@ mod tests {
         set_property32(
             &client,
             root,
-            atoms.active_window,
+            atoms.current_window,
             AtomEnum::WINDOW.into(),
             &[window],
         );
@@ -2650,9 +2681,9 @@ mod tests {
             grabbed_keys: Mutex::new(Vec::new()),
         };
         let snapshot = system
-            .snapshot_active_window()
-            .expect("no active window")
-            .expect("active window");
+            .snapshot_current_window()
+            .expect("no current window")
+            .expect("window");
         assert_eq!(
             snapshot.outer_geometry,
             Rect {
@@ -2728,7 +2759,7 @@ mod tests {
         set_property32(
             &client,
             root,
-            atoms.active_window,
+            atoms.current_window,
             AtomEnum::WINDOW.into(),
             &[normal],
         );

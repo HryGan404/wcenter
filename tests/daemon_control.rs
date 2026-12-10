@@ -386,7 +386,7 @@ impl TestSession {
             std::thread::sleep(Duration::from_millis(20));
         }
         panic!(
-            "wcenter did not exit after tray Quit:\n{}",
+            "wcenter did not exit after Quit:\n{}",
             std::fs::read_to_string(&self.stderr_path).unwrap_or_default()
         );
     }
@@ -399,7 +399,7 @@ impl TestSession {
             }
             std::thread::sleep(Duration::from_millis(20));
         }
-        panic!("wcenter D-Bus name remained owned after tray Quit");
+        panic!("wcenter D-Bus name remained owned after Quit");
     }
 
     fn name_is_owned(&self) -> bool {
