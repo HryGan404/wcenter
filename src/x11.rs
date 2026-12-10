@@ -88,6 +88,7 @@ struct Atoms {
     client_list: Atom,
     window_type: Atom,
     normal: Atom,
+    kde_override: Atom,
     dialog: Atom,
     desktop: Atom,
     dock: Atom,
@@ -429,13 +430,13 @@ impl X11WindowSystem {
             self.is_window_transient(window)?,
             self.atoms.dialog,
         );
-        if let Some(reason) = types.iter().find_map(|window_type| {
-            prohibited_window_type(
-                *window_type,
-                self.atoms.normal,
-                &self.atoms.special_window_types(),
-            )
-        }) {
+        let compatibility_types = [self.atoms.kde_override];
+        if let Some(reason) = window_type_skip_reason(
+            &types,
+            self.atoms.normal,
+            &compatibility_types,
+            &self.atoms.special_window_types(),
+        ) {
             return Ok(Eligibility::Ineligible(reason));
         }
         if !self.has_atom(window, self.atoms.allowed_actions, self.atoms.move_action)? {
@@ -612,6 +613,7 @@ impl Atoms {
             client_list: intern(connection, NET_CLIENT_LIST)?,
             window_type: intern(connection, NET_WM_WINDOW_TYPE)?,
             normal: intern(connection, NET_WM_WINDOW_TYPE_NORMAL)?,
+            kde_override: intern(connection, "_KDE_NET_WM_WINDOW_TYPE_OVERRIDE")?,
             dialog: intern(connection, NET_WM_WINDOW_TYPE_DIALOG)?,
             desktop: intern(connection, "_NET_WM_WINDOW_TYPE_DESKTOP")?,
             dock: intern(connection, "_NET_WM_WINDOW_TYPE_DOCK")?,
@@ -911,6 +913,30 @@ fn prohibited_window_type(
             .find_map(|(atom, reason)| (*atom == window_type).then_some(*reason))
             .unwrap_or(SkipReason::NonNormalType),
     )
+}
+
+fn window_type_skip_reason(
+    types: &[u32],
+    normal: Atom,
+    compatibility_types: &[Atom],
+    specific_types: &[(Atom, SkipReason)],
+) -> Option<SkipReason> {
+    if let Some(reason) = types.iter().find_map(|window_type| {
+        prohibited_window_type(*window_type, normal, specific_types)
+            .filter(|reason| *reason != SkipReason::NonNormalType)
+    }) {
+        return Some(reason);
+    }
+    if types.is_empty() {
+        return None;
+    }
+    if !types.contains(&normal) {
+        return Some(SkipReason::NonNormalType);
+    }
+    (!types
+        .iter()
+        .all(|window_type| *window_type == normal || compatibility_types.contains(window_type)))
+    .then_some(SkipReason::NonNormalType)
 }
 
 fn effective_window_types(types: &[u32], managed: bool, transient: bool, dialog: Atom) -> Vec<u32> {
@@ -1545,6 +1571,23 @@ mod tests {
     fn transient_window_with_explicit_normal_type_stays_normal() {
         let types = effective_window_types(&[8], true, true, 7);
         assert_eq!(types, vec![8]);
+    }
+
+    #[test]
+    fn normal_plus_kde_override_requires_the_explicit_compatibility_set() {
+        let normal = 100;
+        let kde_override = 200;
+        let types = [kde_override, normal];
+        let specific_types = [(201, SkipReason::Dialog)];
+
+        assert_eq!(
+            window_type_skip_reason(&types, normal, &[], &specific_types),
+            Some(SkipReason::NonNormalType)
+        );
+        assert_eq!(
+            window_type_skip_reason(&types, normal, &[kde_override], &specific_types),
+            None
+        );
     }
 
     #[test]
@@ -2424,6 +2467,180 @@ mod tests {
 
     #[test]
     #[ignore = "requires isolated Xvfb; run with WCENTER_TEST_DISPLAY"]
+    fn isolated_x11_service_centers_weixin_kde_override_window_without_resizing() {
+        let _serial = isolated_x11_test_lock();
+        let (client, screen_number) = connect_isolated_x11();
+        let (connection, _) = connect_isolated_x11();
+        let root = client.setup().roots[screen_number].root;
+        let atoms = Atoms::intern(&client).expect("intern EWMH atoms");
+        set_minimal_ewmh_root(&client, root, &atoms);
+        let window = make_managed_normal_window(&client, root, &atoms, 466, 93, 500, 300);
+        let kde_override = intern(&client, "_KDE_NET_WM_WINDOW_TYPE_OVERRIDE")
+            .expect("intern KDE override window type");
+        client
+            .change_property8(
+                x11rb::protocol::xproto::PropMode::REPLACE,
+                window,
+                AtomEnum::WM_CLASS,
+                AtomEnum::STRING,
+                b"wechat\0Wechat\0",
+            )
+            .expect("set Weixin WM_CLASS")
+            .check()
+            .expect("Weixin WM_CLASS accepted");
+        set_property32(
+            &client,
+            window,
+            atoms.window_type,
+            AtomEnum::ATOM.into(),
+            &[kde_override, atoms.normal],
+        );
+        set_property32(&client, window, atoms.state, AtomEnum::ATOM.into(), &[]);
+        set_property32(
+            &client,
+            root,
+            atoms.client_list,
+            AtomEnum::WINDOW.into(),
+            &[window],
+        );
+        set_property32(
+            &client,
+            root,
+            atoms.current_window,
+            AtomEnum::WINDOW.into(),
+            &[window],
+        );
+        set_cardinal(&client, root, atoms.workarea, &[70, 27, 1_210, 997]);
+        set_cardinal(
+            &client,
+            root,
+            intern(&client, "_GTK_WORKAREAS_D0").expect("intern GTK desktop 0"),
+            &[70, 27, 1_210, 997],
+        );
+        client
+            .change_window_attributes(
+                root,
+                &x11rb::protocol::xproto::ChangeWindowAttributesAux::new()
+                    .event_mask(EventMask::SUBSTRUCTURE_REDIRECT),
+            )
+            .expect("subscribe to root move messages")
+            .check()
+            .expect("root event subscription accepted");
+        client.sync().expect("publish Weixin fixture");
+        let system = X11WindowSystem {
+            connection,
+            root,
+            atoms,
+            trigger_keycode: 0,
+            grabbed_keys: Mutex::new(Vec::new()),
+        };
+        let service = crate::application::ApplicationService::new(
+            system,
+            crate::autostart::XdgAutostart::from_parts(
+                std::env::temp_dir().join("wcenter-x11-weixin-autostart.desktop"),
+                std::env::current_exe().expect("current test executable"),
+            ),
+        );
+
+        let crate::application::Response::Centered(Some(outcome)) =
+            service.trigger().expect("Weixin Trigger succeeds")
+        else {
+            panic!("NORMAL plus KDE override with MOVE must center");
+        };
+        assert_eq!(
+            outcome.target,
+            Rect {
+                x: 425,
+                y: 375,
+                width: 500,
+                height: 300,
+            }
+        );
+
+        let move_message = receive_move_message(
+            &client,
+            window,
+            service.window_system().atoms.move_resize_window,
+        );
+        assert_eq!(
+            move_message.data.as_data32(),
+            [0x0000_0f0a, 425, 375, 500, 300]
+        );
+        client.sync().expect("synchronize move delivery");
+        let size = client
+            .get_geometry(window)
+            .expect("read Weixin size")
+            .reply()
+            .expect("Weixin size reply");
+        assert_eq!((size.width, size.height), (500, 300));
+
+        client
+            .destroy_window(window)
+            .expect("destroy Weixin fixture")
+            .check()
+            .expect("Weixin fixture destroyed");
+    }
+
+    #[test]
+    #[ignore = "requires isolated Xvfb; run with WCENTER_TEST_DISPLAY"]
+    fn isolated_x11_kde_override_without_normal_is_non_normal() {
+        let _serial = isolated_x11_test_lock();
+        let (client, screen_number) = connect_isolated_x11();
+        let (connection, _) = connect_isolated_x11();
+        let root = client.setup().roots[screen_number].root;
+        let atoms = Atoms::intern(&client).expect("intern EWMH atoms");
+        set_minimal_ewmh_root(&client, root, &atoms);
+        let window = make_managed_normal_window(&client, root, &atoms, 20, 30, 300, 200);
+        let kde_override = intern(&client, "_KDE_NET_WM_WINDOW_TYPE_OVERRIDE")
+            .expect("intern KDE override window type");
+        set_property32(
+            &client,
+            window,
+            atoms.window_type,
+            AtomEnum::ATOM.into(),
+            &[kde_override],
+        );
+        set_property32(
+            &client,
+            root,
+            atoms.client_list,
+            AtomEnum::WINDOW.into(),
+            &[window],
+        );
+        set_property32(
+            &client,
+            root,
+            atoms.current_window,
+            AtomEnum::WINDOW.into(),
+            &[window],
+        );
+        client.sync().expect("publish KDE override fixture");
+        let system = X11WindowSystem {
+            connection,
+            root,
+            atoms,
+            trigger_keycode: 0,
+            grabbed_keys: Mutex::new(Vec::new()),
+        };
+
+        assert_eq!(
+            system
+                .snapshot_current_window()
+                .expect("override snapshot")
+                .expect("window")
+                .eligibility,
+            Eligibility::Ineligible(SkipReason::NonNormalType)
+        );
+
+        client
+            .destroy_window(window)
+            .expect("destroy KDE override fixture")
+            .check()
+            .expect("KDE override fixture destroyed");
+    }
+
+    #[test]
+    #[ignore = "requires isolated Xvfb; run with WCENTER_TEST_DISPLAY"]
     fn isolated_x11_eligibility_rejects_special_states_types_and_non_movable_windows() {
         let _serial = isolated_x11_test_lock();
         let (client, screen_number) = connect_isolated_x11();
@@ -2461,6 +2678,87 @@ mod tests {
                 .expect("window")
                 .eligibility,
             Eligibility::Eligible
+        );
+        let kde_override = intern(&client, "_KDE_NET_WM_WINDOW_TYPE_OVERRIDE")
+            .expect("intern KDE override window type");
+        set_property32(
+            &client,
+            window,
+            system.atoms.window_type,
+            AtomEnum::ATOM.into(),
+            &[system.atoms.normal, kde_override],
+        );
+        assert_eq!(
+            system
+                .snapshot_current_window()
+                .expect("normal plus override snapshot")
+                .expect("window")
+                .eligibility,
+            Eligibility::Eligible
+        );
+        set_property32(
+            &client,
+            window,
+            system.atoms.allowed_actions,
+            AtomEnum::ATOM.into(),
+            &[],
+        );
+        assert_eq!(
+            system
+                .snapshot_current_window()
+                .expect("normal plus override without MOVE snapshot")
+                .expect("window")
+                .eligibility,
+            Eligibility::Ineligible(SkipReason::MoveNotAllowed)
+        );
+        set_property32(
+            &client,
+            window,
+            system.atoms.allowed_actions,
+            AtomEnum::ATOM.into(),
+            &[system.atoms.move_action],
+        );
+        client
+            .delete_property(window, system.atoms.window_type)
+            .expect("remove window type")
+            .check()
+            .expect("window type removed");
+        assert_eq!(
+            system
+                .snapshot_current_window()
+                .expect("untyped normal snapshot")
+                .expect("window")
+                .eligibility,
+            Eligibility::Eligible
+        );
+        set_property32(
+            &client,
+            window,
+            system.atoms.window_type,
+            AtomEnum::ATOM.into(),
+            &[system.atoms.normal],
+        );
+        set_property32(
+            &client,
+            window,
+            system.atoms.allowed_actions,
+            AtomEnum::ATOM.into(),
+            &[],
+        );
+        assert_eq!(
+            system
+                .snapshot_current_window()
+                .expect("non-movable normal snapshot")
+                .expect("window")
+                .eligibility,
+            Eligibility::Ineligible(SkipReason::MoveNotAllowed)
+        );
+        set_property32(
+            &client,
+            window,
+            system.atoms.allowed_actions,
+            AtomEnum::ATOM.into(),
+            &[system.atoms.move_action],
         );
 
         client
@@ -2521,6 +2819,16 @@ mod tests {
             ),
             (
                 system.atoms.window_type,
+                vec![
+                    system.atoms.normal,
+                    intern(&client, "_KDE_NET_WM_WINDOW_TYPE_OVERRIDE")
+                        .expect("intern KDE override window type"),
+                    system.atoms.dialog,
+                ],
+                SkipReason::Dialog,
+            ),
+            (
+                system.atoms.window_type,
                 vec![system.atoms.desktop],
                 SkipReason::Desktop,
             ),
@@ -2528,6 +2836,15 @@ mod tests {
                 system.atoms.window_type,
                 vec![system.atoms.dock],
                 SkipReason::Dock,
+            ),
+            (
+                system.atoms.window_type,
+                vec![
+                    system.atoms.normal,
+                    intern(&client, "_WCENTER_TEST_UNKNOWN_WINDOW_TYPE")
+                        .expect("intern unknown window type"),
+                ],
+                SkipReason::NonNormalType,
             ),
             (
                 system.atoms.allowed_actions,
@@ -2558,6 +2875,37 @@ mod tests {
                 system
                     .snapshot_current_window()
                     .expect("ineligible snapshot")
+                    .expect("window")
+                    .eligibility,
+                Eligibility::Ineligible(expected)
+            );
+        }
+        for (window_type, expected) in system.atoms.special_window_types() {
+            set_property32(
+                &client,
+                window,
+                system.atoms.state,
+                AtomEnum::ATOM.into(),
+                &[],
+            );
+            set_property32(
+                &client,
+                window,
+                system.atoms.window_type,
+                AtomEnum::ATOM.into(),
+                &[system.atoms.normal, kde_override, window_type],
+            );
+            set_property32(
+                &client,
+                window,
+                system.atoms.allowed_actions,
+                AtomEnum::ATOM.into(),
+                &[system.atoms.move_action],
+            );
+            assert_eq!(
+                system
+                    .snapshot_current_window()
+                    .expect("known prohibited combination snapshot")
                     .expect("window")
                     .eligibility,
                 Eligibility::Ineligible(expected)

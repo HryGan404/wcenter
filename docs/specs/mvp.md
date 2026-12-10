@@ -100,10 +100,11 @@ MVP 的公开契约不保证焦点应用同时收到 `Ctrl+Alt+C`。隔离实验
 
 - 位于 `_NET_CLIENT_LIST` 中，是顶层客户端窗口。
 - 窗口已映射且不是 `_NET_WM_STATE_HIDDEN`。
-- 窗口类型为 `_NET_WM_WINDOW_TYPE_NORMAL`；按 EWMH 语义，缺少类型时可视为普通窗口。
+- 窗口类型为 `_NET_WM_WINDOW_TYPE_NORMAL`；按 EWMH 语义，缺少类型时可视为普通窗口。显式包含 `NORMAL` 时，还可同时包含唯一的兼容类型 `_KDE_NET_WM_WINDOW_TYPE_OVERRIDE`。
 - `_NET_WM_ALLOWED_ACTIONS` 明确包含 `_NET_WM_ACTION_MOVE`。
 - 不包含 `_NET_WM_STATE_MAXIMIZED_HORZ`、`_NET_WM_STATE_MAXIMIZED_VERT` 或 `_NET_WM_STATE_FULLSCREEN`。
 - 不是 `_NET_WM_WINDOW_TYPE_DESKTOP`、`DOCK`、`TOOLBAR`、`MENU`、`UTILITY`、`SPLASH`、`DIALOG`、`DROPDOWN_MENU`、`POPUP_MENU`、`TOOLTIP`、`NOTIFICATION`、`COMBO` 或 `DND`。
+- 除 `NORMAL` 和上述 `_KDE_NET_WM_WINDOW_TYPE_OVERRIDE` 兼容类型外，不包含未知类型；`_KDE_NET_WM_WINDOW_TYPE_OVERRIDE` 单独出现不构成普通窗口。
 
 条件不满足时静默跳过，并在日志中记录原因。不取消最大化、不切换到其他工作区、不寻找上一个焦点窗口。
 
