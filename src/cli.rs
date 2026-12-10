@@ -1,0 +1,104 @@
+//! Public command-line adapter.
+
+use std::ffi::OsString;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AutostartCommand {
+    On,
+    Off,
+    Status,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Command {
+    Start,
+    Pause,
+    Resume,
+    Status,
+    Quit,
+    Autostart(AutostartCommand),
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub enum ParseError {
+    InvalidArguments,
+}
+
+pub fn parse<I, S>(args: I) -> Result<Command, ParseError>
+where
+    I: IntoIterator<Item = S>,
+    S: Into<OsString>,
+{
+    let args: Vec<String> = args
+        .into_iter()
+        .map(Into::into)
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .skip(1)
+        .collect();
+    match args.as_slice() {
+        [] => Ok(Command::Start),
+        [command] => match command.as_str() {
+            "pause" => Ok(Command::Pause),
+            "resume" => Ok(Command::Resume),
+            "status" => Ok(Command::Status),
+            "quit" => Ok(Command::Quit),
+            _ => Err(ParseError::InvalidArguments),
+        },
+        [command, operation] if command == "autostart" => match operation.as_str() {
+            "on" => Ok(Command::Autostart(AutostartCommand::On)),
+            "off" => Ok(Command::Autostart(AutostartCommand::Off)),
+            "status" => Ok(Command::Autostart(AutostartCommand::Status)),
+            _ => Err(ParseError::InvalidArguments),
+        },
+        _ => Err(ParseError::InvalidArguments),
+    }
+}
+
+pub fn format_status(state: &str, autostart: bool) -> String {
+    format!(
+        "running ({state})\ntrigger: {}\nautostart: {}\n",
+        crate::application::TRIGGER_LABEL,
+        if autostart { "on" } else { "off" }
+    )
+}
+
+pub const USAGE: &str =
+    "usage: wcenter [pause|resume|status|quit] | wcenter autostart on|off|status";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn public_cli_accepts_only_supported_entry_forms() {
+        assert_eq!(parse(["wcenter"]), Ok(Command::Start));
+        assert_eq!(parse(["wcenter", "pause"]), Ok(Command::Pause));
+        assert_eq!(parse(["wcenter", "resume"]), Ok(Command::Resume));
+        assert_eq!(parse(["wcenter", "status"]), Ok(Command::Status));
+        assert_eq!(parse(["wcenter", "quit"]), Ok(Command::Quit));
+        assert_eq!(
+            parse(["wcenter", "autostart", "status"]),
+            Ok(Command::Autostart(AutostartCommand::Status))
+        );
+        assert_eq!(
+            parse(["wcenter", "center"]),
+            Err(ParseError::InvalidArguments)
+        );
+        assert_eq!(
+            parse(["wcenter", "autostart"]),
+            Err(ParseError::InvalidArguments)
+        );
+        assert_eq!(
+            parse(["wcenter", "status", "extra"]),
+            Err(ParseError::InvalidArguments)
+        );
+    }
+
+    #[test]
+    fn status_has_the_fixed_three_line_contract() {
+        assert_eq!(
+            format_status("paused", true),
+            "running (paused)\ntrigger: Ctrl+Alt+C\nautostart: on\n"
+        );
+    }
+}
