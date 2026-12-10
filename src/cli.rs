@@ -62,6 +62,14 @@ pub fn format_status(state: &str, autostart: bool) -> String {
     )
 }
 
+pub fn format_autostart(autostart: bool) -> String {
+    format!("autostart: {}\n", on_off(autostart))
+}
+
+fn on_off(value: bool) -> &'static str {
+    if value { "on" } else { "off" }
+}
+
 pub const USAGE: &str =
     "usage: wcenter [pause|resume|status|quit] | wcenter autostart on|off|status";
 
@@ -100,5 +108,11 @@ mod tests {
             format_status("paused", true),
             "running (paused)\ntrigger: Ctrl+Alt+C\nautostart: on\n"
         );
+    }
+
+    #[test]
+    fn autostart_output_is_derived_from_actual_state() {
+        assert_eq!(format_autostart(true), "autostart: on\n");
+        assert_eq!(format_autostart(false), "autostart: off\n");
     }
 }

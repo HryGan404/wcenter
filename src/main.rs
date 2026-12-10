@@ -44,9 +44,7 @@ fn run() -> Result<(), ExitCodeValue> {
         Command::Resume => call_control("Resume"),
         Command::Status => call_status(),
         Command::Quit => call_control("Quit"),
-        Command::Autostart(_) => Err(ExitCodeValue::Failure(
-            "autostart is not part of the fixed-Trigger bootstrap ticket".into(),
-        )),
+        Command::Autostart(operation) => call_autostart(operation),
     }
 }
 
@@ -67,5 +65,25 @@ fn call_status() -> Result<(), ExitCodeValue> {
         ExitCodeValue::Failure("status response did not contain autostart state".into())
     })?;
     print!("{}", cli::format_status(state, autostart));
+    Ok(())
+}
+
+fn call_autostart(operation: cli::AutostartCommand) -> Result<(), ExitCodeValue> {
+    let (member, expected_value) = match operation {
+        cli::AutostartCommand::On => ("EnableAutostart", Some(true)),
+        cli::AutostartCommand::Off => ("DisableAutostart", Some(false)),
+        cli::AutostartCommand::Status => ("AutostartStatus", None),
+    };
+    let call =
+        control::call_control(member).map_err(|error| ExitCodeValue::Failure(error.to_string()))?;
+    let autostart = call.get1::<bool>().ok_or_else(|| {
+        ExitCodeValue::Failure("autostart response did not contain the actual state".into())
+    })?;
+    if expected_value.is_some_and(|expected| expected != autostart) {
+        return Err(ExitCodeValue::Failure(
+            "autostart operation did not reach the requested state".into(),
+        ));
+    }
+    print!("{}", cli::format_autostart(autostart));
     Ok(())
 }

@@ -6,6 +6,7 @@ use std::time::Duration;
 use x11rb::connection::Connection;
 
 use crate::application::ApplicationService;
+use crate::autostart::XdgAutostart;
 use crate::control::{self, Ownership};
 use crate::system::WindowSystem;
 use crate::x11::{X11Error, X11WindowSystem};
@@ -50,7 +51,10 @@ pub fn start() -> Result<Startup, StartupError> {
     let window_system = X11WindowSystem::connect_and_grab()?;
     crate::logging::diagnostic("started; trigger Ctrl+Alt+C registered");
     Ok(Startup::Started(Resident {
-        service: Arc::new(ApplicationService::new(window_system)),
+        service: Arc::new(ApplicationService::new(
+            window_system,
+            XdgAutostart::from_environment(),
+        )),
         connection,
     }))
 }
@@ -137,9 +141,26 @@ fn dispatch_control_message<W: WindowSystem>(
 mod tests {
     use super::*;
     use crate::application::Rect;
+    use crate::autostart::{Autostart, AutostartError};
     use crate::system::{ActiveWindow, MoveTarget, SystemError, WindowSystem};
 
     struct NoopWindowSystem;
+
+    struct NoopAutostart;
+
+    impl Autostart for NoopAutostart {
+        fn status(&self) -> Result<bool, AutostartError> {
+            Ok(false)
+        }
+
+        fn enable(&self) -> Result<(), AutostartError> {
+            Ok(())
+        }
+
+        fn disable(&self) -> Result<(), AutostartError> {
+            Ok(())
+        }
+    }
 
     impl WindowSystem for NoopWindowSystem {
         fn snapshot_active_window(&self) -> Result<Option<ActiveWindow>, SystemError> {
@@ -166,7 +187,7 @@ mod tests {
 
     #[test]
     fn unknown_control_member_returns_an_error_without_quitting() {
-        let service = ApplicationService::new(NoopWindowSystem);
+        let service = ApplicationService::new(NoopWindowSystem, NoopAutostart);
         let mut call = dbus::Message::new_method_call(
             control::SERVICE_NAME,
             control::OBJECT_PATH,
@@ -192,7 +213,7 @@ mod tests {
 
     #[test]
     fn status_is_served_and_only_quit_requests_termination() {
-        let service = ApplicationService::new(NoopWindowSystem);
+        let service = ApplicationService::new(NoopWindowSystem, NoopAutostart);
         let mut status = dbus::Message::new_method_call(
             control::SERVICE_NAME,
             control::OBJECT_PATH,
