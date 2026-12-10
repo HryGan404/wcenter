@@ -79,16 +79,7 @@ pub fn request_from_member(member: &str) -> Result<Request, ControlError> {
 }
 
 pub fn is_control_member(member: &str) -> bool {
-    matches!(
-        member,
-        "Pause"
-            | "Resume"
-            | "Status"
-            | "AutostartStatus"
-            | "EnableAutostart"
-            | "DisableAutostart"
-            | "Quit"
-    )
+    request_from_member(member).is_ok()
 }
 
 pub fn autostart_member(operation: AutostartRequest) -> &'static str {
@@ -154,11 +145,6 @@ pub fn process_message<W: WindowSystem>(
     }
 }
 
-pub fn request_quits(request: &Message, reply: &Message) -> bool {
-    request.member().is_some_and(|member| &*member == "Quit")
-        && reply.msg_type() == MessageType::MethodReturn
-}
-
 fn render_error_message(call: &Message, error: &ControlError) -> Message {
     let error_name =
         ErrorName::new("org.freedesktop.DBus.Error.Failed").expect("static D-Bus name is valid");
@@ -167,7 +153,7 @@ fn render_error_message(call: &Message, error: &ControlError) -> Message {
     call.error(&error_name, &error_message)
 }
 
-/// Runs the blocking object-path dispatcher until Quit is accepted.
+/// Runs the blocking object-path dispatcher until the service requests shutdown.
 pub fn serve<W: WindowSystem>(
     connection: &FfiConnection,
     service: SharedService<W>,
@@ -186,11 +172,10 @@ pub fn serve<W: WindowSystem>(
             continue;
         }
         let reply = process_message(&service, &message);
-        let quit = request_quits(&message, &reply);
         connection.send(reply).map_err(|_| {
             ControlError::Dbus(dbus::Error::new_failed("failed to send control reply"))
         })?;
-        if quit {
+        if service.shutdown().requested() {
             return Ok(());
         }
     }
@@ -240,7 +225,7 @@ mod tests {
     use crate::application::Rect;
     use crate::autostart::{Autostart, AutostartError};
     use crate::system::{
-        ActiveWindow, MoveTarget, SystemError, WorkAreaCandidate, WorkAreaSnapshot, WorkAreaSource,
+        CurrentWindow, MoveTarget, SystemError, WorkAreaCandidate, WorkAreaSnapshot, WorkAreaSource,
     };
     use dbus::ffidisp::RequestNameReply;
     use std::io::{BufRead, BufReader};
@@ -267,7 +252,7 @@ mod tests {
     }
 
     impl WindowSystem for NoopWindowSystem {
-        fn snapshot_active_window(&self) -> Result<Option<ActiveWindow>, SystemError> {
+        fn snapshot_current_window(&self) -> Result<Option<CurrentWindow>, SystemError> {
             Err(SystemError::X11("unexpected Trigger".into()))
         }
 
@@ -334,10 +319,25 @@ mod tests {
             request_from_member("Center"),
             Err(ControlError::InvalidRequest)
         ));
+        assert!(is_control_member("Status"));
+        assert!(!is_control_member("Center"));
         service
             .request(request_from_member("Pause").expect("pause request"))
             .expect("pause succeeds");
         assert_eq!(service.state(), RunState::Paused);
+    }
+
+    #[test]
+    fn a_successful_quit_reply_uses_the_service_shutdown_effect() {
+        let service = ApplicationService::new(NoopWindowSystem, NoopAutostart);
+        let mut call = Message::new_method_call(SERVICE_NAME, OBJECT_PATH, INTERFACE, "Quit")
+            .expect("valid method call");
+        call.set_serial(9);
+
+        let reply = process_message(&service, &call);
+
+        assert_eq!(reply.msg_type(), MessageType::MethodReturn);
+        assert!(service.shutdown().requested());
     }
 
     #[test]

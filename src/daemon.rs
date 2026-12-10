@@ -48,69 +48,8 @@ pub enum Startup {
 
 pub struct Resident {
     service: Arc<ApplicationService<Arc<X11WindowSystem>>>,
-    _window_system: Arc<X11WindowSystem>,
     connection: dbus::ffidisp::Connection,
     _tray: Option<crate::tray::TrayRuntime<Arc<X11WindowSystem>>>,
-}
-
-struct TeeDiagnostics(Arc<crate::logging::FileDiagnostics>);
-
-impl Diagnostics for TeeDiagnostics {
-    fn diagnostic(&self, message: &str) {
-        self.0.diagnostic(message);
-    }
-
-    fn started(&self) {
-        self.0.started();
-    }
-
-    fn stopped(&self) {
-        self.0.stopped();
-    }
-
-    fn paused(&self) {
-        self.0.paused();
-    }
-
-    fn resumed(&self) {
-        self.0.resumed();
-    }
-
-    fn trigger_registered(&self) {
-        self.0.trigger_registered();
-    }
-
-    fn trigger_registration_failed(&self, error: &str) {
-        self.0.trigger_registration_failed(error);
-    }
-
-    fn trigger_succeeded(&self, outcome: crate::application::TriggerOutcome) {
-        self.0.trigger_succeeded(outcome);
-    }
-
-    fn trigger_skipped(&self, window: Option<u32>, reason: &str) {
-        self.0.trigger_skipped(window, reason);
-    }
-
-    fn x11_warning(&self, message: &str) {
-        self.0.x11_warning(message);
-    }
-
-    fn x11_error(&self, error: &str) {
-        self.0.x11_error(error);
-    }
-
-    fn dbus_error(&self, error: &str) {
-        self.0.dbus_error(error);
-    }
-
-    fn tray_error(&self, error: &str) {
-        self.0.tray_error(error);
-    }
-
-    fn autostart_error(&self, error: &str) {
-        self.0.autostart_error(error);
-    }
 }
 
 impl Resident {
@@ -166,15 +105,20 @@ pub fn start() -> Result<Startup, StartupFailure> {
         }
     };
     let window_system = Arc::new(window_system);
-    let service_primary = Arc::clone(&diagnostics);
-    let service = Arc::new(ApplicationService::with_diagnostics(
+    let diagnostics: Arc<dyn Diagnostics + Send + Sync> = diagnostics;
+    let service = Arc::new(ApplicationService::with_effects(
         Arc::clone(&window_system),
         XdgAutostart::from_environment(),
-        TeeDiagnostics(service_primary),
+        Arc::clone(&diagnostics),
+        Arc::default(),
     ));
     let host = crate::tray::probe_host_state();
-    let tray = match crate::tray::initialize_with_host_state(Arc::clone(&service), host) {
-        Ok(initialization) => initialization.into_runtime(),
+    let tray = match crate::tray::initialize_with_host_state(
+        Arc::clone(&service),
+        Arc::clone(&diagnostics),
+        host,
+    ) {
+        Ok(initialization) => initialization,
         Err(error) => {
             diagnostics.tray_error(&format!(
                 "initialization failed; continuing without tray: {error}"
@@ -189,7 +133,6 @@ pub fn start() -> Result<Startup, StartupFailure> {
     service.started();
     Ok(Startup::Started(Resident {
         service,
-        _window_system: window_system,
         connection,
         _tray: tray,
     }))
@@ -210,9 +153,6 @@ pub fn run(resident: Resident) -> Result<(), RuntimeFailure> {
     loop {
         if let Some(tray) = &resident._tray {
             tray.pump();
-            if tray.quit_requested() {
-                return Ok(());
-            }
         }
         if let Some(message) = resident.connection.incoming(100).next() {
             if message
@@ -236,7 +176,7 @@ pub fn run(resident: Resident) -> Result<(), RuntimeFailure> {
                     message.member()
                 ));
             }
-            let (reply, quit) = dispatch_control_message(&service, &message);
+            let reply = dispatch_control_message(&service, &message);
             if reply.msg_type() == dbus::MessageType::Error {
                 service.diagnostics().dbus_error(&format!(
                     "control member {:?} returned an error",
@@ -254,9 +194,12 @@ pub fn run(resident: Resident) -> Result<(), RuntimeFailure> {
                     diagnosed: true,
                 }
             })?;
-            if quit {
+            if service.shutdown().requested() {
                 return Ok(());
             }
+        }
+        if service.shutdown().requested() {
+            return Ok(());
         }
         if !resident.connection.is_connected() {
             let error = dbus::Error::new_failed("D-Bus session connection was disconnected");
@@ -307,10 +250,8 @@ pub fn run(resident: Resident) -> Result<(), RuntimeFailure> {
 fn dispatch_control_message<W: WindowSystem>(
     service: &ApplicationService<W>,
     message: &dbus::Message,
-) -> (dbus::Message, bool) {
-    let reply = control::process_message(service, message);
-    let quit = control::request_quits(message, &reply);
-    (reply, quit)
+) -> dbus::Message {
+    control::process_message(service, message)
 }
 
 fn process_trigger_event<W: WindowSystem>(
@@ -337,7 +278,7 @@ mod tests {
     use crate::autostart::{Autostart, AutostartError};
     use crate::logging::Diagnostics;
     use crate::system::{
-        ActiveWindow, MoveTarget, SystemError, WindowSystem, WorkAreaCandidate, WorkAreaSnapshot,
+        CurrentWindow, MoveTarget, SystemError, WindowSystem, WorkAreaCandidate, WorkAreaSnapshot,
         WorkAreaSource,
     };
 
@@ -360,7 +301,7 @@ mod tests {
     }
 
     impl WindowSystem for NoopWindowSystem {
-        fn snapshot_active_window(&self) -> Result<Option<ActiveWindow>, SystemError> {
+        fn snapshot_current_window(&self) -> Result<Option<CurrentWindow>, SystemError> {
             Ok(None)
         }
 
@@ -403,10 +344,10 @@ mod tests {
         .expect("valid method call");
         call.set_serial(1);
 
-        let (reply, quit) = dispatch_control_message(&service, &call);
+        let reply = dispatch_control_message(&service, &call);
 
         assert_eq!(reply.msg_type(), dbus::MessageType::Error);
-        assert!(!quit);
+        assert!(!service.shutdown().requested());
         let mut reply = reply;
         let error = reply
             .as_result()
@@ -428,9 +369,9 @@ mod tests {
         )
         .expect("valid method call");
         status.set_serial(2);
-        let (reply, quit) = dispatch_control_message(&service, &status);
+        let reply = dispatch_control_message(&service, &status);
         assert_eq!(reply.msg_type(), dbus::MessageType::MethodReturn);
-        assert!(!quit);
+        assert!(!service.shutdown().requested());
         assert_eq!(reply.get2::<&str, bool>(), (Some("active"), Some(false)));
 
         let mut quit_call = dbus::Message::new_method_call(
@@ -441,9 +382,9 @@ mod tests {
         )
         .expect("valid method call");
         quit_call.set_serial(3);
-        let (reply, quit) = dispatch_control_message(&service, &quit_call);
+        let reply = dispatch_control_message(&service, &quit_call);
         assert_eq!(reply.msg_type(), dbus::MessageType::MethodReturn);
-        assert!(quit);
+        assert!(service.shutdown().requested());
     }
 
     #[test]

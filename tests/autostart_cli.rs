@@ -10,14 +10,14 @@ use wcenter::application::{ApplicationService, Rect};
 use wcenter::autostart::XdgAutostart;
 use wcenter::control::{self, serve};
 use wcenter::system::{
-    ActiveWindow, MoveTarget, SystemError, WindowSystem, WorkAreaCandidate, WorkAreaSnapshot,
+    CurrentWindow, MoveTarget, SystemError, WindowSystem, WorkAreaCandidate, WorkAreaSnapshot,
     WorkAreaSource,
 };
 
 struct NoopWindowSystem;
 
 impl WindowSystem for NoopWindowSystem {
-    fn snapshot_active_window(&self) -> Result<Option<ActiveWindow>, SystemError> {
+    fn snapshot_current_window(&self) -> Result<Option<CurrentWindow>, SystemError> {
         Ok(None)
     }
 

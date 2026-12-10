@@ -4,7 +4,7 @@ use crate::application::Rect;
 use std::sync::Arc;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ActiveWindow {
+pub struct CurrentWindow {
     pub window: u32,
     pub eligibility: Eligibility,
     pub client_geometry: Rect,
@@ -116,9 +116,9 @@ pub enum SystemError {
 }
 
 /// The effects needed by the application service. Implementations must not
-/// own active/paused state or centering policy.
+/// own Active/Paused state or centering policy.
 pub trait WindowSystem {
-    fn snapshot_active_window(&self) -> Result<Option<ActiveWindow>, SystemError>;
+    fn snapshot_current_window(&self) -> Result<Option<CurrentWindow>, SystemError>;
     fn work_areas(&self) -> Result<WorkAreaSnapshot, SystemError>;
     fn move_window_keep_size(&self, window: u32, target: MoveTarget) -> Result<(), SystemError>;
 }
@@ -127,8 +127,8 @@ impl<T> WindowSystem for Arc<T>
 where
     T: WindowSystem + ?Sized,
 {
-    fn snapshot_active_window(&self) -> Result<Option<ActiveWindow>, SystemError> {
-        (**self).snapshot_active_window()
+    fn snapshot_current_window(&self) -> Result<Option<CurrentWindow>, SystemError> {
+        (**self).snapshot_current_window()
     }
 
     fn work_areas(&self) -> Result<WorkAreaSnapshot, SystemError> {

@@ -1,6 +1,7 @@
 //! The single application-service seam used by every adapter.
 
-use std::sync::{Mutex, MutexGuard};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use crate::autostart::{Autostart, AutostartError};
 use crate::logging::{Diagnostics, NoopDiagnostics};
@@ -78,7 +79,7 @@ impl TriggerSkip {
     pub fn diagnostic(self) -> String {
         match self {
             Self::Paused => "paused".into(),
-            Self::NoActiveWindow => "no active window".into(),
+            Self::NoCurrentWindow => "no current window".into(),
             Self::IneligibleWindow { window, reason } => {
                 format!("ineligible window={window}: {reason:?}")
             }
@@ -93,8 +94,6 @@ pub enum ServiceError {
     WindowSystem(#[from] SystemError),
     #[error("autostart operation failed: {0}")]
     Autostart(#[from] AutostartError),
-    #[error("the window system reported no active window")]
-    NoActiveWindow,
     #[error("the window system reported no Work area candidates")]
     NoWorkArea,
 }
@@ -132,7 +131,7 @@ pub enum Response {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum TriggerSkip {
     Paused,
-    NoActiveWindow,
+    NoCurrentWindow,
     IneligibleWindow {
         window: u32,
         reason: WindowSkipReason,
@@ -151,12 +150,31 @@ pub struct WorkAreaSelection {
     pub fallback: Option<WorkAreaSelectionFallback>,
 }
 
-/// The service is the only owner of active/paused state and Trigger policy.
+/// The service is the only owner of Active/Paused state, lifecycle policy, and
+/// Trigger policy.
 pub struct ApplicationService<W> {
     window_system: W,
     autostart: Box<dyn Autostart + Send + Sync>,
-    diagnostics: Box<dyn Diagnostics + Send + Sync>,
+    diagnostics: Arc<dyn Diagnostics + Send + Sync>,
+    shutdown: Arc<ShutdownEffect>,
     state: Mutex<RunState>,
+}
+
+/// One-shot lifecycle control exposed by the application service. Every adapter
+/// submits Quit through the service and observes this same control.
+#[derive(Debug, Default)]
+pub struct ShutdownEffect {
+    requested: AtomicBool,
+}
+
+impl ShutdownEffect {
+    pub fn requested(&self) -> bool {
+        self.requested.load(Ordering::Acquire)
+    }
+
+    fn request(&self) {
+        self.requested.store(true, Ordering::Release);
+    }
 }
 
 impl<W> ApplicationService<W>
@@ -175,10 +193,28 @@ where
         A: Autostart + Send + Sync + 'static,
         D: Diagnostics + Send + Sync + 'static,
     {
+        Self::with_effects(
+            window_system,
+            autostart,
+            Arc::new(diagnostics),
+            Arc::new(ShutdownEffect::default()),
+        )
+    }
+
+    pub fn with_effects<A>(
+        window_system: W,
+        autostart: A,
+        diagnostics: Arc<dyn Diagnostics + Send + Sync>,
+        shutdown: Arc<ShutdownEffect>,
+    ) -> Self
+    where
+        A: Autostart + Send + Sync + 'static,
+    {
         Self {
             window_system,
             autostart: Box::new(autostart),
-            diagnostics: Box::new(diagnostics),
+            diagnostics,
+            shutdown,
             state: Mutex::new(RunState::Active),
         }
     }
@@ -193,6 +229,10 @@ where
 
     pub fn diagnostics(&self) -> &(dyn Diagnostics + Send + Sync) {
         self.diagnostics.as_ref()
+    }
+
+    pub fn shutdown(&self) -> &ShutdownEffect {
+        &self.shutdown
     }
 
     pub fn status(&self) -> Result<Response, ServiceError> {
@@ -235,7 +275,7 @@ where
         Ok(Response::Autostart(self.autostart_status()?))
     }
 
-    /// Handles exactly one Trigger event. The active-window snapshot is taken
+    /// Handles exactly one Trigger event. The current-window snapshot is taken
     /// here, on every press, and never during service construction.
     pub fn trigger(&self) -> Result<Response, ServiceError> {
         self.try_trigger().inspect_err(|error| {
@@ -250,11 +290,11 @@ where
             return Ok(Response::Skipped(TriggerSkip::Paused));
         }
 
-        let snapshot = self.window_system.snapshot_active_window()?;
+        let snapshot = self.window_system.snapshot_current_window()?;
         let Some(snapshot) = snapshot else {
-            let reason = TriggerSkip::NoActiveWindow.diagnostic();
+            let reason = TriggerSkip::NoCurrentWindow.diagnostic();
             self.diagnostics.trigger_skipped(None, &reason);
-            return Ok(Response::Skipped(TriggerSkip::NoActiveWindow));
+            return Ok(Response::Skipped(TriggerSkip::NoCurrentWindow));
         };
         if let Eligibility::Ineligible(reason) = snapshot.eligibility {
             let diagnostic = TriggerSkip::IneligibleWindow {
@@ -339,7 +379,10 @@ where
             Request::Status => self.status(),
             Request::Autostart(request) => self.autostart(request),
             Request::Trigger => self.trigger(),
-            Request::Quit => Ok(Response::Quit),
+            Request::Quit => {
+                self.shutdown.request();
+                Ok(Response::Quit)
+            }
         }
     }
 }
@@ -426,7 +469,7 @@ mod tests {
     use super::*;
     use crate::autostart::{Autostart, AutostartError};
     use crate::logging::Diagnostics;
-    use crate::system::{ActiveWindow, FrameExtents, MoveTarget, SystemError};
+    use crate::system::{CurrentWindow, FrameExtents, MoveTarget, SystemError};
     use std::cell::RefCell;
     use std::sync::Mutex;
 
@@ -633,7 +676,7 @@ mod tests {
     }
 
     struct FakeWindowSystem {
-        snapshot: Option<ActiveWindow>,
+        snapshot: Option<CurrentWindow>,
         work_areas: Vec<Rect>,
         work_area_diagnostics: Vec<SystemDiagnostic>,
         work_area_error: bool,
@@ -642,7 +685,7 @@ mod tests {
     }
 
     impl FakeWindowSystem {
-        fn new(snapshot: ActiveWindow) -> Self {
+        fn new(snapshot: CurrentWindow) -> Self {
             Self {
                 snapshot: Some(snapshot),
                 work_areas: Vec::new(),
@@ -655,7 +698,7 @@ mod tests {
     }
 
     impl WindowSystem for FakeWindowSystem {
-        fn snapshot_active_window(&self) -> Result<Option<ActiveWindow>, SystemError> {
+        fn snapshot_current_window(&self) -> Result<Option<CurrentWindow>, SystemError> {
             *self.snapshots.borrow_mut() += 1;
             Ok(self.snapshot.clone())
         }
@@ -705,7 +748,7 @@ mod tests {
     #[test]
     fn trigger_centers_outer_frame_and_keeps_original_client_size() {
         let fake = FakeWindowSystem {
-            snapshot: Some(ActiveWindow {
+            snapshot: Some(CurrentWindow {
                 window: 42,
                 eligibility: Eligibility::Eligible,
                 client_geometry: Rect {
@@ -800,7 +843,7 @@ mod tests {
         let diagnostics = std::sync::Arc::new(FakeDiagnostics::default());
         let service = ApplicationService::with_diagnostics(
             FakeWindowSystem {
-                snapshot: Some(ActiveWindow {
+                snapshot: Some(CurrentWindow {
                     window: 42,
                     eligibility: Eligibility::Eligible,
                     client_geometry: Rect {
@@ -853,7 +896,7 @@ mod tests {
 
     #[test]
     fn a_failing_diagnostic_effect_does_not_block_centering() {
-        let fake = FakeWindowSystem::new(ActiveWindow {
+        let fake = FakeWindowSystem::new(CurrentWindow {
             window: 42,
             eligibility: Eligibility::Eligible,
             client_geometry: Rect {
@@ -899,7 +942,7 @@ mod tests {
     #[test]
     fn work_area_fallbacks_are_recorded_through_the_diagnostic_port() {
         let diagnostics = std::sync::Arc::new(FakeDiagnostics::default());
-        let fake = FakeWindowSystem::new(ActiveWindow {
+        let fake = FakeWindowSystem::new(CurrentWindow {
             window: 42,
             eligibility: Eligibility::Eligible,
             client_geometry: Rect {
@@ -953,7 +996,7 @@ mod tests {
     fn autostart_failures_are_recorded_through_the_diagnostic_port() {
         let diagnostics = std::sync::Arc::new(FakeDiagnostics::default());
         let service = ApplicationService::with_diagnostics(
-            FakeWindowSystem::new(ActiveWindow {
+            FakeWindowSystem::new(CurrentWindow {
                 window: 42,
                 eligibility: Eligibility::Eligible,
                 client_geometry: Rect {
@@ -988,8 +1031,8 @@ mod tests {
     }
 
     #[test]
-    fn every_active_trigger_takes_a_fresh_active_window_snapshot() {
-        let fake = FakeWindowSystem::new(ActiveWindow {
+    fn every_active_trigger_takes_a_fresh_current_window_snapshot() {
+        let fake = FakeWindowSystem::new(CurrentWindow {
             window: 42,
             eligibility: Eligibility::Eligible,
             client_geometry: Rect {
@@ -1041,7 +1084,7 @@ mod tests {
 
     #[test]
     fn paused_trigger_does_not_take_a_snapshot_or_move_a_window() {
-        let fake = FakeWindowSystem::new(ActiveWindow {
+        let fake = FakeWindowSystem::new(CurrentWindow {
             window: 42,
             eligibility: Eligibility::Eligible,
             client_geometry: Rect {
@@ -1071,7 +1114,7 @@ mod tests {
 
     #[test]
     fn pause_and_resume_are_idempotent_without_touching_the_window_system() {
-        let fake = FakeWindowSystem::new(ActiveWindow {
+        let fake = FakeWindowSystem::new(CurrentWindow {
             window: 42,
             eligibility: Eligibility::Eligible,
             client_geometry: Rect {
@@ -1103,7 +1146,7 @@ mod tests {
     #[test]
     fn work_area_failure_is_propagated_without_moving_the_window() {
         let fake = FakeWindowSystem {
-            snapshot: Some(ActiveWindow {
+            snapshot: Some(CurrentWindow {
                 window: 42,
                 eligibility: Eligibility::Eligible,
                 client_geometry: Rect {
@@ -1141,7 +1184,7 @@ mod tests {
 
     #[test]
     fn ineligible_window_is_skipped_without_moving() {
-        let fake = FakeWindowSystem::new(ActiveWindow {
+        let fake = FakeWindowSystem::new(CurrentWindow {
             window: 42,
             eligibility: Eligibility::Ineligible(WindowSkipReason::Hidden),
             client_geometry: Rect {
@@ -1252,7 +1295,7 @@ mod tests {
     #[test]
     fn trigger_centers_in_the_work_area_with_the_largest_intersection() {
         let fake = FakeWindowSystem {
-            snapshot: Some(ActiveWindow {
+            snapshot: Some(CurrentWindow {
                 window: 42,
                 eligibility: Eligibility::Eligible,
                 client_geometry: Rect {
@@ -1509,10 +1552,10 @@ mod tests {
     }
 
     #[test]
-    fn paused_and_no_active_window_triggers_are_diagnostic_skips() {
-        struct NoActive;
-        impl WindowSystem for NoActive {
-            fn snapshot_active_window(&self) -> Result<Option<ActiveWindow>, SystemError> {
+    fn paused_and_no_current_window_triggers_are_diagnostic_skips() {
+        struct NoCurrent;
+        impl WindowSystem for NoCurrent {
+            fn snapshot_current_window(&self) -> Result<Option<CurrentWindow>, SystemError> {
                 Ok(None)
             }
 
@@ -1535,7 +1578,7 @@ mod tests {
             }
         }
 
-        let service = ApplicationService::new(NoActive, FakeAutostart::disabled());
+        let service = ApplicationService::new(NoCurrent, FakeAutostart::disabled());
         service.pause();
         assert_eq!(
             service.trigger().expect("paused Trigger is skipped"),
@@ -1543,8 +1586,8 @@ mod tests {
         );
         service.resume();
         assert_eq!(
-            service.trigger().expect("no active window is skipped"),
-            Response::Skipped(TriggerSkip::NoActiveWindow)
+            service.trigger().expect("no current window is skipped"),
+            Response::Skipped(TriggerSkip::NoCurrentWindow)
         );
     }
 
@@ -1575,7 +1618,7 @@ mod tests {
         ];
         for reason in reasons {
             let service = ApplicationService::new(
-                FakeWindowSystem::new(ActiveWindow {
+                FakeWindowSystem::new(CurrentWindow {
                     window: 42,
                     eligibility: Eligibility::Ineligible(reason),
                     client_geometry: Rect {
@@ -1610,7 +1653,7 @@ mod tests {
     #[test]
     fn status_reads_autostart_from_the_effect_port() {
         let service = ApplicationService::new(
-            FakeWindowSystem::new(ActiveWindow {
+            FakeWindowSystem::new(CurrentWindow {
                 window: 42,
                 eligibility: Eligibility::Eligible,
                 client_geometry: Rect {
@@ -1642,7 +1685,7 @@ mod tests {
     #[test]
     fn autostart_requests_create_read_remove_and_preserve_failure_state() {
         let service = ApplicationService::new(
-            FakeWindowSystem::new(ActiveWindow {
+            FakeWindowSystem::new(CurrentWindow {
                 window: 42,
                 eligibility: Eligibility::Eligible,
                 client_geometry: Rect {
@@ -1682,7 +1725,7 @@ mod tests {
         );
 
         let enabled = ApplicationService::new(
-            FakeWindowSystem::new(ActiveWindow {
+            FakeWindowSystem::new(CurrentWindow {
                 window: 42,
                 eligibility: Eligibility::Eligible,
                 client_geometry: Rect {
@@ -1713,7 +1756,7 @@ mod tests {
         );
 
         let disabled = ApplicationService::new(
-            FakeWindowSystem::new(ActiveWindow {
+            FakeWindowSystem::new(CurrentWindow {
                 window: 42,
                 eligibility: Eligibility::Eligible,
                 client_geometry: Rect {
@@ -1747,7 +1790,7 @@ mod tests {
     #[test]
     fn quit_does_not_touch_autostart() {
         let service = ApplicationService::new(
-            FakeWindowSystem::new(ActiveWindow {
+            FakeWindowSystem::new(CurrentWindow {
                 window: 42,
                 eligibility: Eligibility::Eligible,
                 client_geometry: Rect {
@@ -1767,15 +1810,52 @@ mod tests {
             FakeAutostart::enabled(),
         );
 
+        assert!(!service.shutdown().requested());
         assert_eq!(
             service.request(Request::Quit).expect("quit succeeds"),
             Response::Quit
         );
+        assert!(service.shutdown().requested());
         assert_eq!(
             service
                 .request(Request::Autostart(AutostartRequest::Status))
                 .expect("autostart remains readable"),
             Response::Autostart(true)
         );
+    }
+
+    #[test]
+    fn quit_uses_one_shared_shutdown_effect_for_every_caller() {
+        let window_system = FakeWindowSystem::new(CurrentWindow {
+            window: 42,
+            eligibility: Eligibility::Eligible,
+            client_geometry: Rect {
+                x: 10,
+                y: 20,
+                width: 100,
+                height: 50,
+            },
+            outer_geometry: Rect {
+                x: 10,
+                y: 20,
+                width: 100,
+                height: 50,
+            },
+            frame_extents: FrameExtents::default(),
+        });
+        let diagnostics = Arc::new(FakeDiagnostics::default());
+        let shutdown = Arc::new(ShutdownEffect::default());
+        let service = ApplicationService::with_effects(
+            window_system,
+            FakeAutostart::disabled(),
+            Arc::new(CapturedDiagnostics(Arc::clone(&diagnostics))),
+            Arc::clone(&shutdown),
+        );
+
+        assert!(matches!(service.request(Request::Quit), Ok(Response::Quit)));
+        assert!(shutdown.requested());
+        assert!(service.shutdown().requested());
+        assert_eq!(*service.window_system.snapshots.borrow(), 0);
+        assert!(service.window_system.moves.borrow().is_empty());
     }
 }

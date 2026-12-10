@@ -1,6 +1,6 @@
 # Use X11/EWMH for MVP centering
 
-The MVP must center the active window on X11 while remaining separate from any one desktop shell. We will read `_NET_ACTIVE_WINDOW`, resolve the target work area from EWMH or its verified GTK work-area extension, and move the window through `_NET_MOVERESIZE_WINDOW`; GNOME's `move-to-center` action and external utilities such as `wmctrl` are reference or test tools, not runtime dependencies.
+The MVP must center the Current window on X11 while remaining separate from any one desktop shell. We will read `_NET_ACTIVE_WINDOW`, resolve the target work area from EWMH or its verified GTK work-area extension, and move the window through `_NET_MOVERESIZE_WINDOW`; GNOME's `move-to-center` action and external utilities such as `wmctrl` are reference or test tools, not runtime dependencies.
 
 ## Considered Options
 
