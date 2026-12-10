@@ -831,6 +831,11 @@ mod tests {
         let contents = fs::read(&entry).expect("read written entry");
         let parsed = parse_managed_entry(&contents).expect("written entry is valid");
         assert_eq!(parsed.exec, vec![executable.to_string_lossy().into_owned()]);
+        if let Some(glib_arguments) = glib_shell_parse(&quote_exec(
+            executable.to_str().expect("fixture executable is UTF-8"),
+        )) {
+            assert_eq!(glib_arguments, parsed.exec);
+        }
         let output = std::process::Command::new("desktop-file-validate")
             .arg(&entry)
             .output();
@@ -1178,5 +1183,88 @@ mod tests {
                 None => std::env::remove_var(key),
             }
         }
+    }
+
+    #[repr(C)]
+    struct GError {
+        domain: u32,
+        code: i32,
+        message: *mut libc::c_char,
+    }
+
+    type ShellParseArgv = unsafe extern "C" fn(
+        *const libc::c_char,
+        *mut libc::c_int,
+        *mut *mut *mut libc::c_char,
+        *mut *mut GError,
+    ) -> libc::c_int;
+    type Strfreev = unsafe extern "C" fn(*mut *mut libc::c_char);
+    type ErrorFree = unsafe extern "C" fn(*mut GError);
+
+    fn glib_shell_parse(command_line: &str) -> Option<Vec<String>> {
+        use std::ffi::{CStr, CString};
+
+        let command_line = CString::new(command_line).ok()?;
+        let library = CString::new("libglib-2.0.so.0").ok()?;
+        let parse_symbol = CString::new("g_shell_parse_argv").ok()?;
+        let free_symbol = CString::new("g_strfreev").ok()?;
+        let error_free_symbol = CString::new("g_error_free").ok()?;
+        // SAFETY: the library and symbol names are stable C strings. The
+        // resolved functions use GLib's documented signatures.
+        let handle = unsafe { libc::dlopen(library.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
+        if handle.is_null() {
+            return None;
+        }
+        let parse = unsafe {
+            let pointer = libc::dlsym(handle, parse_symbol.as_ptr());
+            if pointer.is_null() {
+                libc::dlclose(handle);
+                return None;
+            }
+            std::mem::transmute::<*mut libc::c_void, ShellParseArgv>(pointer)
+        };
+        let free = unsafe {
+            let pointer = libc::dlsym(handle, free_symbol.as_ptr());
+            if pointer.is_null() {
+                libc::dlclose(handle);
+                return None;
+            }
+            std::mem::transmute::<*mut libc::c_void, Strfreev>(pointer)
+        };
+        let free_error = unsafe {
+            let pointer = libc::dlsym(handle, error_free_symbol.as_ptr());
+            if pointer.is_null() {
+                libc::dlclose(handle);
+                return None;
+            }
+            std::mem::transmute::<*mut libc::c_void, ErrorFree>(pointer)
+        };
+
+        let mut argc = 0;
+        let mut argv = std::ptr::null_mut();
+        let mut error = std::ptr::null_mut();
+        // SAFETY: all pointers are valid for the call, and GLib owns the
+        // returned vector and error until they are freed below.
+        let success = unsafe { parse(command_line.as_ptr(), &mut argc, &mut argv, &mut error) };
+        if success == 0 {
+            if !error.is_null() {
+                unsafe { free_error(error) };
+            }
+            unsafe { libc::dlclose(handle) };
+            return None;
+        }
+        // SAFETY: GLib returned `argc` valid NUL-terminated strings.
+        let result = unsafe {
+            std::slice::from_raw_parts(argv, argc as usize)
+                .iter()
+                .map(|argument| CStr::from_ptr(*argument).to_str().map(str::to_owned))
+                .collect::<Result<Vec<_>, _>>()
+                .ok()
+        };
+        unsafe {
+            free(argv);
+            libc::dlclose(handle);
+        }
+        result
     }
 }
