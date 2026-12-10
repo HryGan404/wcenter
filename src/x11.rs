@@ -131,38 +131,12 @@ impl X11WindowSystem {
             let Err(error) = cookie.check() else {
                 continue;
             };
-            match &error {
-                x11rb::errors::ReplyError::X11Error(details)
-                    if details.error_kind == x11rb::protocol::ErrorKind::Access =>
-                {
-                    return Err(X11Error::TriggerConflict);
-                }
-                x11rb::errors::ReplyError::X11Error(details) => {
-                    return Err(X11Error::Operation(format!(
-                        "XGrabKey failed with {:?}",
-                        details.error_kind
-                    )));
-                }
-                x11rb::errors::ReplyError::ConnectionError(error) => {
-                    return Err(X11Error::Operation(format!(
-                        "X11 connection failed during XGrabKey: {error}"
-                    )));
-                }
-            }
+            return Err(classify_grab_error(&error));
         }
         self.connection
             .get_input_focus()?
             .reply()
-            .map_err(|error| match error {
-                x11rb::errors::ReplyError::X11Error(details)
-                    if details.error_kind == x11rb::protocol::ErrorKind::Access =>
-                {
-                    X11Error::TriggerConflict
-                }
-                other => {
-                    X11Error::Operation(format!("X11 roundtrip after XGrabKey failed: {other}"))
-                }
-            })?;
+            .map_err(|error| classify_grab_error(&error))?;
         *self
             .grabbed_keys
             .lock()
@@ -525,6 +499,22 @@ fn trigger_modifier_masks() -> std::collections::HashSet<u16> {
     trigger_modifiers().into_iter().map(u16::from).collect()
 }
 
+fn classify_grab_error(error: &x11rb::errors::ReplyError) -> X11Error {
+    match error {
+        x11rb::errors::ReplyError::X11Error(details)
+            if details.error_kind == x11rb::protocol::ErrorKind::Access =>
+        {
+            X11Error::TriggerConflict
+        }
+        x11rb::errors::ReplyError::X11Error(details) => {
+            X11Error::Operation(format!("XGrabKey failed with {:?}", details.error_kind))
+        }
+        x11rb::errors::ReplyError::ConnectionError(error) => {
+            X11Error::Operation(format!("X11 connection failed during XGrabKey: {error}"))
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -590,10 +580,10 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires an uncontended live X11 DISPLAY and mutates root-window grabs"]
     fn real_second_grab_reports_the_fixed_shortcut_conflict() {
-        let Ok((first, screen)) = x11rb::connect(None) else {
-            return;
-        };
+        let (first, screen) =
+            x11rb::connect(None).expect("manual X11 grab probe requires a connected DISPLAY");
         let root = first.setup().roots[screen].root;
         let keycode = 54;
         for modifiers in trigger_modifiers() {
@@ -615,9 +605,8 @@ mod tests {
             .expect("first roundtrip request")
             .reply()
             .expect("first roundtrip must complete");
-        let Ok((second, _)) = x11rb::connect(None) else {
-            return;
-        };
+        let (second, _) = x11rb::connect(None)
+            .expect("manual X11 grab probe requires a second DISPLAY connection");
         let error = match second
             .grab_key(
                 true,
@@ -660,5 +649,24 @@ mod tests {
             }
         }
         let _ = first.flush();
+    }
+
+    #[test]
+    fn bad_access_maps_to_the_shortcut_specific_startup_error() {
+        let error = x11rb::errors::ReplyError::X11Error(x11rb::x11_utils::X11Error {
+            error_kind: x11rb::protocol::ErrorKind::Access,
+            error_code: 10,
+            sequence: 0,
+            bad_value: 0,
+            minor_opcode: 0,
+            major_opcode: 33,
+            extension_name: None,
+            request_name: Some("GrabKey"),
+        });
+
+        assert_eq!(
+            classify_grab_error(&error).to_string(),
+            "failed to register Ctrl+Alt+C (the shortcut may already be in use)"
+        );
     }
 }
