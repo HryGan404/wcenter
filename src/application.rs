@@ -139,10 +139,10 @@ where
         if !snapshot.eligible {
             return Ok(Response::Centered(None));
         }
-        let work_area = self
-            .window_system
-            .work_area_containing(snapshot.geometry)
-            .unwrap_or_else(|| self.window_system.current_work_area());
+        let work_area = match self.window_system.work_area_containing(snapshot.geometry) {
+            Some(work_area) => work_area,
+            None => self.window_system.current_work_area()?,
+        };
         let target = center(work_area, snapshot.geometry);
         self.window_system
             .move_window_keep_size(snapshot.window, target)?;
@@ -196,6 +196,7 @@ mod tests {
     struct FakeWindowSystem {
         snapshot: Option<ActiveWindow>,
         work_area: Option<Rect>,
+        work_area_error: bool,
         snapshots: RefCell<u32>,
         moves: RefCell<Vec<(u32, Rect)>>,
     }
@@ -205,6 +206,7 @@ mod tests {
             Self {
                 snapshot: Some(snapshot),
                 work_area: None,
+                work_area_error: false,
                 snapshots: RefCell::new(0),
                 moves: RefCell::new(Vec::new()),
             }
@@ -217,13 +219,16 @@ mod tests {
             Ok(self.snapshot)
         }
 
-        fn current_work_area(&self) -> Rect {
-            self.work_area.unwrap_or(Rect {
+        fn current_work_area(&self) -> Result<Rect, SystemError> {
+            if self.work_area_error {
+                return Err(SystemError::X11("current work area unavailable".into()));
+            }
+            Ok(self.work_area.unwrap_or(Rect {
                 x: 0,
                 y: 0,
                 width: 100,
                 height: 100,
-            })
+            }))
         }
 
         fn move_window_keep_size(&self, window: u32, target: Rect) -> Result<(), SystemError> {
@@ -251,6 +256,7 @@ mod tests {
                 width: 100,
                 height: 100,
             }),
+            work_area_error: false,
             snapshots: RefCell::new(0),
             moves: RefCell::new(Vec::new()),
         };
@@ -354,6 +360,37 @@ mod tests {
             Response::Centered(None)
         );
         assert_eq!(*service.window_system.snapshots.borrow(), 0);
+        assert!(service.window_system.moves.borrow().is_empty());
+    }
+
+    #[test]
+    fn work_area_failure_is_propagated_without_moving_the_window() {
+        let fake = FakeWindowSystem {
+            snapshot: Some(ActiveWindow {
+                window: 42,
+                eligible: true,
+                geometry: Rect {
+                    x: 10,
+                    y: 20,
+                    width: 100,
+                    height: 50,
+                },
+            }),
+            work_area: None,
+            work_area_error: true,
+            snapshots: RefCell::new(0),
+            moves: RefCell::new(Vec::new()),
+        };
+        let service = ApplicationService::new(fake);
+
+        let error = service
+            .trigger()
+            .expect_err("work-area failure must propagate");
+
+        assert_eq!(
+            error.to_string(),
+            "window system operation failed: current work area unavailable"
+        );
         assert!(service.window_system.moves.borrow().is_empty());
     }
 

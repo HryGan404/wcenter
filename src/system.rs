@@ -19,7 +19,7 @@ pub enum SystemError {
 /// own active/paused state or centering policy.
 pub trait WindowSystem {
     fn snapshot_active_window(&self) -> Result<Option<ActiveWindow>, SystemError>;
-    fn current_work_area(&self) -> Rect;
+    fn current_work_area(&self) -> Result<Rect, SystemError>;
     fn work_area_containing(&self, _outer: Rect) -> Option<Rect> {
         None
     }

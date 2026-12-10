@@ -157,13 +157,13 @@ mod tests {
             Err(SystemError::X11("unexpected Trigger".into()))
         }
 
-        fn current_work_area(&self) -> Rect {
-            Rect {
+        fn current_work_area(&self) -> Result<Rect, SystemError> {
+            Ok(Rect {
                 x: 0,
                 y: 0,
                 width: 1,
                 height: 1,
-            }
+            })
         }
 
         fn move_window_keep_size(&self, _window: u32, _target: Rect) -> Result<(), SystemError> {

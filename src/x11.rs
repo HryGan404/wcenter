@@ -20,6 +20,7 @@ const NET_MOVERESIZE_WINDOW: &str = "_NET_MOVERESIZE_WINDOW";
 const NET_CLIENT_LIST: &str = "_NET_CLIENT_LIST";
 const NET_WM_WINDOW_TYPE: &str = "_NET_WM_WINDOW_TYPE";
 const NET_WM_WINDOW_TYPE_NORMAL: &str = "_NET_WM_WINDOW_TYPE_NORMAL";
+const NET_WM_WINDOW_TYPE_DIALOG: &str = "_NET_WM_WINDOW_TYPE_DIALOG";
 const NET_WM_STATE: &str = "_NET_WM_STATE";
 const NET_WM_STATE_HIDDEN: &str = "_NET_WM_STATE_HIDDEN";
 const NET_WM_STATE_MAXIMIZED_HORZ: &str = "_NET_WM_STATE_MAXIMIZED_HORZ";
@@ -30,6 +31,8 @@ const NET_WM_ACTION_MOVE: &str = "_NET_WM_ACTION_MOVE";
 const NET_FRAME_EXTENTS: &str = "_NET_FRAME_EXTENTS";
 const GTK_FRAME_EXTENTS: &str = "_GTK_FRAME_EXTENTS";
 const NET_CURRENT_DESKTOP: &str = "_NET_CURRENT_DESKTOP";
+const NET_NUMBER_OF_DESKTOPS: &str = "_NET_NUMBER_OF_DESKTOPS";
+const WM_TRANSIENT_FOR: &str = "WM_TRANSIENT_FOR";
 const CTRL_ALT_BITS: u16 = (1u16 << 2) | (1u16 << 3);
 
 #[derive(Debug, thiserror::Error)]
@@ -78,6 +81,7 @@ struct Atoms {
     client_list: Atom,
     window_type: Atom,
     normal: Atom,
+    dialog: Atom,
     state: Atom,
     hidden: Atom,
     maximized_horz: Atom,
@@ -88,6 +92,8 @@ struct Atoms {
     net_frame_extents: Atom,
     gtk_frame_extents: Atom,
     current_desktop: Atom,
+    number_of_desktops: Atom,
+    transient_for: Atom,
 }
 
 impl X11WindowSystem {
@@ -184,26 +190,20 @@ impl X11WindowSystem {
     }
 
     fn read_property_u32(&self, window: Window, property: Atom) -> Result<Vec<u32>, X11Error> {
+        self.read_property_u32_as(window, property, AtomEnum::ANY.into())
+    }
+
+    fn read_property_u32_as(
+        &self,
+        window: Window,
+        property: Atom,
+        expected_type: Atom,
+    ) -> Result<Vec<u32>, X11Error> {
         let reply = self
             .connection
             .get_property(false, window, property, AtomEnum::ANY, 0, u32::MAX)?
             .reply()?;
-        if reply.format != 32 || reply.value.len() % 4 != 0 {
-            return Ok(Vec::new());
-        }
-        Ok(reply
-            .value
-            .chunks_exact(4)
-            .map(|bytes| u32::from_ne_bytes(bytes.try_into().expect("four-byte chunk")))
-            .collect())
-    }
-
-    fn current_desktop(&self) -> Result<u32, X11Error> {
-        Ok(self
-            .read_property_u32(self.root, self.atoms.current_desktop)?
-            .first()
-            .copied()
-            .unwrap_or(0))
+        decode_property_u32(&reply, expected_type)
     }
 
     fn active_window_id(&self) -> Result<Option<Window>, X11Error> {
@@ -234,6 +234,14 @@ impl X11WindowSystem {
         Ok(self
             .read_property_u32(window, property)?
             .contains(&required))
+    }
+
+    fn is_window_transient(&self, window: Window) -> Result<bool, X11Error> {
+        Ok(self
+            .read_property_u32(window, self.atoms.transient_for)?
+            .first()
+            .copied()
+            .is_some_and(|transient_for| transient_for != 0))
     }
 
     fn client_geometry(&self, window: Window) -> Result<Rect, X11Error> {
@@ -273,7 +281,8 @@ impl X11WindowSystem {
     }
 
     fn eligible(&self, window: Window) -> Result<bool, X11Error> {
-        if !self.client_list_contains(window)? || !self.is_mapped(window) {
+        let managed = self.client_list_contains(window)?;
+        if !managed || !self.is_mapped(window) {
             return Ok(false);
         }
         if self.has_atom(window, self.atoms.state, self.atoms.hidden)? {
@@ -289,9 +298,15 @@ impl X11WindowSystem {
             return Ok(false);
         }
         let types = self.read_property_u32(window, self.atoms.window_type)?;
+        let types = effective_window_types(
+            &types,
+            managed,
+            self.is_window_transient(window)?,
+            self.atoms.dialog,
+        );
         if types
             .iter()
-            .any(|atom| *atom != 0 && *atom != self.atoms.normal)
+            .any(|window_type| is_prohibited_window_type(*window_type, self.atoms.normal))
         {
             return Ok(false);
         }
@@ -314,21 +329,9 @@ impl WindowSystem for X11WindowSystem {
         }))
     }
 
-    fn current_work_area(&self) -> Rect {
-        let Ok(desktop) = self.current_desktop() else {
-            return Rect {
-                x: 0,
-                y: 0,
-                width: 1920,
-                height: 1080,
-            };
-        };
-        self.current_work_area_for_desktop(desktop).unwrap_or(Rect {
-            x: 0,
-            y: 0,
-            width: 1920,
-            height: 1080,
-        })
+    fn current_work_area(&self) -> Result<Rect, SystemError> {
+        self.work_area_for_current_desktop()
+            .map_err(SystemError::from)
     }
 
     fn move_window_keep_size(&self, window: Window, target: Rect) -> Result<(), SystemError> {
@@ -360,25 +363,36 @@ impl WindowSystem for X11WindowSystem {
 }
 
 impl X11WindowSystem {
-    fn current_work_area_for_desktop(&self, desktop: u32) -> Option<Rect> {
+    fn work_area_for_current_desktop(&self) -> Result<Rect, X11Error> {
+        let desktop_values = self.read_property_u32_as(
+            self.root,
+            self.atoms.current_desktop,
+            AtomEnum::CARDINAL.into(),
+        )?;
+        let desktop_count_values = self.read_property_u32_as(
+            self.root,
+            self.atoms.number_of_desktops,
+            AtomEnum::CARDINAL.into(),
+        )?;
+        let desktop =
+            current_desktop_from_values(desktop_values.first(), desktop_count_values.first())
+                .map_err(X11Error::Operation)?;
+
         // The probe established _GTK_WORKAREAS_D<n>: CARDINAL[4] x,y,w,h.
         // Do not parse the bare _GTK_WORKAREAS property or infer another layout.
-        let name = gtk_workarea_property_name(desktop);
-        if let Ok(atom) = intern(&self.connection, &name) {
-            if atom != 0 {
-                if let Ok(values) = self.read_property_u32(self.root, atom) {
-                    if let Some(area) = parse_work_area(&values) {
-                        return Some(area);
-                    }
-                }
-            }
+        let gtk_values = gtk_work_area_values(&self.connection, self.root, desktop);
+        let gtk_property_exists = gtk_values.is_ok();
+        let gtk_values = gtk_values.unwrap_or_default();
+        let valid_gtk_area = parse_work_area(&gtk_values);
+        match choose_work_area_source(&gtk_values, gtk_property_exists && valid_gtk_area.is_some())
+        {
+            WorkAreaSource::Gtk(area) => return Ok(area),
+            WorkAreaSource::Net => {}
         }
 
-        let values = self
-            .read_property_u32(self.root, self.atoms.workarea)
-            .ok()?;
-        let offset = desktop as usize * 4;
-        values.get(offset..offset + 4).and_then(parse_work_area)
+        let values =
+            self.read_property_u32_as(self.root, self.atoms.workarea, AtomEnum::CARDINAL.into())?;
+        net_work_area(&values, desktop).map_err(X11Error::Operation)
     }
 }
 
@@ -391,6 +405,7 @@ impl Atoms {
             client_list: intern(connection, NET_CLIENT_LIST)?,
             window_type: intern(connection, NET_WM_WINDOW_TYPE)?,
             normal: intern(connection, NET_WM_WINDOW_TYPE_NORMAL)?,
+            dialog: intern(connection, NET_WM_WINDOW_TYPE_DIALOG)?,
             state: intern(connection, NET_WM_STATE)?,
             hidden: intern(connection, NET_WM_STATE_HIDDEN)?,
             maximized_horz: intern(connection, NET_WM_STATE_MAXIMIZED_HORZ)?,
@@ -401,6 +416,8 @@ impl Atoms {
             net_frame_extents: intern(connection, NET_FRAME_EXTENTS)?,
             gtk_frame_extents: intern(connection, GTK_FRAME_EXTENTS)?,
             current_desktop: intern(connection, NET_CURRENT_DESKTOP)?,
+            number_of_desktops: intern(connection, NET_NUMBER_OF_DESKTOPS)?,
+            transient_for: intern(connection, WM_TRANSIENT_FOR)?,
         })
     }
 
@@ -464,19 +481,55 @@ fn keycode_for_c(connection: &RustConnection) -> Result<Keycode, X11Error> {
 }
 
 fn parse_work_area(values: &[u32]) -> Option<Rect> {
-    match values {
-        [x, y, width, height] => Some(Rect {
-            x: *x as i32,
-            y: *y as i32,
-            width: *width,
-            height: *height,
-        }),
-        _ => None,
-    }
+    let [x, y, width, height] = values else {
+        return None;
+    };
+    let width = i32::try_from(*width).ok().filter(|width| *width > 0)?;
+    let height = i32::try_from(*height).ok().filter(|height| *height > 0)?;
+    Some(Rect {
+        x: *x as i32,
+        y: *y as i32,
+        width: width as u32,
+        height: height as u32,
+    })
 }
 
 fn gtk_workarea_property_name(desktop: u32) -> String {
     format!("_GTK_WORKAREAS_D{desktop}")
+}
+
+fn gtk_work_area_values(
+    connection: &RustConnection,
+    root: Window,
+    desktop: u32,
+) -> Result<Vec<u32>, X11Error> {
+    let atom = intern(connection, &gtk_workarea_property_name(desktop))?;
+    if atom == 0 {
+        return Ok(Vec::new());
+    }
+    let reply = connection
+        .get_property(false, root, atom, AtomEnum::CARDINAL, 0, u32::MAX)?
+        .reply()?;
+    decode_property_u32(&reply, AtomEnum::CARDINAL.into())
+}
+
+fn decode_property_u32(
+    reply: &x11rb::protocol::xproto::GetPropertyReply,
+    expected_type: Atom,
+) -> Result<Vec<u32>, X11Error> {
+    if reply.bytes_after != 0
+        || reply.type_ != expected_type
+        || reply.format != 32
+        || reply.value_len != (reply.value.len() / 4) as u32
+        || reply.value.len() % 4 != 0
+    {
+        return Ok(Vec::new());
+    }
+    Ok(reply
+        .value
+        .chunks_exact(4)
+        .map(|bytes| u32::from_ne_bytes(bytes.try_into().expect("four-byte chunk")))
+        .collect())
 }
 
 fn has_prohibited_state(
@@ -488,6 +541,71 @@ fn has_prohibited_state(
     states
         .iter()
         .any(|state| [maximized_horz, maximized_vert, fullscreen].contains(state))
+}
+
+fn is_prohibited_window_type(window_type: u32, normal: Atom) -> bool {
+    window_type != 0 && window_type != normal
+}
+
+fn effective_window_types(types: &[u32], managed: bool, transient: bool, dialog: Atom) -> Vec<u32> {
+    if !managed || !transient {
+        return types.to_vec();
+    }
+    let mut types = types.to_vec();
+    if types.is_empty() {
+        types.push(dialog);
+    }
+    types
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum WorkAreaSource {
+    Gtk(Rect),
+    Net,
+}
+
+fn choose_work_area_source(gtk_values: &[u32], has_gtk_property: bool) -> WorkAreaSource {
+    match (has_gtk_property, parse_work_area(gtk_values)) {
+        (true, Some(area)) if area.width > 0 && area.height > 0 => WorkAreaSource::Gtk(area),
+        _ => WorkAreaSource::Net,
+    }
+}
+
+fn current_desktop_from_values(
+    desktop: Option<&u32>,
+    desktop_count: Option<&u32>,
+) -> Result<u32, String> {
+    let desktop = desktop
+        .copied()
+        .ok_or_else(|| "_NET_CURRENT_DESKTOP is missing".to_owned())?;
+    let desktop_count = desktop_count
+        .copied()
+        .ok_or_else(|| "_NET_NUMBER_OF_DESKTOPS is missing".to_owned())?;
+    if desktop >= desktop_count {
+        return Err(format!(
+            "_NET_CURRENT_DESKTOP {desktop} is outside the desktop count {desktop_count}"
+        ));
+    }
+    Ok(desktop)
+}
+
+fn net_work_area(values: &[u32], desktop: u32) -> Result<Rect, String> {
+    if values.len() % 4 != 0 {
+        return Err(format!("_NET_WORKAREA has invalid length {}", values.len()));
+    }
+    let offset = (desktop as usize)
+        .checked_mul(4)
+        .ok_or_else(|| "_NET_WORKAREA desktop offset overflow".to_owned())?;
+    let area = values
+        .get(offset..offset.saturating_add(4))
+        .and_then(parse_work_area)
+        .ok_or_else(|| format!("_NET_WORKAREA has no rectangle for desktop {desktop}"))?;
+    if area.width == 0 || area.height == 0 {
+        return Err(format!(
+            "_NET_WORKAREA rectangle for desktop {desktop} is invalid"
+        ));
+    }
+    Ok(area)
 }
 
 fn move_resize_flags() -> u32 {
@@ -519,6 +637,9 @@ fn classify_grab_error(error: &x11rb::errors::ReplyError) -> X11Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use x11rb::COPY_DEPTH_FROM_PARENT;
+    use x11rb::protocol::xproto::CreateWindowAux;
+    use x11rb::wrapper::ConnectionExt as _;
 
     #[test]
     fn fixed_trigger_grabs_caps_and_num_lock_variants() {
@@ -554,6 +675,300 @@ mod tests {
         assert_eq!(parse_work_area(&[]), None);
         assert_eq!(parse_work_area(&[0, 0, 1920]), None);
         assert_eq!(parse_work_area(&[0, 0, 1920, 1080, 1]), None);
+        assert_eq!(parse_work_area(&[0, 0, 0, 1080]), None);
+        assert_eq!(parse_work_area(&[0, 0, 1920, 0]), None);
+        assert_eq!(parse_work_area(&[0, 0, u32::MAX, 1080]), None);
+        assert_eq!(parse_work_area(&[0, 0, 1920, u32::MAX]), None);
+        assert_eq!(
+            parse_work_area(&[u32::MAX, u32::MAX, 1920, 1080]),
+            Some(Rect {
+                x: -1,
+                y: -1,
+                width: 1920,
+                height: 1080,
+            })
+        );
+    }
+
+    #[test]
+    fn non_positive_net_workarea_is_rejected() {
+        assert!(net_work_area(&[0, 0, 0, 1080], 0).is_err());
+        assert!(net_work_area(&[0, 0, 1920, 0], 0).is_err());
+    }
+
+    #[test]
+    fn malformed_net_workarea_length_is_rejected() {
+        let values = [0, 0, 1920, 1080, 0];
+        assert_eq!(
+            net_work_area(&values, 0),
+            Err("_NET_WORKAREA has invalid length 5".to_owned())
+        );
+    }
+
+    #[test]
+    fn invalid_workarea_type_format_or_truncation_is_not_used() {
+        let cardinal = AtomEnum::CARDINAL.into();
+        let replies = [
+            property_reply(AtomEnum::STRING.into(), 32, 0, 4, vec![0; 16]),
+            property_reply(cardinal, 8, 0, 4, vec![0; 4]),
+            property_reply(cardinal, 32, 1, 4, vec![0; 16]),
+            property_reply(cardinal, 32, 0, 4, vec![0; 8]),
+        ];
+        for reply in replies {
+            assert!(
+                decode_property_u32(&reply, cardinal)
+                    .expect("metadata is handled as unavailable")
+                    .is_empty()
+            );
+        }
+    }
+
+    #[test]
+    fn missing_gtk_work_area_falls_back_to_net_workarea() {
+        let net = [0, 0, 1920, 1080];
+        assert_eq!(choose_work_area_source(&[], false), WorkAreaSource::Net);
+        assert_eq!(
+            net_work_area(&net, 0),
+            Ok(Rect {
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+            })
+        );
+    }
+
+    #[test]
+    fn malformed_gtk_work_area_falls_back_to_net_workarea() {
+        assert_eq!(
+            choose_work_area_source(&[0, 0, 1920], true),
+            WorkAreaSource::Net
+        );
+        assert_eq!(
+            choose_work_area_source(&[0, 0, 1920, 1080], true),
+            WorkAreaSource::Gtk(Rect {
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+            })
+        );
+    }
+
+    #[test]
+    fn invalid_net_workarea_does_not_fall_back_to_guessed_geometry() {
+        assert!(net_work_area(&[], 0).is_err());
+        assert!(net_work_area(&[0, 0, 1920, 0], 0).is_err());
+        assert!(net_work_area(&[0, 0, 1920, 1080], 1).is_err());
+    }
+
+    #[test]
+    fn missing_or_out_of_range_desktop_is_rejected() {
+        assert_eq!(
+            current_desktop_from_values(None, Some(&2)),
+            Err("_NET_CURRENT_DESKTOP is missing".to_owned())
+        );
+        assert_eq!(
+            current_desktop_from_values(Some(&2), Some(&2)),
+            Err("_NET_CURRENT_DESKTOP 2 is outside the desktop count 2".to_owned())
+        );
+        assert_eq!(current_desktop_from_values(Some(&1), Some(&2)), Ok(1));
+    }
+
+    #[test]
+    fn transient_window_without_window_type_is_a_dialog() {
+        let dialog = 7;
+        let types = effective_window_types(&[], true, true, dialog);
+        assert_eq!(types, vec![dialog]);
+        assert!(types.iter().any(|ty| is_prohibited_window_type(*ty, 8)));
+    }
+
+    #[test]
+    fn transient_window_with_explicit_normal_type_stays_normal() {
+        let types = effective_window_types(&[8], true, true, 7);
+        assert_eq!(types, vec![8]);
+        assert!(!types.iter().any(|ty| is_prohibited_window_type(*ty, 8)));
+    }
+
+    #[test]
+    fn non_normal_window_types_are_prohibited() {
+        let desktop = 9;
+        assert!(is_prohibited_window_type(desktop, 8));
+        assert!(!is_prohibited_window_type(0, 8));
+    }
+
+    #[test]
+    #[ignore = "requires an isolated Xvfb display through WCENTER_TEST_DISPLAY"]
+    fn isolated_x11_workarea_validation_and_transient_dialog_classification() {
+        let display = std::env::var("WCENTER_TEST_DISPLAY")
+            .expect("set WCENTER_TEST_DISPLAY to an isolated Xvfb display");
+        let (connection, screen_number) =
+            x11rb::connect(Some(&display)).expect("connect to isolated Xvfb");
+        let root = connection.setup().roots[screen_number].root;
+        let atoms = Atoms::intern(&connection).expect("intern EWMH atoms");
+        let supported = intern(&connection, "_NET_SUPPORTED").expect("intern supported");
+        connection
+            .change_property32(
+                x11rb::protocol::xproto::PropMode::REPLACE,
+                root,
+                supported,
+                AtomEnum::ATOM,
+                &[
+                    atoms.active_window,
+                    atoms.workarea,
+                    atoms.move_resize_window,
+                ],
+            )
+            .expect("set supported atoms")
+            .check()
+            .expect("supported atoms accepted");
+        atoms
+            .verify_mandatory(&connection, root)
+            .expect("mandatory atoms accepted");
+
+        let window = make_window(&connection, root);
+        let types = read_property(&connection, window, atoms.window_type);
+        assert!(types.is_empty());
+        set_cardinal(&connection, window, atoms.transient_for, &[root]);
+        let transient =
+            read_property(&connection, window, atoms.transient_for).first() == Some(&root);
+        let types = effective_window_types(&types, true, transient, atoms.dialog);
+        assert_eq!(types, vec![atoms.dialog]);
+        assert!(
+            types
+                .iter()
+                .any(|ty| is_prohibited_window_type(*ty, atoms.normal))
+        );
+
+        set_cardinal(&connection, root, atoms.current_desktop, &[1]);
+        set_cardinal(&connection, root, atoms.number_of_desktops, &[2]);
+        let system = X11WindowSystem {
+            connection,
+            root,
+            atoms,
+            trigger_keycode: 0,
+            grabbed_keys: Mutex::new(Vec::new()),
+        };
+        let error = system
+            .work_area_for_current_desktop()
+            .expect_err("missing work area must be an error");
+        assert!(error.to_string().contains("_NET_WORKAREA"));
+
+        set_cardinal(
+            &system.connection,
+            system.root,
+            system.atoms.workarea,
+            &[10, 20, 1800, 1000, 30, 40, 1700, 900],
+        );
+        assert_eq!(
+            system
+                .work_area_for_current_desktop()
+                .expect("desktop 1 work area"),
+            Rect {
+                x: 30,
+                y: 40,
+                width: 1700,
+                height: 900,
+            }
+        );
+
+        set_cardinal(
+            &system.connection,
+            system.root,
+            system.atoms.current_desktop,
+            &[2],
+        );
+        assert!(system.work_area_for_current_desktop().is_err());
+        set_cardinal(
+            &system.connection,
+            system.root,
+            system.atoms.current_desktop,
+            &[1],
+        );
+        system
+            .connection
+            .change_property8(
+                x11rb::protocol::xproto::PropMode::REPLACE,
+                system.root,
+                system.atoms.workarea,
+                AtomEnum::STRING,
+                b"not a work area",
+            )
+            .expect("set invalid work-area type")
+            .check()
+            .expect("invalid work-area type accepted");
+        assert!(system.work_area_for_current_desktop().is_err());
+
+        system
+            .connection
+            .destroy_window(window)
+            .expect("destroy test window")
+            .check()
+            .expect("test window destroyed");
+        drop(system);
+    }
+
+    fn property_reply(
+        type_: Atom,
+        format: u8,
+        bytes_after: u32,
+        value_len: u32,
+        value: Vec<u8>,
+    ) -> x11rb::protocol::xproto::GetPropertyReply {
+        x11rb::protocol::xproto::GetPropertyReply {
+            format,
+            sequence: 0,
+            length: value_len,
+            type_,
+            bytes_after,
+            value_len,
+            value,
+        }
+    }
+
+    fn set_cardinal(connection: &RustConnection, window: Window, property: Atom, values: &[u32]) {
+        connection
+            .change_property32(
+                x11rb::protocol::xproto::PropMode::REPLACE,
+                window,
+                property,
+                AtomEnum::CARDINAL,
+                values,
+            )
+            .expect("set property")
+            .check()
+            .expect("property accepted");
+    }
+
+    fn read_property(connection: &RustConnection, window: Window, property: Atom) -> Vec<u32> {
+        let reply = connection
+            .get_property(false, window, property, AtomEnum::ANY, 0, u32::MAX)
+            .expect("read property")
+            .reply()
+            .expect("property reply");
+        decode_property_u32(&reply, reply.type_).expect("decode property")
+    }
+
+    fn make_window(connection: &RustConnection, root: Window) -> Window {
+        let window = connection.generate_id().expect("generate window");
+        connection
+            .create_window(
+                COPY_DEPTH_FROM_PARENT,
+                window,
+                root,
+                0,
+                0,
+                100,
+                100,
+                0,
+                x11rb::protocol::xproto::WindowClass::INPUT_OUTPUT,
+                0,
+                &CreateWindowAux::new(),
+            )
+            .expect("create window")
+            .check()
+            .expect("window accepted");
+        window
     }
 
     #[test]
