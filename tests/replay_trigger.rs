@@ -413,28 +413,31 @@ impl ReplaySession {
         self.x11.flush().expect("flush injected Trigger");
     }
 
+    fn list_held_trigger_keys(&self) -> Vec<u8> {
+        let keys = self
+            .x11
+            .query_keymap()
+            .expect("query replay keymap")
+            .reply()
+            .expect("replay keymap reply")
+            .keys;
+        [
+            keycode_for_modifier(&self.x11, "Control_L"),
+            keycode_for_modifier(&self.x11, "Alt_L"),
+            keycode_for_keysym(&self.x11, b'c'),
+        ]
+        .into_iter()
+        .filter(|keycode| {
+            keys[usize::from(*keycode) / 8] & (1u8 << (usize::from(*keycode) % 8)) != 0
+        })
+        .collect()
+    }
+
     fn assert_no_trigger_keys_held(&self) -> usize {
         let deadline = Instant::now() + WAIT;
         while Instant::now() < deadline {
-            let keys = self
-                .x11
-                .query_keymap()
-                .expect("query replay keymap")
-                .reply()
-                .expect("replay keymap reply")
-                .keys;
-            let held = [
-                keycode_for_modifier(&self.x11, "Control_L"),
-                keycode_for_modifier(&self.x11, "Alt_L"),
-                keycode_for_keysym(&self.x11, b'c'),
-            ]
-            .into_iter()
-            .filter(|keycode| {
-                keys[usize::from(*keycode) / 8] & (1u8 << (usize::from(*keycode) % 8)) != 0
-            })
-            .count();
-            if held == 0 {
-                return held;
+            if self.list_held_trigger_keys().is_empty() {
+                return 0;
             }
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -700,6 +703,27 @@ fn repeated_triggers_center_once_per_press_without_feedback_or_stuck_keys() {
     assert_eq!(session.daemon_action_count(), 3);
     assert_eq!(session.target_key_press_count(), 0);
     assert_eq!(session.target_key_release_count(), 0);
+    assert_eq!(session.assert_no_trigger_keys_held(), 0);
+
+    assert!(session.run(&["quit"]).status.success());
+    assert!(daemon.wait().success());
+}
+
+#[test]
+fn trigger_allows_events_while_paused() {
+    let _serial = SERIAL
+        .get_or_init(Default::default)
+        .lock()
+        .expect("serial replay test lock");
+    let session = ReplaySession::start();
+    let wm = MinimalWindowManager::start(&session.display, session.target, session.move_atom);
+    let daemon = session.spawn_start();
+    session.wait_for_control();
+    assert!(session.run(&["pause"]).status.success());
+
+    session.inject_trigger_fully_released();
+    wm.assert_no_extra_move();
+    assert_eq!(session.daemon_action_count(), 0);
     assert_eq!(session.assert_no_trigger_keys_held(), 0);
 
     assert!(session.run(&["quit"]).status.success());
