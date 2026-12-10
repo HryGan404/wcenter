@@ -2,7 +2,7 @@
 
 `wcenter` 是一个面向 X11 的轻量桌面工具：按一次 `Ctrl+Alt+C`，将当前活动窗口移动到其**工作区**中心，并保持窗口原有尺寸。
 
-> 当前状态：固定 Trigger 居中路径、单实例控制、CLI、X11/EWMH 居中、启动失败语义、桌面会话 Autostart 和有界诊断日志已实现；托盘仍由后续票据实现。
+> 当前状态：MVP 功能已实现。固定 Trigger 居中、单实例控制、CLI、X11/EWMH 工作区几何、Pause/Resume/Quit、桌面会话 Autostart、StatusNotifier 托盘和有界诊断日志均有自动测试覆盖；隔离 Xvfb 与隔离 GNOME 42/Mutter X11 验收已通过。物理 Ubuntu Xorg、真实托盘宿主交互和独立多显示器仍是目标机未覆盖项，详见下文“验证状态”。
 
 ## MVP 功能
 
@@ -15,7 +15,7 @@
 - 提供暂停、恢复、状态、退出和自启控制的命令行入口。
 - 日志写入 `${XDG_STATE_HOME:-~/.local/state}/wcenter/wcenter.log`。
 
-当前实现边界：固定 Trigger、单实例、Pause/Resume/Status/Quit、X11/EWMH 居中、必需能力启动门控、Autostart 文件、StatusNotifier 托盘和有界诊断日志已完成。
+当前实现边界：固定 Trigger、单实例、Pause/Resume/Status/Quit、X11/EWMH 居中、必需能力启动门控、Autostart 文件、StatusNotifier 托盘和有界诊断日志已完成并经过本机隔离环境验证。
 
 ## 首版范围
 
@@ -109,7 +109,28 @@ autostart: off
 
 当前日志在写入下一条消息会超过 1 MiB 时，旧文件轮转为 `wcenter.log.1`，只保留这一份旧日志。日志目录不可写时程序继续居中，信息仍写入标准错误。
 
-构建完整 tray 支持需要 GTK 3 与 Ayatana AppIndicator 的开发文件；当前环境缺少系统 pkg-config metadata 时，验证使用 `/tmp` 中解包的开发包 sysroot，不把该临时路径写入仓库。正常的 Ubuntu 22.04 开发环境应安装 `libgtk-3-dev` 与 `libayatana-appindicator3-dev`。
+构建完整 tray 支持需要 GTK 3 与 Ayatana AppIndicator 的开发文件；当前主机缺少系统 pkg-config metadata 时，开发与验收使用了 `/tmp` 中解包的 Ubuntu 22.04 开发包 sysroot，不把该临时路径写入仓库。正常的 Ubuntu 22.04 开发环境应安装 `libgtk-3-dev` 与 `libayatana-appindicator3-dev`。
+
+## 验证状态
+
+以下行为已由自动测试与隔离桌面验收确认：
+
+- 真实二进制在私有 Xvfb + session D-Bus 中完成普通窗口居中、保持尺寸、Pause/Resume、Quit、重复启动、占用 Trigger 失败和无实例控制失败。
+- 隔离 GNOME Shell 42.9/Mutter X11 中，GTK、Chromium 风格普通客户端与 WezTerm 窗口经真实 `Ctrl+Alt+C` 居中且尺寸不变；有外框时中心误差为 0 px。
+- 同一隔离会话中，顶部栏和左侧 Dock 将工作区收缩为 `(70,27,1210,997)`，GTK/终端居中目标使用该工作区，而非 `(0,0,1280,1024)` 的整屏中心。
+- 真实 Chrome app window 在隔离会话中启动即最大化，被记录为 `Maximized` 并跳过，未取消最大化或改变尺寸；最小化窗口在 Mutter 中发布 `_NET_WM_STATE_HIDDEN`，真实 Trigger 因无活动窗口而静默跳过。
+- 合成 X11 验收覆盖 normal、maximized、fullscreen、hidden、desktop、Dock、dialog、client-geometry fallback、超大窗口等量溢出、负坐标工作区，以及下一次 Trigger 重新读取工作区和桌面。
+- StatusNotifier host 存在时托盘注册并可通过真实 StatusNotifier/dbusmenu D-Bus 调用执行 Pause/Resume/Autostart/Quit；host 缺失时警告并继续核心/CLI；host 运行中消失后不动态恢复。
+- Autostart、日志轮转/失败降级、D-Bus 单实例和 Trigger 重放结论均有自动测试。
+
+以下事项未在本次环境完全验证或需要目标机复核：
+
+- 当前主机是 TurboVNC/Xvnc 上的 GNOME 42.9/Mutter，而不是物理 Ubuntu Xorg；未在真实物理 Xorg 上重复键盘 grab、装饰和焦点行为。
+- 隔离 GNOME Shell 刚就绪时立即启动 wcenter 已成功进入 active 并注册 Trigger；仍需要在实体登录会话确认 Autostart 与 Mutter 的实际启动顺序。
+- GNOME/Mutter 测试使用私有嵌套 GNOME Shell；真实 GNOME 托盘图标的左/右键点击和桌面登录 Autostart 启动未人工操作。托盘菜单项通过 StatusNotifier/dbusmenu 真实 DBus 调用验证。
+- Chromium/Electron 普通窗口的几何路径由受控 Chromium 风格 X11 客户端覆盖；真实 Chrome app window 本次只产生了“启动即最大化并跳过”样例，未取得其非最大化居中样例。
+- 「切换桌面」在合成 X11 中通过改变 `_NET_CURRENT_DESKTOP` 和对应 per-desktop 工作区验证；GNOME 实体 workspace/display-layout 切换仍属于目标机验收。显示器布局变化通过运行中替换 `_NET_WORKAREA`/`_GTK_WORKAREAS_D0` 证明下一次 Trigger 会重新读取，但没有热插拔物理显示器。
+- 独立多显示器与 GNOME 特定 `_GTK_WORKAREAS_D<n>` 到 monitor 的完整映射未做实体验收；单逻辑屏幕是当前可靠支持范围。
 
 ## 已知限制
 

@@ -1,6 +1,6 @@
 # Wcenter MVP 规格
 
-状态：已确认，待实现。  
+状态：已实现；隔离 Xvfb 与隔离 GNOME 42/Mutter X11 验收通过，物理 Xorg 与独立多显示器仍待目标机验证。
 目标环境：Ubuntu 22.04、GNOME 42、Xorg、EWMH/X11。  
 领域词汇：[GLOSSARY.md](../../GLOSSARY.md)。
 

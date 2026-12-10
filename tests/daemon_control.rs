@@ -883,6 +883,55 @@ fn real_binary_controls_without_an_instance_fail_without_starting_core() {
 }
 
 #[test]
+fn occupied_trigger_reports_shortcut_conflict_and_releases_session_ownership() {
+    let _serial = SERIAL
+        .get_or_init(Default::default)
+        .lock()
+        .expect("serial test lock");
+    let session = TestSession::start();
+    let root = session.x11.setup().roots[0].root;
+    let keycode = trigger_keycode(&session.x11);
+    let modifiers =
+        x11rb::protocol::xproto::ModMask::CONTROL | x11rb::protocol::xproto::ModMask::M1;
+    session
+        .x11
+        .grab_key(
+            true,
+            root,
+            modifiers,
+            keycode,
+            x11rb::protocol::xproto::GrabMode::ASYNC,
+            x11rb::protocol::xproto::GrabMode::ASYNC,
+        )
+        .expect("request occupying Trigger grab")
+        .check()
+        .expect("occupying Trigger grab is accepted");
+
+    let failed = session.run(&[]);
+    assert_eq!(failed.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&failed.stderr);
+    assert!(
+        stderr.contains("failed to register Ctrl+Alt+C")
+            && stderr.contains("the shortcut may already be in use"),
+        "occupied Trigger must explain the shortcut conflict: {stderr}"
+    );
+    session.wait_for_empty_control();
+    assert_eq!(session.run(&["status"]).status.code(), Some(1));
+
+    session
+        .x11
+        .ungrab_key(keycode, root, modifiers)
+        .expect("release occupying Trigger grab")
+        .check()
+        .expect("occupying Trigger grab released");
+    let resident = session.spawn_start();
+    session.wait_for_control();
+    assert_success(&session.run(&["quit"]));
+    let mut resident = resident;
+    assert!(resident.wait().success());
+}
+
+#[test]
 fn missing_tray_host_warns_and_leaves_control_available() {
     let _serial = SERIAL
         .get_or_init(Default::default)
