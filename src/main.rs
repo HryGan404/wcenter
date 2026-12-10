@@ -31,7 +31,7 @@ enum ExitCodeValue {
 
 fn run() -> Result<(), ExitCodeValue> {
     let command = cli::parse(std::env::args_os()).map_err(|ParseError::InvalidArguments| {
-        eprintln!("{}", cli::USAGE);
+        wcenter::logging::stderr_diagnostic(cli::USAGE);
         ExitCodeValue::InvalidArguments
     })?;
     match command {

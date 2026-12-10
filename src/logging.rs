@@ -1,8 +1,8 @@
 //! Bounded diagnostics for the resident application.
 
-use std::fs::{self, OpenOptions};
-use std::io::Write;
-use std::path::PathBuf;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -45,32 +45,46 @@ impl Diagnostics for NoopDiagnostics {
     fn autostart_error(&self, _error: &str) {}
 }
 
-pub fn log_path() -> PathBuf {
-    let state = std::env::var_os("XDG_STATE_HOME")
+pub fn log_path() -> Option<PathBuf> {
+    resolved_log_path(std::env::var_os("XDG_STATE_HOME"), std::env::var_os("HOME"))
+}
+
+fn resolved_log_path(
+    xdg_state_home: Option<std::ffi::OsString>,
+    home: Option<std::ffi::OsString>,
+) -> Option<PathBuf> {
+    if let Some(state_home) = xdg_state_home
+        .filter(|value| !value.is_empty())
         .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/state")))
-        .unwrap_or_else(|| PathBuf::from(".local/state"));
-    state.join("wcenter/wcenter.log")
+        .filter(|path| path.is_absolute())
+    {
+        return Some(state_home.join("wcenter/wcenter.log"));
+    }
+    let home = home
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())?;
+    Some(home.join(".local/state/wcenter/wcenter.log"))
 }
 
 pub struct FileDiagnostics {
-    path: PathBuf,
+    path: Option<PathBuf>,
     clock: Clock,
     fallback: DiagnosticSink,
 }
 
 impl FileDiagnostics {
     pub fn from_environment() -> Self {
-        Self::with_clock(
-            log_path(),
-            Arc::new(local_timestamp),
-            Arc::new(|message| eprintln!("{message}")),
-        )
+        Self {
+            path: resolved_log_path(std::env::var_os("XDG_STATE_HOME"), std::env::var_os("HOME")),
+            clock: Arc::new(local_timestamp),
+            fallback: Arc::new(stderr_diagnostic),
+        }
     }
 
     pub fn with_clock(path: PathBuf, clock: Clock, fallback: DiagnosticSink) -> Self {
         Self {
-            path,
+            path: Some(path),
             clock,
             fallback,
         }
@@ -83,55 +97,97 @@ impl FileDiagnostics {
 
     pub fn diagnostic(&self, message: &str) {
         (self.fallback)(message);
+        if self.path.is_none() {
+            return;
+        }
         if self.append_message(message).is_err() {
             (self.fallback)("log error: failed to write the diagnostics file");
         }
     }
 
     fn append(&self, entry: &str) -> std::io::Result<()> {
-        let Some(parent) = self.path.parent() else {
+        let path = self
+            .path
+            .as_deref()
+            .filter(|path| path.is_absolute())
+            .ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::InvalidInput, "log path is not absolute")
+            })?;
+        let Some(parent) = path.parent() else {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 "log path has no parent",
             ));
         };
         fs::create_dir_all(parent)?;
-        let current_len = match fs::metadata(&self.path) {
+        let current_len = match fs::metadata(path) {
             Ok(metadata) => metadata.len(),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
             Err(error) => return Err(error),
         };
-        if current_len.saturating_add(entry.len() as u64) > LOG_LIMIT {
-            if entry.len() as u64 > LOG_LIMIT {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "log entry exceeds the file size limit",
-                ));
-            }
-            let old = self.path.with_extension("log.1");
-            match fs::rename(&self.path, &old) {
+        let should_rotate = current_len > LOG_LIMIT
+            || (entry.len() as u64 <= LOG_LIMIT
+                && current_len.saturating_add(entry.len() as u64) > LOG_LIMIT);
+        if should_rotate {
+            let old = older_path(path)?;
+            let displaced = current_archive_path(path);
+            match fs::rename(&old, &displaced) {
                 Ok(()) => {}
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                 Err(error) => return Err(error),
             }
-            remove_additional_archives(parent, &self.path)?;
+            let renamed = match fs::rename(path, &old) {
+                Ok(()) => true,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+                Err(error) => {
+                    let _ = fs::rename(&displaced, &old);
+                    return Err(error);
+                }
+            };
+            if let Err(error) = cap_file_to_tail(&old) {
+                if renamed {
+                    let _ = fs::rename(&old, path);
+                }
+                let _ = fs::rename(&displaced, &old);
+                return Err(error);
+            }
+            let _ = fs::remove_file(&displaced);
         }
-        let mut file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.path)?;
+        remove_additional_archives(parent, path)?;
+        cap_older_file(parent, path)?;
+        if entry.len() as u64 > LOG_LIMIT {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "log entry exceeds the file size limit",
+            ));
+        }
+        let mut file = OpenOptions::new().create(true).append(true).open(path)?;
         file.write_all(entry.as_bytes())?;
-        file.flush()
+        file.flush()?;
+        ensure_bounded_files(parent, path)?;
+        Ok(())
     }
 }
 
-fn remove_additional_archives(
-    parent: &std::path::Path,
-    current: &std::path::Path,
-) -> std::io::Result<()> {
+fn older_path(current: &Path) -> std::io::Result<PathBuf> {
+    let Some(current_name) = current.file_name().and_then(|name| name.to_str()) else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "log file name is not valid UTF-8",
+        ));
+    };
+    Ok(current.with_file_name(format!("{current_name}.1")))
+}
+
+fn current_archive_path(current: &Path) -> PathBuf {
+    current.with_extension("log.current")
+}
+
+fn remove_additional_archives(parent: &Path, current: &Path) -> std::io::Result<()> {
     let Some(current_name) = current.file_name().and_then(|name| name.to_str()) else {
         return Ok(());
     };
+    let older_name = format!("{current_name}.1");
     let archive_prefix = format!("{current_name}.");
     for entry in fs::read_dir(parent)? {
         let entry = entry?;
@@ -139,14 +195,55 @@ fn remove_additional_archives(
         let Some(name) = name.to_str() else {
             continue;
         };
-        if name.starts_with(&archive_prefix)
-            && name != format!("{current_name}.1")
-            && entry.file_type()?.is_file()
+        if (name.starts_with(&archive_prefix) || name == format!("{current_name}.current"))
+            && name != older_name
+            && !entry.file_type()?.is_dir()
         {
             fs::remove_file(entry.path())?;
         }
     }
     Ok(())
+}
+
+fn cap_older_file(parent: &Path, current: &Path) -> std::io::Result<()> {
+    cap_file_to_tail(&older_path(current)?)?;
+    remove_additional_archives(parent, current)
+}
+
+fn ensure_bounded_files(parent: &Path, current: &Path) -> std::io::Result<()> {
+    remove_additional_archives(parent, current)?;
+    cap_older_file(parent, current)?;
+    let older = older_path(current)?;
+    for path in [current, older.as_path()] {
+        if let Ok(metadata) = fs::metadata(path)
+            && metadata.len() > LOG_LIMIT
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "log file exceeds the size limit",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn cap_file_to_tail(path: &Path) -> std::io::Result<()> {
+    let mut source = match File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    let len = source.metadata()?.len();
+    if len <= LOG_LIMIT {
+        return Ok(());
+    }
+    source.seek(SeekFrom::Start(len - LOG_LIMIT))?;
+    let mut tail = Vec::with_capacity(LOG_LIMIT as usize);
+    source.read_to_end(&mut tail)?;
+    drop(source);
+    let mut file = OpenOptions::new().write(true).truncate(true).open(path)?;
+    file.write_all(&tail)?;
+    file.flush()
 }
 
 impl Diagnostics for FileDiagnostics {
@@ -237,6 +334,11 @@ pub fn diagnostic(message: &str) {
     FileDiagnostics::from_environment().diagnostic(message);
 }
 
+pub fn stderr_diagnostic(message: &str) {
+    let mut stderr = std::io::stderr().lock();
+    let _ = writeln!(stderr, "{message}");
+}
+
 pub fn local_timestamp() -> String {
     let seconds = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -320,12 +422,85 @@ mod tests {
         unsafe { std::env::set_var("XDG_STATE_HOME", "/tmp/wcenter-state-test") };
         assert_eq!(
             log_path(),
-            PathBuf::from("/tmp/wcenter-state-test/wcenter/wcenter.log")
+            Some(PathBuf::from("/tmp/wcenter-state-test/wcenter/wcenter.log"))
         );
         match old {
             Some(value) => unsafe { std::env::set_var("XDG_STATE_HOME", value) },
             None => unsafe { std::env::remove_var("XDG_STATE_HOME") },
         }
+    }
+
+    #[test]
+    fn an_empty_xdg_state_home_falls_back_to_an_absolute_home() {
+        assert_eq!(
+            resolved_log_path(
+                Some(std::ffi::OsString::from("")),
+                Some(std::ffi::OsString::from("/home/alice")),
+            ),
+            Some(PathBuf::from(
+                "/home/alice/.local/state/wcenter/wcenter.log"
+            ))
+        );
+    }
+
+    #[test]
+    fn missing_or_relative_home_never_produces_a_relative_log_path() {
+        for home in [None, Some(""), Some("."), Some("relative/home")] {
+            assert_eq!(
+                resolved_log_path(
+                    Some(std::ffi::OsString::from("")),
+                    home.map(std::ffi::OsString::from),
+                ),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn a_relative_xdg_state_home_falls_back_to_absolute_home() {
+        assert_eq!(
+            resolved_log_path(
+                Some(std::ffi::OsString::from("relative/state")),
+                Some(std::ffi::OsString::from("/home/alice")),
+            ),
+            Some(PathBuf::from(
+                "/home/alice/.local/state/wcenter/wcenter.log"
+            ))
+        );
+    }
+
+    #[test]
+    fn missing_home_with_relative_xdg_never_writes_relative_paths() {
+        assert_eq!(
+            resolved_log_path(Some(std::ffi::OsString::from("relative/state")), None,),
+            None
+        );
+    }
+
+    #[test]
+    fn a_relative_injected_log_path_is_rejected_without_creating_files() {
+        let directory = TemporaryDirectory::new("no-state-root");
+        let relative_marker = PathBuf::from(".local/state/wcenter/wcenter.log");
+        let (fallback, messages) = recording_fallback();
+        let logger = FileDiagnostics::with_clock(
+            relative_marker.clone(),
+            Arc::new(|| "2026-01-02 03:04:05".to_owned()),
+            fallback,
+        );
+
+        logger.diagnostic("centering continued");
+
+        assert_eq!(
+            *messages.lock().expect("fallback messages"),
+            vec![
+                "centering continued".to_owned(),
+                "log error: failed to write the diagnostics file".to_owned()
+            ]
+        );
+        assert!(
+            !directory.0.join(&relative_marker).exists(),
+            "an injected relative path must not be written"
+        );
     }
 
     #[test]
@@ -381,6 +556,109 @@ mod tests {
     }
 
     #[test]
+    fn oversized_existing_current_and_extra_archives_are_bounded_before_and_after_a_write() {
+        const LIMIT: usize = 1_048_576;
+        let directory = TemporaryDirectory::new("preexisting-oversized");
+        let path = directory.0.join("wcenter.log");
+        let old_path = directory.0.join("wcenter.log.1");
+        let extra_path = directory.0.join("wcenter.log.2");
+        let logger = FileDiagnostics::with_clock(
+            path.clone(),
+            Arc::new(|| "2026-01-02 03:04:05".to_owned()),
+            recording_fallback().0,
+        );
+        let mut current = vec![b'c'; LIMIT * 2];
+        current[LIMIT..].fill(b'n');
+        fs::write(&path, &current).expect("write oversized current log");
+        fs::write(&old_path, vec![b'o'; LIMIT + 10]).expect("write oversized older log");
+        fs::write(&extra_path, "extra archive").expect("write extra archive");
+
+        logger.diagnostic("recovered");
+
+        let old = fs::read(&old_path).expect("read bounded older log");
+        let current = fs::read(&path).expect("read bounded current log");
+        assert_eq!(old.len(), LIMIT);
+        assert_eq!(old.first(), Some(&b'n'));
+        assert_eq!(current, b"[2026-01-02 03:04:05] recovered\n");
+        assert!(!extra_path.exists());
+        assert_eq!(
+            fs::read_dir(&directory.0)
+                .expect("read diagnostics directory")
+                .filter_map(Result::ok)
+                .filter(|entry| {
+                    entry
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with("wcenter.log.")
+                })
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn exact_boundary_files_remain_unchanged() {
+        const LIMIT: usize = 1_048_576;
+        let directory = TemporaryDirectory::new("exact-boundary-invariants");
+        let path = directory.0.join("wcenter.log");
+        let old_path = directory.0.join("wcenter.log.1");
+        let entry = "[2026-01-02 03:04:05] entry\n";
+        fs::write(&path, vec![b'c'; LIMIT - entry.len()]).expect("fill current to boundary");
+        fs::write(&old_path, vec![b'o'; LIMIT]).expect("fill older to boundary");
+        let logger = FileDiagnostics::with_clock(
+            path.clone(),
+            Arc::new(|| "2026-01-02 03:04:05".to_owned()),
+            recording_fallback().0,
+        );
+
+        logger.diagnostic("entry");
+
+        assert_eq!(
+            fs::metadata(&path).expect("current exists").len(),
+            LIMIT as u64
+        );
+        assert_eq!(
+            fs::metadata(&old_path).expect("older exists").len(),
+            LIMIT as u64
+        );
+        assert!(
+            fs::read(&path)
+                .expect("current bytes")
+                .ends_with(entry.as_bytes())
+        );
+    }
+
+    #[test]
+    fn extra_archives_are_removed_without_rotating_current() {
+        let directory = TemporaryDirectory::new("extra-archives");
+        let path = directory.0.join("wcenter.log");
+        let old_path = directory.0.join("wcenter.log.1");
+        let extra_paths = [
+            directory.0.join("wcenter.log.2"),
+            directory.0.join("wcenter.log.3"),
+        ];
+        let logger = FileDiagnostics::with_clock(
+            path.clone(),
+            Arc::new(|| "2026-01-02 03:04:05".to_owned()),
+            recording_fallback().0,
+        );
+        fs::write(&path, "current\n").expect("write current log");
+        fs::write(&old_path, "older\n").expect("write older log");
+        for extra in &extra_paths {
+            fs::write(extra, "extra\n").expect("write extra archive");
+        }
+
+        logger.diagnostic("entry");
+
+        assert_eq!(
+            fs::read(&path).expect("read current"),
+            b"current\n[2026-01-02 03:04:05] entry\n"
+        );
+        assert_eq!(fs::read(&old_path).expect("read older"), b"older\n");
+        assert!(extra_paths.iter().all(|path| !path.exists()));
+    }
+
+    #[test]
     fn an_unwritable_log_falls_back_to_stderr_without_returning_an_error() {
         let directory = TemporaryDirectory::new("failure");
         let blocked_parent = directory.0.join("not-a-directory");
@@ -428,6 +706,34 @@ mod tests {
                 "log error: failed to write the diagnostics file".to_owned()
             ]
         );
+    }
+
+    #[test]
+    fn an_oversized_existing_current_is_bounded_even_if_the_new_entry_cannot_be_written() {
+        const LIMIT: usize = 1_048_576;
+        let directory = TemporaryDirectory::new("bounded-failure");
+        let path = directory.0.join("wcenter.log");
+        let old_path = directory.0.join("wcenter.log.1");
+        fs::write(&path, vec![b'x'; LIMIT + 1]).expect("write oversized current");
+        let (fallback, _messages) = recording_fallback();
+        let logger = FileDiagnostics::with_clock(
+            path.clone(),
+            Arc::new(|| "2026-01-02 03:04:05".to_owned()),
+            fallback,
+        );
+
+        logger.diagnostic(&"x".repeat(LIMIT));
+
+        assert!(
+            fs::metadata(&path).map_or(true, |metadata| metadata.len() <= LIMIT as u64),
+            "current must not remain over the limit"
+        );
+        assert_eq!(
+            fs::metadata(&old_path).expect("older file exists").len(),
+            LIMIT as u64
+        );
+        let older = fs::read(&old_path).expect("read bounded older file");
+        assert_eq!(older.first(), Some(&b'x'));
     }
 
     #[test]

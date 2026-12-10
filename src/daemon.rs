@@ -119,11 +119,7 @@ impl Drop for Resident {
 /// Ownership acquisition is intentionally first. A duplicate process must
 /// not touch X11 or the Trigger.
 pub fn start() -> Result<Startup, StartupError> {
-    let diagnostics = Arc::new(crate::logging::FileDiagnostics::with_clock(
-        crate::logging::log_path(),
-        Arc::new(crate::logging::local_timestamp),
-        Arc::new(|message| eprintln!("{message}")),
-    ));
+    let diagnostics = Arc::new(crate::logging::FileDiagnostics::from_environment());
     let connection = match control::acquire_singleton_name() {
         Ok(Ownership::AlreadyRunning) => return Ok(Startup::AlreadyRunning),
         Ok(Ownership::Acquired(connection)) => connection,

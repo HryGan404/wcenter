@@ -364,6 +364,15 @@ impl ReplaySession {
         )
     }
 
+    fn spawn_start_with_stderr(&self, stderr: Stdio) -> ChildGuard {
+        ChildGuard::new(
+            self.command()
+                .stderr(stderr)
+                .spawn()
+                .expect("spawn wcenter"),
+        )
+    }
+
     fn wait_for_control(&self) {
         let deadline = Instant::now() + WAIT;
         while Instant::now() < deadline {
@@ -693,6 +702,100 @@ fn paused_trigger_forwards_no_key_and_never_centers() {
     assert_eq!(session.assert_no_trigger_keys_held(), 0);
 
     assert!(session.run(&["quit"]).status.success());
+    assert!(daemon.wait().success());
+}
+
+#[test]
+fn full_stderr_does_not_prevent_logging_or_centering() {
+    let _serial = SERIAL
+        .get_or_init(Default::default)
+        .lock()
+        .expect("serial replay test lock");
+    let session = ReplaySession::start();
+    let wm = MinimalWindowManager::start(&session.display, session.target, session.move_atom);
+    let daemon = session.spawn_start_with_stderr(Stdio::from(
+        File::options()
+            .write(true)
+            .open("/dev/full")
+            .expect("open full stderr sink"),
+    ));
+    session.wait_for_control();
+
+    session.inject_trigger();
+    let move_request = wm.next_move();
+    assert_eq!(
+        move_request,
+        MoveRequest {
+            window: session.target,
+            x: 390,
+            y: 362,
+            width: 500,
+            height: 300,
+        }
+    );
+    let diagnostics = session.diagnostics();
+    let expected_trigger = format!(
+        "trigger window={} original=(102, 102, 500, 300) target=(390, 362, 500, 300)",
+        session.target
+    );
+    assert!(diagnostics.contains(&expected_trigger));
+
+    assert!(session.run(&["quit"]).status.success());
+    assert!(daemon.wait().success());
+}
+
+#[test]
+fn full_stderr_smoke_uses_the_release_binary() {
+    let binary = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/release/wcenter");
+    if !binary.is_file() {
+        eprintln!("SKIP: release binary unavailable at {}", binary.display());
+        return;
+    }
+    let _serial = SERIAL
+        .get_or_init(Default::default)
+        .lock()
+        .expect("serial replay test lock");
+    let session = ReplaySession::start();
+    let wm = MinimalWindowManager::start(&session.display, session.target, session.move_atom);
+    let mut command = Command::new(&binary);
+    command
+        .env("DBUS_SESSION_BUS_ADDRESS", &session.bus_address)
+        .env("DISPLAY", &session.display)
+        .env("XDG_STATE_HOME", &session.state_home)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::from(
+            File::options()
+                .write(true)
+                .open("/dev/full")
+                .expect("open full stderr sink"),
+        ));
+    let daemon = ChildGuard::new(command.spawn().expect("spawn release wcenter"));
+    session.wait_for_control();
+
+    session.inject_trigger();
+    assert_eq!(
+        wm.next_move(),
+        MoveRequest {
+            window: session.target,
+            x: 390,
+            y: 362,
+            width: 500,
+            height: 300,
+        }
+    );
+
+    let mut quit = Command::new(&binary);
+    quit.env("DBUS_SESSION_BUS_ADDRESS", &session.bus_address)
+        .env("DISPLAY", &session.display)
+        .env("XDG_STATE_HOME", &session.state_home)
+        .arg("quit");
+    assert!(
+        quit.output()
+            .expect("quit release wcenter")
+            .status
+            .success()
+    );
     assert!(daemon.wait().success());
 }
 
