@@ -1,7 +1,10 @@
 //! Bounded diagnostics for the resident application.
 
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
+use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -131,7 +134,7 @@ impl FileDiagnostics {
         static RECOVERY: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let _guard = RECOVERY.lock().unwrap_or_else(|poison| poison.into_inner());
         let timestamp = (self.clock)();
-        let entry = format!("[{timestamp}] {message}");
+        let entry = format!("[{timestamp}] {message}\n");
         let _ = disable_file_size_signal();
         (self.fallback)(&entry);
         let append_result = self.path.as_ref().map_or(Ok(()), |_| self.append(&entry));
@@ -154,57 +157,176 @@ impl FileDiagnostics {
                 "log path has no parent",
             ));
         };
-        fs::create_dir_all(parent)?;
-        let old = older_path(path)?;
-        restore_backup(&old)?;
-        let current_len = match fs::metadata(path) {
-            Ok(metadata) => metadata.len(),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
-            Err(error) => return Err(error),
+        let Some(file_name) = path.file_name() else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "log path has no file name",
+            ));
         };
-        let should_rotate = current_len > LOG_LIMIT
-            || (entry.len() as u64 <= LOG_LIMIT
-                && current_len.saturating_add(entry.len() as u64) > LOG_LIMIT);
+        let parent_dir = open_log_directory(parent)?;
+        let lock_name = format!("{}.lock", file_name.to_string_lossy());
+        let _lock = open_regular_lock_at(&parent_dir, &lock_name)?;
+        let old_name = format!("{}.1", file_name.to_string_lossy());
+        restore_backup_at(&parent_dir, &old_name)?;
+        let current = open_optional_regular_at(&parent_dir, file_name)?;
+        let current_len = match &current {
+            Some(file) => file.metadata()?.len(),
+            None => 0,
+        };
+        let should_rotate =
+            current_len > LOG_LIMIT || current_len.saturating_add(entry.len() as u64) > LOG_LIMIT;
         if should_rotate {
-            replace_with_bounded_tail(path, &old)?;
-            fs::remove_file(path)?;
-            File::open(parent)?.sync_all()?;
+            replace_with_bounded_tail_at(&parent_dir, file_name, &old_name)?;
+            unlink_at(&parent_dir, Path::new(file_name))?;
+            parent_dir.sync_all()?;
         }
-        remove_additional_archives(parent, path)?;
+        remove_additional_archives_at(&parent_dir, file_name)?;
         if entry.len() as u64 > LOG_LIMIT {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 "log entry exceeds the file size limit",
             ));
         }
-        let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+        drop(current);
+        let mut file = open_regular_append_at(&parent_dir, file_name, true)?;
         file.write_all(entry.as_bytes())?;
-        file.write_all(b"\n")?;
         file.sync_all()?;
-        ensure_bounded_files(parent, path)?;
+        ensure_bounded_files_at(&parent_dir, file_name)?;
         Ok(())
     }
 }
 
-fn older_path(current: &Path) -> std::io::Result<PathBuf> {
-    let Some(current_name) = current.file_name().and_then(|name| name.to_str()) else {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "log file name is not valid UTF-8",
-        ));
-    };
-    Ok(current.with_file_name(format!("{current_name}.1")))
+fn open_log_directory(path: &Path) -> std::io::Result<File> {
+    let mut directory = open_directory_at(libc::AT_FDCWD, c_path(Path::new("/"))?.as_ptr())?;
+    for component in path.components() {
+        let std::path::Component::Normal(component) = component else {
+            continue;
+        };
+        let component = c_path(Path::new(component))?;
+        if unsafe { libc::mkdirat(directory.as_raw_fd(), component.as_ptr(), 0o700) } != 0 {
+            let error = std::io::Error::last_os_error();
+            if error.kind() != std::io::ErrorKind::AlreadyExists {
+                return Err(error);
+            }
+        }
+        directory = open_directory_at(directory.as_raw_fd(), component.as_ptr())?;
+    }
+    Ok(directory)
 }
 
-fn replace_with_bounded_tail(source: &Path, destination: &Path) -> std::io::Result<()> {
-    let parent = destination.parent().ok_or_else(|| {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "older log path has no parent",
-        )
-    })?;
-    let temporary = unique_sibling(destination, "tmp");
-    let backup = unique_sibling(destination, "backup");
+fn open_directory_at(dirfd: libc::c_int, name: *const libc::c_char) -> std::io::Result<File> {
+    let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    let fd = unsafe { libc::openat(dirfd, name, flags) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+fn c_path(path: &Path) -> std::io::Result<std::ffi::CString> {
+    std::ffi::CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "path contains NUL"))
+}
+
+fn open_regular_append_at(
+    directory: &File,
+    file_name: &std::ffi::OsStr,
+    create: bool,
+) -> std::io::Result<File> {
+    let name = c_path(Path::new(file_name))?;
+    let mut flags = libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC | libc::O_APPEND;
+    flags |= if create {
+        libc::O_CREAT | libc::O_RDWR
+    } else {
+        libc::O_RDONLY
+    };
+    let fd = unsafe { libc::openat(directory.as_raw_fd(), name.as_ptr(), flags, 0o600) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let file = unsafe { File::from_raw_fd(fd) };
+    let metadata = file.metadata()?;
+    if !metadata.file_type().is_file() || metadata.uid() != unsafe { libc::geteuid() } {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "log path is not a regular file owned by this user",
+        ));
+    }
+    Ok(file)
+}
+
+fn open_optional_regular_at(
+    directory: &File,
+    file_name: &std::ffi::OsStr,
+) -> std::io::Result<Option<File>> {
+    match open_regular_append_at(directory, file_name, false) {
+        Ok(file) => Ok(Some(file)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn open_regular_create_at(directory: &File, file_name: &std::ffi::OsStr) -> std::io::Result<File> {
+    let name = c_path(Path::new(file_name))?;
+    let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    let fd = unsafe { libc::openat(directory.as_raw_fd(), name.as_ptr(), flags, 0o600) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let file = unsafe { File::from_raw_fd(fd) };
+    let metadata = file.metadata()?;
+    if !metadata.file_type().is_file() || metadata.uid() != unsafe { libc::geteuid() } {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "temporary log path is not a regular file owned by this user",
+        ));
+    }
+    Ok(file)
+}
+
+fn open_regular_lock_at(directory: &File, file_name: &str) -> std::io::Result<File> {
+    let name = c_path(Path::new(file_name))?;
+    let flags =
+        libc::O_RDWR | libc::O_CREAT | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
+    let fd = unsafe { libc::openat(directory.as_raw_fd(), name.as_ptr(), flags, 0o600) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let file = unsafe { File::from_raw_fd(fd) };
+    let metadata = file.metadata()?;
+    if !metadata.file_type().is_file() || metadata.uid() != unsafe { libc::geteuid() } {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "lock path is not a regular file owned by this user",
+        ));
+    }
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(file)
+}
+
+fn replace_with_bounded_tail_at(
+    directory: &File,
+    source_name: &std::ffi::OsStr,
+    destination_name: &str,
+) -> std::io::Result<()> {
+    let temporary_name = format!(
+        "{}.tmp.{}.{}",
+        destination_name,
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_nanos())
+    );
+    let backup_name = format!(
+        "{}.backup.{}.{}",
+        destination_name,
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_nanos())
+    );
     let result = (|| {
         let limit = bounded_tail_limit()?;
         if limit == 0 {
@@ -213,64 +335,83 @@ fn replace_with_bounded_tail(source: &Path, destination: &Path) -> std::io::Resu
                 "log file size limit is zero",
             ));
         }
-        let mut input = File::open(source)?;
+        let mut input = open_regular_append_at(directory, source_name, false)?;
         let len = input.metadata()?.len();
         input.seek(SeekFrom::Start(len.saturating_sub(limit)))?;
         #[cfg(test)]
         if bounded_tail_copy_failure() {
             return Err(std::io::Error::other("injected bounded tail copy failure"));
         }
-        let mut output = OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&temporary)?;
-        let copied = std::io::copy(&mut input.take(limit), &mut output)?;
-        if copied > LOG_LIMIT {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "bounded log replacement exceeded the size limit",
-            ));
-        }
+        let mut output = open_regular_create_at(directory, temporary_name.as_ref())?;
+        std::io::copy(&mut input.take(limit), &mut output)?;
         output.sync_all()?;
         drop(output);
-        let backed_up = match fs::rename(destination, &backup) {
+        let temporary = c_path(Path::new(&temporary_name))?;
+        let destination = c_path(Path::new(destination_name))?;
+        let backup = c_path(Path::new(&backup_name))?;
+        let backed_up = match rename_at(directory, &destination, &backup) {
             Ok(()) => true,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
             Err(error) => return Err(error),
         };
-        if let Err(error) = fs::rename(&temporary, destination) {
+        if let Err(error) = rename_at(directory, &temporary, &destination) {
             if backed_up {
-                let _ = fs::rename(&backup, destination);
+                let _ = rename_at(directory, &backup, &destination);
             }
             return Err(error);
         }
         #[cfg(test)]
         if directory_sync_failure() {
-            let _ = fs::remove_file(destination);
+            let _ = unlink_at(directory, Path::new(destination_name));
             if backed_up && !leave_recoverable_backup() {
-                let _ = fs::rename(&backup, destination);
+                let _ = rename_at(directory, &backup, &destination);
             }
             return Err(std::io::Error::other(
                 "injected directory sync failure after replacement",
             ));
         }
-        if let Err(error) = File::open(parent).and_then(|directory| directory.sync_all()) {
-            let _ = fs::remove_file(destination);
+        if let Err(error) = directory.sync_all() {
+            let _ = unlink_at(directory, Path::new(destination_name));
             if backed_up {
-                let _ = fs::rename(&backup, destination);
+                let _ = rename_at(directory, &backup, &destination);
             }
             return Err(error);
         }
         if backed_up {
-            fs::remove_file(&backup)?;
-            File::open(parent)?.sync_all()?;
+            unlink_at(directory, Path::new(&backup_name))?;
+            directory.sync_all()?;
         }
         Ok(())
     })();
     if result.is_err() {
-        let _ = fs::remove_file(&temporary);
+        let _ = unlink_at(directory, Path::new(&temporary_name));
     }
     result
+}
+
+fn rename_at(directory: &File, from: &std::ffi::CStr, to: &std::ffi::CStr) -> std::io::Result<()> {
+    if unsafe {
+        libc::renameat(
+            directory.as_raw_fd(),
+            from.as_ptr(),
+            directory.as_raw_fd(),
+            to.as_ptr(),
+        )
+    } == 0
+    {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+fn unlink_at(directory: &File, name: &Path) -> std::io::Result<()> {
+    let name = c_path(name)?;
+    if unsafe { libc::unlinkat(directory.as_raw_fd(), name.as_ptr(), 0) } == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
 }
 
 fn bounded_tail_limit() -> std::io::Result<u64> {
@@ -282,36 +423,9 @@ fn bounded_tail_limit() -> std::io::Result<u64> {
     Ok(LOG_LIMIT.min(limit))
 }
 
-fn unique_sibling(path: &Path, suffix: &str) -> PathBuf {
-    let nonce = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |duration| duration.as_nanos());
-    path.with_file_name(format!(
-        "{}.{suffix}.{}.{nonce}",
-        path.file_name().unwrap_or_default().to_string_lossy(),
-        std::process::id()
-    ))
-}
-
-fn backup_pattern(path: &Path) -> Option<String> {
-    let name = path.file_name()?.to_str()?;
-    Some(format!("{name}.backup."))
-}
-
-fn restore_backup(path: &Path) -> std::io::Result<()> {
-    let pattern = backup_pattern(path).ok_or_else(|| {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "older log path is not valid UTF-8",
-        )
-    })?;
-    let parent = path.parent().ok_or_else(|| {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "older log path has no parent",
-        )
-    })?;
-    let candidates = fs::read_dir(parent)?
+fn restore_backup_at(directory: &File, older_name: &str) -> std::io::Result<()> {
+    let pattern = format!("{older_name}.backup.");
+    let mut candidates = fs::read_dir(format!("/proc/self/fd/{}", directory.as_raw_fd()))?
         .filter_map(Result::ok)
         .filter(|entry| {
             entry
@@ -320,25 +434,31 @@ fn restore_backup(path: &Path) -> std::io::Result<()> {
                 .is_some_and(|name| name.starts_with(&pattern))
         })
         .collect::<Vec<_>>();
-    let Some(entry) = candidates.into_iter().next() else {
-        return Ok(());
-    };
-    if fs::symlink_metadata(path).is_ok() {
-        fs::remove_file(entry.path())?;
-    } else {
-        fs::rename(entry.path(), path)?;
-        File::open(parent)?.sync_all()?;
+    candidates.sort_by_key(fs::DirEntry::file_name);
+    for entry in candidates {
+        let backup_name = entry.file_name();
+        let backup = c_path(Path::new(&backup_name))?;
+        if open_regular_append_at(directory, older_name.as_ref(), false).is_ok() {
+            unlink_at(directory, Path::new(&backup_name))?;
+        } else {
+            let older = c_path(Path::new(older_name))?;
+            rename_at(directory, &backup, &older)?;
+            directory.sync_all()?;
+        }
     }
     Ok(())
 }
 
-fn remove_additional_archives(parent: &Path, current: &Path) -> std::io::Result<()> {
-    let Some(current_name) = current.file_name().and_then(|name| name.to_str()) else {
-        return Ok(());
-    };
+fn remove_additional_archives_at(
+    directory: &File,
+    current_name: &std::ffi::OsStr,
+) -> std::io::Result<()> {
+    let current_name = current_name.to_string_lossy();
     let older_name = format!("{current_name}.1");
+    let lock_name = format!("{current_name}.lock");
     let archive_prefix = format!("{current_name}.");
-    for entry in fs::read_dir(parent)? {
+    let entries = fs::read_dir(format!("/proc/self/fd/{}", directory.as_raw_fd()))?;
+    for entry in entries {
         let entry = entry?;
         let name = entry.file_name();
         let Some(name) = name.to_str() else {
@@ -346,35 +466,24 @@ fn remove_additional_archives(parent: &Path, current: &Path) -> std::io::Result<
         };
         if (name.starts_with(&archive_prefix) || name == format!("{current_name}.current"))
             && name != older_name
+            && name != lock_name
             && !entry.file_type()?.is_dir()
         {
-            fs::remove_file(entry.path())?;
-        }
-    }
-    let backup_prefix = format!("{current_name}.");
-    for entry in fs::read_dir(parent)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else {
-            continue;
-        };
-        if name.starts_with(&backup_prefix) && name.contains(".backup.") {
-            #[cfg(test)]
-            if leave_recoverable_backup() {
-                continue;
-            }
-            fs::remove_file(entry.path())?;
+            unlink_at(directory, Path::new(name))?;
         }
     }
     Ok(())
 }
 
-fn ensure_bounded_files(parent: &Path, current: &Path) -> std::io::Result<()> {
-    remove_additional_archives(parent, current)?;
-    let older = older_path(current)?;
-    for path in [current, older.as_path()] {
-        if let Ok(metadata) = fs::metadata(path)
-            && metadata.len() > LOG_LIMIT
+fn ensure_bounded_files_at(
+    directory: &File,
+    current_name: &std::ffi::OsStr,
+) -> std::io::Result<()> {
+    remove_additional_archives_at(directory, current_name)?;
+    let older_name = format!("{}.1", current_name.to_string_lossy());
+    for name in [current_name, std::ffi::OsStr::new(&older_name)] {
+        if let Ok(file) = open_regular_append_at(directory, name, false)
+            && file.metadata()?.len() > LOG_LIMIT
         {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
@@ -640,7 +749,7 @@ mod tests {
         assert_eq!(
             *messages.lock().expect("fallback messages"),
             vec![
-                "[2026-01-02 03:04:05] centering continued".to_owned(),
+                "[2026-01-02 03:04:05] centering continued\n".to_owned(),
                 "log error: failed to write the diagnostics file".to_owned()
             ]
         );
@@ -684,7 +793,7 @@ mod tests {
         );
         assert_eq!(
             *messages.lock().expect("fallback messages"),
-            vec!["[2026-01-02 03:04:05] boundary one".to_owned()]
+            vec!["[2026-01-02 03:04:05] boundary one\n".to_owned()]
         );
 
         logger.diagnostic("boundary two");
@@ -699,9 +808,242 @@ mod tests {
         assert_eq!(
             *messages.lock().expect("fallback messages"),
             vec![
-                "[2026-01-02 03:04:05] boundary one".to_owned(),
-                "[2026-01-02 03:04:05] boundary two".to_owned()
+                "[2026-01-02 03:04:05] boundary one\n".to_owned(),
+                "[2026-01-02 03:04:05] boundary two\n".to_owned()
             ]
+        );
+    }
+
+    #[test]
+    fn final_newline_counts_toward_the_rotation_boundary() {
+        let directory = TemporaryDirectory::new("newline-boundary");
+        let path = directory.0.join("wcenter.log");
+        let old_path = directory.0.join("wcenter.log.1");
+        let rendered = "[2026-01-02 03:04:05] boundary\n";
+        let preexisting_len = LOG_LIMIT as usize - rendered.len() + 1;
+        fs::write(&path, vec![b'p'; preexisting_len]).expect("fill current one byte short");
+        fs::write(&old_path, b"stale").expect("write stale older log");
+        let logger = FileDiagnostics::with_clock(
+            path.clone(),
+            Arc::new(|| "2026-01-02 03:04:05".to_owned()),
+            recording_fallback().0,
+        );
+
+        logger.diagnostic("boundary");
+
+        let current = fs::read(&path).expect("current remains");
+        let old = fs::read(&old_path).expect("older remains");
+        assert_eq!(current, rendered.as_bytes());
+        assert_eq!(old.len(), preexisting_len);
+        assert!(current.len() as u64 <= LOG_LIMIT);
+        assert!(old.len() as u64 <= LOG_LIMIT);
+    }
+
+    #[test]
+    fn a_record_including_newline_at_the_limit_is_written_without_rotation() {
+        let directory = TemporaryDirectory::new("record-at-limit");
+        let path = directory.0.join("wcenter.log");
+        let old_path = directory.0.join("wcenter.log.1");
+        let prefix = "[2026-01-02 03:04:05] ";
+        let payload = "x".repeat(LOG_LIMIT as usize - prefix.len() - 1);
+        let logger = FileDiagnostics::with_clock(
+            path.clone(),
+            Arc::new(|| "2026-01-02 03:04:05".to_owned()),
+            recording_fallback().0,
+        );
+
+        logger.diagnostic(&payload);
+
+        assert_eq!(
+            fs::metadata(&path).expect("current file exists").len(),
+            LOG_LIMIT
+        );
+        assert!(!old_path.exists());
+    }
+
+    #[test]
+    fn a_record_including_newline_over_the_limit_is_not_written() {
+        let directory = TemporaryDirectory::new("record-over-limit");
+        let path = directory.0.join("wcenter.log");
+        let prefix = "[2026-01-02 03:04:05] ";
+        let payload = "x".repeat(LOG_LIMIT as usize - prefix.len());
+        let (fallback, messages) = recording_fallback();
+        let logger = FileDiagnostics::with_clock(
+            path.clone(),
+            Arc::new(|| "2026-01-02 03:04:05".to_owned()),
+            fallback,
+        );
+
+        logger.diagnostic(&payload);
+
+        assert!(!path.exists());
+        assert_eq!(
+            messages.lock().expect("fallback messages").len(),
+            2,
+            "oversized records still use stderr and report the file failure"
+        );
+    }
+
+    #[test]
+    fn fifo_log_path_falls_back_without_waiting_for_a_reader() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let directory = TemporaryDirectory::new("fifo");
+        let path = directory.0.join("wcenter.log");
+        let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).expect("FIFO path NUL");
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+        let (fallback, messages) = recording_fallback();
+        let logger = FileDiagnostics::with_clock(
+            path,
+            Arc::new(|| "2026-01-02 03:04:05".to_owned()),
+            fallback,
+        );
+        let started = std::time::Instant::now();
+
+        logger.diagnostic("fifo fallback");
+
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(1),
+            "FIFO logging must not block"
+        );
+        assert_eq!(
+            messages.lock().expect("fallback messages").len(),
+            2,
+            "the formatted record and file failure must reach stderr"
+        );
+    }
+
+    #[test]
+    fn symlink_log_path_falls_back_without_touching_the_target() {
+        use std::os::unix::fs::symlink;
+
+        let directory = TemporaryDirectory::new("symlink");
+        let target = directory.0.join("target");
+        let path = directory.0.join("wcenter.log");
+        fs::write(&target, b"sentinel").expect("write symlink target");
+        symlink(&target, &path).expect("create log symlink");
+        let (fallback, messages) = recording_fallback();
+        let logger = FileDiagnostics::with_clock(
+            path,
+            Arc::new(|| "2026-01-02 03:04:05".to_owned()),
+            fallback,
+        );
+
+        logger.diagnostic("symlink fallback");
+
+        assert_eq!(fs::read(&target).expect("target remains"), b"sentinel");
+        assert_eq!(messages.lock().expect("fallback messages").len(), 2);
+    }
+
+    #[test]
+    fn symlink_older_log_is_not_followed_during_rotation() {
+        use std::os::unix::fs::symlink;
+
+        let directory = TemporaryDirectory::new("older-symlink");
+        let target = directory.0.join("target");
+        let path = directory.0.join("wcenter.log");
+        let old_path = directory.0.join("wcenter.log.1");
+        fs::write(&path, vec![b'c'; LOG_LIMIT as usize]).expect("fill current");
+        fs::write(&target, b"sentinel").expect("write target");
+        symlink(&target, &old_path).expect("link older log");
+        let (fallback, _messages) = recording_fallback();
+        let logger = FileDiagnostics::with_clock(
+            path,
+            Arc::new(|| "2026-01-02 03:04:05".to_owned()),
+            fallback,
+        );
+
+        logger.diagnostic("rotate");
+
+        assert_eq!(fs::read(&target).expect("target unchanged"), b"sentinel");
+    }
+
+    #[test]
+    fn symlink_lock_path_cannot_block_logging_or_mutate_target() {
+        use std::os::unix::fs::symlink;
+
+        let directory = TemporaryDirectory::new("lock-symlink");
+        let target = directory.0.join("target");
+        let path = directory.0.join("wcenter.log");
+        let lock_path = directory.0.join("wcenter.log.lock");
+        fs::write(&target, b"sentinel").expect("write lock target");
+        symlink(&target, &lock_path).expect("link lock file");
+        let (fallback, messages) = recording_fallback();
+        let logger = FileDiagnostics::with_clock(
+            path,
+            Arc::new(|| "2026-01-02 03:04:05".to_owned()),
+            fallback,
+        );
+
+        logger.diagnostic("lock symlink");
+
+        assert_eq!(
+            fs::read(&target).expect("lock target unchanged"),
+            b"sentinel"
+        );
+        assert_eq!(messages.lock().expect("fallback messages").len(), 2);
+    }
+
+    #[test]
+    fn a_contended_lock_fails_without_waiting_or_appending() {
+        use std::os::fd::AsRawFd;
+
+        let directory = TemporaryDirectory::new("lock-contention");
+        let path = directory.0.join("wcenter.log");
+        let directory = open_log_directory(&directory.0).expect("open log directory");
+        let lock = open_regular_lock_at(&directory, "wcenter.log.lock").expect("create lock file");
+        assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) }, 0);
+        let (fallback, messages) = recording_fallback();
+        let logger = FileDiagnostics::with_clock(
+            path.clone(),
+            Arc::new(|| "2026-01-02 03:04:05".to_owned()),
+            fallback,
+        );
+        let started = std::time::Instant::now();
+
+        logger.diagnostic("lock fallback");
+
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+        assert!(!path.exists(), "a contended lock must not append");
+        assert_eq!(messages.lock().expect("fallback messages").len(), 2);
+    }
+
+    #[test]
+    fn rotated_current_is_recreated_with_regular_file_guards() {
+        let directory = TemporaryDirectory::new("recreate-current");
+        let path = directory.0.join("wcenter.log");
+        let old_path = directory.0.join("wcenter.log.1");
+        fs::write(&path, vec![b'c'; LOG_LIMIT as usize]).expect("fill current");
+        let logger = FileDiagnostics::with_clock(
+            path.clone(),
+            Arc::new(|| "2026-01-02 03:04:05".to_owned()),
+            recording_fallback().0,
+        );
+
+        logger.diagnostic("new current");
+
+        let metadata = fs::metadata(&path).expect("recreated current");
+        assert!(metadata.file_type().is_file());
+        assert!(metadata.len() <= LOG_LIMIT);
+        assert!(fs::metadata(&old_path).expect("older file").len() <= LOG_LIMIT);
+    }
+
+    #[test]
+    fn cleanup_keeps_the_advisory_lock_file() {
+        let directory = TemporaryDirectory::new("keep-lock");
+        let path = directory.0.join("wcenter.log");
+        let lock_path = directory.0.join("wcenter.log.lock");
+        let logger = FileDiagnostics::with_clock(
+            path,
+            Arc::new(|| "2026-01-02 03:04:05".to_owned()),
+            recording_fallback().0,
+        );
+
+        logger.diagnostic("entry");
+
+        assert!(
+            lock_path.is_file(),
+            "the lock file must not be cleanup input"
         );
     }
 
@@ -740,6 +1082,7 @@ mod tests {
                         .file_name()
                         .to_string_lossy()
                         .starts_with("wcenter.log.")
+                        && !entry.file_name().to_string_lossy().ends_with(".lock")
                 })
                 .count(),
             1
@@ -825,7 +1168,7 @@ mod tests {
         assert_eq!(
             *messages.lock().expect("fallback messages"),
             vec![
-                "[2026-01-02 03:04:05] centering continued".to_owned(),
+                "[2026-01-02 03:04:05] centering continued\n".to_owned(),
                 "log error: failed to write the diagnostics file".to_owned()
             ]
         );
@@ -851,7 +1194,7 @@ mod tests {
         assert_eq!(
             *messages.lock().expect("fallback messages"),
             vec![
-                format!("[2026-01-02 03:04:05] {oversized}"),
+                format!("[2026-01-02 03:04:05] {oversized}\n"),
                 "log error: failed to write the diagnostics file".to_owned()
             ]
         );
@@ -1007,7 +1350,12 @@ mod tests {
         let backups = fs::read_dir(&directory.0)
             .expect("read directory")
             .filter_map(Result::ok)
-            .filter(|entry| entry.file_name().to_string_lossy().contains(".backup."))
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("wcenter.log.1.backup.")
+            })
             .collect::<Vec<_>>();
         assert_eq!(
             backups.len(),

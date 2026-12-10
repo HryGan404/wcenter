@@ -2,6 +2,7 @@
 
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, Output, Stdio};
@@ -489,6 +490,19 @@ impl ReplaySession {
     }
 }
 
+fn spawn_release_daemon(binary: &std::path::Path, session: &ReplaySession) -> ChildGuard {
+    let stderr = File::create(&session.stderr_path).expect("create release stderr");
+    let mut command = Command::new(binary);
+    command
+        .env("DBUS_SESSION_BUS_ADDRESS", &session.bus_address)
+        .env("DISPLAY", &session.display)
+        .env("XDG_STATE_HOME", &session.state_home)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::from(stderr));
+    ChildGuard::new(command.spawn().expect("spawn release wcenter"))
+}
+
 impl Drop for ReplaySession {
     fn drop(&mut self) {
         let _ = self.xev.child.kill();
@@ -909,6 +923,113 @@ fn stderr_diagnostics_share_the_file_timestamp_and_record() {
             .iter()
             .all(|record| { record.starts_with('[') && record.as_bytes().get(20) == Some(&b']') })
     );
+}
+
+#[test]
+fn release_fifo_log_path_does_not_block_startup_or_centering() {
+    let binary = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/release/wcenter");
+    if !binary.is_file() {
+        return;
+    }
+    let _serial = SERIAL
+        .get_or_init(Default::default)
+        .lock()
+        .expect("serial replay test lock");
+    let session = ReplaySession::start();
+    let wm = MinimalWindowManager::start(&session.display, session.target, session.move_atom);
+    let log_dir = session.state_home.join("wcenter");
+    fs::create_dir_all(&log_dir).expect("create diagnostics directory");
+    let c_path =
+        std::ffi::CString::new(session.log_path.as_os_str().as_bytes()).expect("FIFO path");
+    assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+    let daemon = spawn_release_daemon(&binary, &session);
+    session.wait_for_control();
+    session.inject_trigger_fully_released();
+    assert_eq!(
+        wm.next_move(),
+        MoveRequest {
+            window: session.target,
+            x: 390,
+            y: 362,
+            width: 500,
+            height: 300,
+        }
+    );
+    assert!(session.run(&["quit"]).status.success());
+    assert!(daemon.wait().success());
+}
+
+#[test]
+fn release_symlink_log_path_leaves_target_untouched() {
+    use std::os::unix::fs::symlink;
+
+    let binary = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/release/wcenter");
+    if !binary.is_file() {
+        return;
+    }
+    let _serial = SERIAL
+        .get_or_init(Default::default)
+        .lock()
+        .expect("serial replay test lock");
+    let session = ReplaySession::start();
+    let log_dir = session.state_home.join("wcenter");
+    fs::create_dir_all(&log_dir).expect("create diagnostics directory");
+    let target = log_dir.join("target");
+    fs::write(&target, b"sentinel").expect("write symlink target");
+    symlink(&target, &session.log_path).expect("create log symlink");
+    let daemon = spawn_release_daemon(&binary, &session);
+    session.wait_for_control();
+    assert_eq!(fs::read(&target).expect("read target"), b"sentinel");
+    assert!(session.run(&["quit"]).status.success());
+    assert!(daemon.wait().success());
+}
+
+#[test]
+fn release_symlink_log_directory_is_not_followed() {
+    use std::os::unix::fs::symlink;
+
+    let binary = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/release/wcenter");
+    if !binary.is_file() {
+        return;
+    }
+    let _serial = SERIAL
+        .get_or_init(Default::default)
+        .lock()
+        .expect("serial replay test lock");
+    let session = ReplaySession::start();
+    let target = session.state_home.join("outside");
+    fs::create_dir_all(&target).expect("create symlink target directory");
+    symlink(&target, session.state_home.join("wcenter")).expect("link diagnostic directory");
+    let daemon = spawn_release_daemon(&binary, &session);
+    session.wait_for_control();
+    assert!(
+        !target.join("wcenter.log").exists(),
+        "logging must not follow a parent-directory symlink"
+    );
+    assert!(session.run(&["quit"]).status.success());
+    assert!(daemon.wait().success());
+}
+
+#[test]
+fn release_fifo_lock_path_does_not_block_logging() {
+    let binary = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/release/wcenter");
+    if !binary.is_file() {
+        return;
+    }
+    let _serial = SERIAL
+        .get_or_init(Default::default)
+        .lock()
+        .expect("serial replay test lock");
+    let session = ReplaySession::start();
+    let log_dir = session.state_home.join("wcenter");
+    fs::create_dir_all(&log_dir).expect("create diagnostics directory");
+    let lock_path = log_dir.join("wcenter.log.lock");
+    let c_path = std::ffi::CString::new(lock_path.as_os_str().as_bytes()).expect("lock FIFO path");
+    assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+    let daemon = spawn_release_daemon(&binary, &session);
+    session.wait_for_control();
+    assert!(session.run(&["quit"]).status.success());
+    assert!(daemon.wait().success());
 }
 
 #[test]
