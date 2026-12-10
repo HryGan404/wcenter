@@ -21,10 +21,24 @@ pub enum StartupError {
     X11(#[from] X11Error),
 }
 
-impl StartupError {
-    pub fn already_diagnosed(&self) -> bool {
-        matches!(self, Self::X11(_))
-    }
+#[derive(Debug)]
+pub struct StartupFailure {
+    pub error: StartupError,
+    pub diagnosed: bool,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum RuntimeError {
+    #[error("{0}")]
+    Control(#[from] control::ControlError),
+    #[error("{0}")]
+    X11(#[from] X11Error),
+}
+
+#[derive(Debug)]
+pub struct RuntimeFailure {
+    pub error: RuntimeError,
+    pub diagnosed: bool,
 }
 
 pub enum Startup {
@@ -40,6 +54,10 @@ pub struct Resident {
 struct TeeDiagnostics(Arc<crate::logging::FileDiagnostics>);
 
 impl Diagnostics for TeeDiagnostics {
+    fn diagnostic(&self, message: &str) {
+        self.0.diagnostic(message);
+    }
+
     fn started(&self) {
         self.0.started();
     }
@@ -118,14 +136,17 @@ impl Drop for Resident {
 
 /// Ownership acquisition is intentionally first. A duplicate process must
 /// not touch X11 or the Trigger.
-pub fn start() -> Result<Startup, StartupError> {
+pub fn start() -> Result<Startup, StartupFailure> {
     let diagnostics = Arc::new(crate::logging::FileDiagnostics::from_environment());
     let connection = match control::acquire_singleton_name() {
         Ok(Ownership::AlreadyRunning) => return Ok(Startup::AlreadyRunning),
         Ok(Ownership::Acquired(connection)) => connection,
         Err(error) => {
             diagnostics.dbus_error(&error.to_string());
-            return Err(StartupError::Control(error));
+            return Err(StartupFailure {
+                error: StartupError::Control(error),
+                diagnosed: true,
+            });
         }
     };
     let window_system = match X11WindowSystem::connect_and_grab() {
@@ -136,7 +157,10 @@ pub fn start() -> Result<Startup, StartupError> {
             } else {
                 diagnostics.x11_error(&error.to_string());
             }
-            return Err(StartupError::X11(error));
+            return Err(StartupFailure {
+                error: StartupError::X11(error),
+                diagnosed: true,
+            });
         }
     };
     let service_primary = Arc::clone(&diagnostics);
@@ -154,13 +178,16 @@ pub fn start() -> Result<Startup, StartupError> {
 
 /// The daemon's event pump stays in this composition layer. X11 ownership and
 /// state remain behind the one service seam.
-pub fn run(resident: Resident) -> Result<(), StartupError> {
+pub fn run(resident: Resident) -> Result<(), RuntimeFailure> {
     let service = resident.service();
     let connection = service.window_system().connection();
     resident
         .connection
         .register_object_path(control::OBJECT_PATH)
-        .map_err(|error| StartupError::Control(control::ControlError::Dbus(error)))?;
+        .map_err(|error| RuntimeFailure {
+            error: RuntimeError::Control(control::ControlError::Dbus(error)),
+            diagnosed: false,
+        })?;
     loop {
         if let Some(message) = resident.connection.incoming(100).next() {
             if message
@@ -194,17 +221,56 @@ pub fn run(resident: Resident) -> Result<(), StartupError> {
             resident.connection.send(reply).map_err(|_| {
                 let error = dbus::Error::new_failed("failed to send control reply");
                 service.diagnostics().dbus_error(&error.to_string());
-                StartupError::Control(control::ControlError::Dbus(error))
+                RuntimeFailure {
+                    error: RuntimeError::Control(control::ControlError::Dbus(error)),
+                    diagnosed: true,
+                }
             })?;
             if quit {
                 return Ok(());
             }
         }
-        while let Some(event) = connection
-            .poll_for_event()
-            .map_err(|error| StartupError::X11(X11Error::Connection(error)))?
-        {
+        if !resident.connection.is_connected() {
+            let error = dbus::Error::new_failed("D-Bus session connection was disconnected");
+            service
+                .diagnostics()
+                .diagnostic(&format!("D-Bus event loop failed: {error}"));
+            return Err(RuntimeFailure {
+                error: RuntimeError::Control(control::ControlError::Dbus(error)),
+                diagnosed: true,
+            });
+        }
+        let event = match connection.poll_for_event() {
+            Ok(event) => event,
+            Err(error) => {
+                let error = X11Error::Connection(error);
+                service
+                    .diagnostics()
+                    .diagnostic(&format!("X11 event loop failed: {error}"));
+                return Err(RuntimeFailure {
+                    error: RuntimeError::X11(error),
+                    diagnosed: true,
+                });
+            }
+        };
+        if let Some(event) = event {
             resident.handle_trigger_event(&event);
+        }
+        loop {
+            match connection.poll_for_event() {
+                Ok(Some(event)) => resident.handle_trigger_event(&event),
+                Ok(None) => break,
+                Err(error) => {
+                    let error = X11Error::Connection(error);
+                    service
+                        .diagnostics()
+                        .diagnostic(&format!("X11 event loop failed: {error}"));
+                    return Err(RuntimeFailure {
+                        error: RuntimeError::X11(error),
+                        diagnosed: true,
+                    });
+                }
+            }
         }
         std::thread::sleep(Duration::from_millis(10));
     }

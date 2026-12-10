@@ -52,6 +52,7 @@ pub type Clock = Arc<dyn Fn() -> String + Send + Sync>;
 const LOG_LIMIT: u64 = 1_048_576;
 
 pub trait Diagnostics {
+    fn diagnostic(&self, _message: &str) {}
     fn started(&self);
     fn stopped(&self);
     fn paused(&self);
@@ -138,8 +139,11 @@ impl FileDiagnostics {
         let _ = disable_file_size_signal();
         (self.fallback)(&entry);
         let append_result = self.path.as_ref().map_or(Ok(()), |_| self.append(&entry));
-        if append_result.is_err() {
-            (self.fallback)("log error: failed to write the diagnostics file");
+        if let (Some(path), Err(error)) = (self.path.as_ref(), append_result) {
+            (self.fallback)(&format!(
+                "log error: failed to write diagnostics to {}: {error}",
+                path.display()
+            ));
         }
     }
 
@@ -495,6 +499,10 @@ fn ensure_bounded_files_at(
 }
 
 impl Diagnostics for FileDiagnostics {
+    fn diagnostic(&self, message: &str) {
+        Self::diagnostic(self, message);
+    }
+
     fn started(&self) {
         self.diagnostic("wcenter started");
     }
@@ -750,7 +758,7 @@ mod tests {
             *messages.lock().expect("fallback messages"),
             vec![
                 "[2026-01-02 03:04:05] centering continued\n".to_owned(),
-                "log error: failed to write the diagnostics file".to_owned()
+                "log error: failed to write diagnostics to .local/state/wcenter/wcenter.log: log path is not absolute".to_owned()
             ]
         );
         assert!(
@@ -911,6 +919,13 @@ mod tests {
             2,
             "the formatted record and file failure must reach stderr"
         );
+        let errors = messages.lock().expect("fallback messages");
+        assert!(
+            errors[1].contains("failed to write diagnostics to")
+                && errors[1].contains("not a regular file owned by this user"),
+            "FIFO failure details were lost: {}",
+            errors[1]
+        );
     }
 
     #[test]
@@ -933,6 +948,13 @@ mod tests {
 
         assert_eq!(fs::read(&target).expect("target remains"), b"sentinel");
         assert_eq!(messages.lock().expect("fallback messages").len(), 2);
+        let errors = messages.lock().expect("fallback messages");
+        assert!(
+            errors[1].contains("failed to write diagnostics to")
+                && errors[1].contains("Too many levels of symbolic links"),
+            "symlink failure details were lost: {}",
+            errors[1]
+        );
     }
 
     #[test]
@@ -982,6 +1004,13 @@ mod tests {
             b"sentinel"
         );
         assert_eq!(messages.lock().expect("fallback messages").len(), 2);
+        let errors = messages.lock().expect("fallback messages");
+        assert!(
+            errors[1].contains("failed to write diagnostics to")
+                && errors[1].contains("Too many levels of symbolic links"),
+            "lock symlink failure details were lost: {}",
+            errors[1]
+        );
     }
 
     #[test]
@@ -1169,7 +1198,11 @@ mod tests {
             *messages.lock().expect("fallback messages"),
             vec![
                 "[2026-01-02 03:04:05] centering continued\n".to_owned(),
-                "log error: failed to write the diagnostics file".to_owned()
+                format!(
+                    "log error: failed to write diagnostics to {}: {}",
+                    blocked_parent.join("wcenter.log").display(),
+                    "Not a directory (os error 20)"
+                )
             ]
         );
     }
@@ -1184,7 +1217,7 @@ mod tests {
             Arc::new(|| "2026-01-02 03:04:05".to_owned()),
             fallback,
         );
-        let oversized = "x".repeat(LOG_LIMIT as usize);
+        let oversized = format!("x{}", "x".repeat(LOG_LIMIT as usize));
         logger.diagnostic(&oversized);
 
         assert!(
@@ -1195,7 +1228,10 @@ mod tests {
             *messages.lock().expect("fallback messages"),
             vec![
                 format!("[2026-01-02 03:04:05] {oversized}\n"),
-                "log error: failed to write the diagnostics file".to_owned()
+                format!(
+                    "log error: failed to write diagnostics to {}: No such file or directory (os error 2)",
+                    path.display()
+                )
             ]
         );
     }

@@ -957,6 +957,21 @@ fn release_fifo_log_path_does_not_block_startup_or_centering() {
     );
     assert!(session.run(&["quit"]).status.success());
     assert!(daemon.wait().success());
+    let stderr = fs::read_to_string(&session.stderr_path).expect("read stderr diagnostics");
+    let errors = stderr
+        .lines()
+        .filter(|line| line.contains("log error: failed to write diagnostics to"))
+        .collect::<Vec<_>>();
+    assert!(
+        !errors.is_empty(),
+        "logging failure must reach stderr:\n{stderr}"
+    );
+    assert!(
+        errors[0].contains(session.log_path.to_str().expect("UTF-8 log path"))
+            && errors[0].contains("not a regular file owned by this user"),
+        "logging failure lost its path or I/O cause: {}",
+        errors[0]
+    );
 }
 
 #[test]
@@ -1030,6 +1045,77 @@ fn release_fifo_lock_path_does_not_block_logging() {
     session.wait_for_control();
     assert!(session.run(&["quit"]).status.success());
     assert!(daemon.wait().success());
+}
+
+#[test]
+fn x11_disconnect_is_diagnosed_once_and_exits_with_failure() {
+    let _serial = SERIAL
+        .get_or_init(Default::default)
+        .lock()
+        .expect("serial replay test lock");
+    let mut session = ReplaySession::start();
+    let binary = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/release/wcenter");
+    if !binary.is_file() {
+        return;
+    }
+    let daemon = spawn_release_daemon(&binary, &session);
+    session.wait_for_control();
+
+    session.xvfb.kill().expect("terminate X server");
+    session.xvfb.wait().expect("wait for X server");
+    let status = daemon.wait();
+
+    assert!(!status.success(), "lost X11 must be a process failure");
+    let file = fs::read_to_string(&session.log_path).expect("read diagnostics");
+    let stderr = fs::read_to_string(&session.stderr_path).expect("read stderr");
+    for output in [&file, &stderr] {
+        let matches = output
+            .lines()
+            .filter(|line| line.contains("X11 event loop failed:"))
+            .collect::<Vec<_>>();
+        assert_eq!(matches.len(), 1, "runtime failure must be logged once");
+        assert!(
+            matches[0].len() > "X11 event loop failed:".len() + 22,
+            "runtime failure must retain the concrete X11 error"
+        );
+    }
+}
+
+#[test]
+fn dbus_disconnect_is_diagnosed_and_exits_with_failure() {
+    use std::time::Duration;
+
+    let _serial = SERIAL
+        .get_or_init(Default::default)
+        .lock()
+        .expect("serial replay test lock");
+    let mut session = ReplaySession::start();
+    let mut daemon = session.spawn_start();
+    session.wait_for_control();
+
+    session.bus.kill().expect("terminate D-Bus");
+    session.bus.wait().expect("wait for D-Bus");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let status = loop {
+        if let Some(status) = daemon.child.try_wait().expect("poll daemon") {
+            break status;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "daemon did not exit after D-Bus disconnect"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert!(!status.success());
+
+    let file = fs::read_to_string(&session.log_path).expect("read diagnostics");
+    let stderr = fs::read_to_string(&session.stderr_path).expect("read stderr");
+    for output in [&file, &stderr] {
+        assert!(
+            output.lines().any(|line| line.contains("D-Bus")),
+            "D-Bus runtime failure was not diagnosed:\n{output}"
+        );
+    }
 }
 
 #[test]

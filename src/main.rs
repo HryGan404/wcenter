@@ -42,13 +42,13 @@ fn run() -> Result<(), ExitCodeValue> {
             }
             Ok(Startup::Started(resident)) => {
                 daemon::run(resident).map_err(|error| ExitCodeValue::Failure {
-                    message: error.to_string(),
-                    already_diagnosed: false,
+                    message: error.error.to_string(),
+                    already_diagnosed: error.diagnosed,
                 })
             }
             Err(error) => Err(ExitCodeValue::Failure {
-                message: error.to_string(),
-                already_diagnosed: error.already_diagnosed(),
+                message: error.error.to_string(),
+                already_diagnosed: error.diagnosed,
             }),
         },
         Command::Pause => call_control("Pause"),
