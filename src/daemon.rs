@@ -277,7 +277,7 @@ mod tests {
                 .push(message.to_owned());
         });
 
-        let service = ApplicationService::new(NoopWindowSystem);
+        let service = ApplicationService::new(NoopWindowSystem, NoopAutostart);
         process_trigger_event(&service, Err(error), &sink);
         assert!(matches!(
             service.request(Request::Status),
@@ -295,7 +295,7 @@ mod tests {
     #[test]
     fn successful_trigger_processing_result_is_forwarded_for_dispatch() {
         let sink: crate::logging::DiagnosticSink = std::sync::Arc::new(|_| {});
-        let service = ApplicationService::new(NoopWindowSystem);
+        let service = ApplicationService::new(NoopWindowSystem, NoopAutostart);
         process_trigger_event(&service, Ok(false), &sink);
         assert_eq!(service.state(), crate::application::RunState::Active);
     }

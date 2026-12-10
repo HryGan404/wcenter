@@ -1,5 +1,6 @@
 use std::process::ExitCode;
 
+use wcenter::application::AutostartRequest;
 use wcenter::cli::{self, Command, ParseError};
 use wcenter::control;
 use wcenter::daemon::{self, Startup};
@@ -65,11 +66,12 @@ fn call_status() -> Result<(), ExitCodeValue> {
 }
 
 fn call_autostart(operation: cli::AutostartCommand) -> Result<(), ExitCodeValue> {
-    let (member, expected_value) = match operation {
-        cli::AutostartCommand::On => ("EnableAutostart", Some(true)),
-        cli::AutostartCommand::Off => ("DisableAutostart", Some(false)),
-        cli::AutostartCommand::Status => ("AutostartStatus", None),
+    let (request, expected_value) = match operation {
+        cli::AutostartCommand::On => (AutostartRequest::On, Some(true)),
+        cli::AutostartCommand::Off => (AutostartRequest::Off, Some(false)),
+        cli::AutostartCommand::Status => (AutostartRequest::Status, None),
     };
+    let member = control::autostart_member(request);
     let call =
         control::call_control(member).map_err(|error| ExitCodeValue::Failure(error.to_string()))?;
     let autostart = call.get1::<bool>().ok_or_else(|| {
