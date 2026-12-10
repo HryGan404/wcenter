@@ -6,6 +6,8 @@ use std::process::{Child, Command, Output, Stdio};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
+use dbus::arg::Variant;
+use dbus::arg::messageitem::MessageItem;
 use dbus::blocking::{BlockingSender as _, Connection};
 use dbus::message::Message;
 use wcenter::control::{INTERFACE, OBJECT_PATH, SERVICE_NAME};
@@ -17,6 +19,12 @@ use x11rb::protocol::xproto::{
 
 const WAIT: Duration = Duration::from_secs(5);
 static SERIAL: OnceLock<std::sync::Mutex<()>> = OnceLock::new();
+
+struct TrayMenuItem {
+    id: i32,
+    label: String,
+    checked: Option<i64>,
+}
 
 struct ChildGuard {
     child: Child,
@@ -107,6 +115,7 @@ impl TestSession {
         ));
         std::fs::create_dir_all(&state_home).expect("create test state directory");
         std::fs::create_dir_all(&config_home).expect("create test config directory");
+        std::fs::create_dir_all(config_home.join("home")).expect("create test home directory");
 
         let x11 = x11rb::connect(Some(&display)).expect("connect test X11").0;
         let session = Self {
@@ -188,33 +197,47 @@ impl TestSession {
                 let dbus::ffidisp::ConnectionItem::MethodCall(message) = item else {
                     continue;
                 };
-                let reply = match message.member().as_deref() {
+                match message.member().as_deref() {
                     Some("Get") => {
                         let (_, property) = message.get2::<String, String>();
-                        match property.as_deref() {
+                        let value = match property.as_deref() {
                             Some("IsStatusNotifierHostRegistered") => {
                                 message.method_return().append1(dbus::arg::Variant(true))
                             }
                             _ => message
                                 .method_return()
                                 .append1(dbus::arg::Variant(Vec::<String>::new())),
-                        }
+                        };
+                        connection.send(value).expect("send watcher property reply");
                     }
                     Some("RegisterStatusNotifierItem") => {
                         let item = message.get1::<String>().unwrap_or_default();
+                        let sender = message
+                            .sender()
+                            .map(|sender| sender.to_string())
+                            .unwrap_or_else(|| "<none>".to_owned());
                         let mut file = std::fs::OpenOptions::new()
                             .create(true)
                             .append(true)
                             .open(&registrations_path)
                             .expect("open registration log");
                         use std::io::Write;
-                        writeln!(file, "{item}").expect("record registration");
-                        message.method_return()
+                        writeln!(file, "{sender}\t{item}").expect("record registration");
+                        connection
+                            .send(message.method_return())
+                            .expect("send registration reply");
                     }
-                    Some("RegisterStatusNotifierHost") => message.method_return(),
-                    _ => message.method_return(),
-                };
-                connection.send(reply).expect("send watcher reply");
+                    Some("RegisterStatusNotifierHost") => {
+                        connection
+                            .send(message.method_return())
+                            .expect("send host registration reply");
+                    }
+                    _ => {
+                        connection
+                            .send(message.method_return())
+                            .expect("send watcher reply");
+                    }
+                }
             }
         });
         ready_rx.recv_timeout(WAIT).expect("watcher ready");
@@ -228,6 +251,17 @@ impl TestSession {
             .lines()
             .map(str::to_owned)
             .collect()
+    }
+
+    fn registered_sender_and_path(&self) -> (String, String) {
+        self.read_registrations()
+            .into_iter()
+            .find_map(|line| {
+                let (sender, item) = line.split_once('\t')?;
+                item.contains("/org/ayatana/NotificationItem/wcenter")
+                    .then(|| (sender.to_owned(), item.to_owned()))
+            })
+            .expect("tray registered its StatusNotifierItem")
     }
 
     fn spawn_start_without_home(&self) -> ChildGuard {
@@ -266,6 +300,17 @@ impl TestSession {
         );
     }
 
+    fn wait_for_empty_control(&self) {
+        let deadline = Instant::now() + WAIT;
+        while Instant::now() < deadline {
+            if !self.name_is_owned() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        panic!("wcenter service name was still owned before the test");
+    }
+
     fn wait_for_stderr_requires(&self, expected: &str) {
         let deadline = Instant::now() + WAIT;
         while Instant::now() < deadline {
@@ -280,6 +325,31 @@ impl TestSession {
             "wcenter did not log {expected:?}:\n{}",
             std::fs::read_to_string(&self.stderr_path).unwrap_or_default()
         );
+    }
+
+    fn wait_for_exit(&self, resident: &mut ChildGuard) -> std::process::ExitStatus {
+        let deadline = Instant::now() + WAIT;
+        while Instant::now() < deadline {
+            if let Some(status) = resident.child.try_wait().expect("poll wcenter exit") {
+                return status;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        panic!(
+            "wcenter did not exit after tray Quit:\n{}",
+            std::fs::read_to_string(&self.stderr_path).unwrap_or_default()
+        );
+    }
+
+    fn wait_for_name_release(&self) {
+        let deadline = Instant::now() + WAIT;
+        while Instant::now() < deadline {
+            if !self.name_is_owned() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        panic!("wcenter D-Bus name remained owned after tray Quit");
     }
 
     fn name_is_owned(&self) -> bool {
@@ -388,6 +458,151 @@ impl TestSession {
             .expect("set property")
             .check()
             .expect("property accepted");
+    }
+
+    fn status_state(&self) -> String {
+        let output = self.run(&["status"]);
+        assert_success(&output);
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .next()
+            .expect("status has a state line")
+            .to_owned()
+    }
+
+    fn tray_menu_path_for_owner(&self, owner: &str, registration: &str) -> dbus::Path<'static> {
+        let path = registration
+            .strip_prefix(':')
+            .and_then(|rest| rest.split_once('/'))
+            .map(|(_, path)| format!("/{path}"))
+            .unwrap_or_else(|| registration.to_owned());
+        let connection = Connection::new_address(&self.bus_address).expect("connect test client");
+        let message =
+            Message::new_method_call(owner, path, "org.freedesktop.DBus.Properties", "Get")
+                .expect("build StatusNotifierItem Menu property request")
+                .append2("org.kde.StatusNotifierItem", "Menu");
+        let reply = connection
+            .send_with_reply_and_block(message, Duration::from_secs(2))
+            .expect("read StatusNotifierItem Menu path");
+        let (menu,): (Variant<dbus::Path<'static>>,) = reply
+            .read_all()
+            .expect("decode StatusNotifierItem Menu path");
+        menu.0
+    }
+
+    fn tray_menu_items(&self, owner: &str, menu_path: &dbus::Path<'static>) -> Vec<TrayMenuItem> {
+        let connection = Connection::new_address(&self.bus_address).expect("connect test client");
+        let deadline = Instant::now() + WAIT;
+        let reply = loop {
+            let message = Message::new_method_call(
+                owner,
+                menu_path.clone(),
+                "com.canonical.dbusmenu",
+                "GetLayout",
+            )
+            .expect("build dbusmenu GetLayout request")
+            .append3(0i32, -1i32, Vec::<String>::new());
+            match connection.send_with_reply_and_block(message, Duration::from_secs(2)) {
+                Ok(reply) => break reply,
+                Err(error) if Instant::now() < deadline => {
+                    let _ = error;
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(error) => {
+                    let introspect = Message::new_method_call(
+                        owner,
+                        menu_path.clone(),
+                        "org.freedesktop.DBus.Introspectable",
+                        "Introspect",
+                    )
+                    .expect("build menu introspection request");
+                    let introspect = connection
+                        .send_with_reply_and_block(introspect, Duration::from_secs(2))
+                        .map(|reply| reply.get1::<String>().unwrap_or_default())
+                        .unwrap_or_else(|error| format!("<introspection failed: {error}>"));
+                    panic!(
+                        "read tray menu layout from {owner} {menu_path}: {error}\nstderr:\n{}\nmenu:\n{}",
+                        std::fs::read_to_string(&self.stderr_path).unwrap_or_default(),
+                        introspect,
+                    )
+                }
+            }
+        };
+        let mut args = reply.iter_init();
+        let _revision: u32 = args.get().expect("dbusmenu layout revision");
+        args.next();
+        let layout = args.get::<MessageItem>().expect("dbusmenu layout");
+        let MessageItem::Struct(root) = layout else {
+            panic!("dbusmenu root layout is not a struct");
+        };
+        let [
+            MessageItem::Int32(_root_id),
+            MessageItem::Dict(_),
+            MessageItem::Array(children),
+        ] = root.as_slice()
+        else {
+            panic!("unexpected dbusmenu root layout: {root:?}");
+        };
+        let mut entries = Vec::new();
+        for child in children.iter() {
+            let MessageItem::Variant(child) = child else {
+                panic!("dbusmenu child layout is not a variant: {child:?}");
+            };
+            let MessageItem::Struct(child) = &**child else {
+                panic!("dbusmenu child layout is not a struct: {child:?}");
+            };
+            let [
+                MessageItem::Int32(id),
+                MessageItem::Dict(properties),
+                MessageItem::Array(_),
+            ] = child.as_slice()
+            else {
+                panic!("unexpected dbusmenu child layout: {child:?}");
+            };
+            let property = |name: &str| {
+                properties
+                    .iter()
+                    .find_map(|(key, value)| match (key.peel(), value.peel()) {
+                        (MessageItem::Str(key), value) if key == name => Some(value),
+                        _ => None,
+                    })
+            };
+            let label = property("label")
+                .and_then(|value| match value {
+                    MessageItem::Str(label) => Some(label.as_str()),
+                    _ => None,
+                })
+                .expect("tray menu item has a label");
+            let checked = property("toggle-state").and_then(|value| match value {
+                MessageItem::Int32(value) => Some(i64::from(*value)),
+                _ => None,
+            });
+            entries.push(TrayMenuItem {
+                id: *id,
+                label: label.to_owned(),
+                checked,
+            });
+        }
+        entries
+    }
+
+    fn menu_items_for_registration(&self, owner: &str, registration: &str) -> Vec<TrayMenuItem> {
+        let menu_path = self.tray_menu_path_for_owner(owner, registration);
+        self.tray_menu_items(owner, &menu_path)
+    }
+
+    fn click_menu_entry(&self, owner: &str, menu_path: &dbus::Path<'static>, id: i32) {
+        let connection = Connection::new_address(&self.bus_address).expect("connect test client");
+        let message =
+            Message::new_method_call(owner, menu_path.clone(), "com.canonical.dbusmenu", "Event")
+                .expect("build dbusmenu Event request")
+                .append1(id)
+                .append1("clicked")
+                .append1(Variant(String::new()))
+                .append1(0u32);
+        connection
+            .send_with_reply_and_block(message, Duration::from_secs(2))
+            .expect("click tray menu item");
     }
 
     fn assert_trigger_is_available(&self) {
@@ -641,7 +856,9 @@ fn tray_registers_with_a_status_notifier_host() {
         .get_or_init(Default::default)
         .lock()
         .expect("serial test lock");
-    let session = TestSession::start().with_status_notifier_host();
+    let session = TestSession::start();
+    session.wait_for_empty_control();
+    let session = session.with_status_notifier_host();
     let resident = session.spawn_start();
     session.wait_for_control();
 
@@ -652,15 +869,131 @@ fn tray_registers_with_a_status_notifier_host() {
     }
     let registrations = session.read_registrations();
     assert!(
-        registrations
-            .iter()
-            .any(|item| item.starts_with("/org/ayatana")),
+        registrations.iter().any(|line| line
+            .split_once('\t')
+            .is_some_and(|(_, item)| item.starts_with("/org/ayatana"))),
         "tray did not register a StatusNotifierItem: {registrations:?}\n{}",
         std::fs::read_to_string(&session.stderr_path).unwrap_or_default()
     );
     assert_success(&session.run(&["quit"]));
     let mut resident = resident;
     assert!(resident.wait().success());
+}
+
+#[test]
+fn tray_quit_exits_cleanly_and_releases_the_session_and_trigger() {
+    let _serial = SERIAL
+        .get_or_init(Default::default)
+        .lock()
+        .expect("serial test lock");
+    let session = TestSession::start();
+    session.wait_for_empty_control();
+    let session = session.with_status_notifier_host();
+    let mut resident = session.spawn_start();
+    session.wait_for_control();
+
+    let deadline = Instant::now() + WAIT;
+    while Instant::now() < deadline && session.read_registrations().is_empty() {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let (owner, registration) = session.registered_sender_and_path();
+    let entries = session.menu_items_for_registration(&owner, &registration);
+    assert_eq!(
+        entries
+            .iter()
+            .map(|item| item.label.as_str())
+            .collect::<Vec<_>>(),
+        ["Pause", "Autostart", "Quit"]
+    );
+    let quit_id = entries
+        .iter()
+        .find(|item| item.label == "Quit")
+        .map(|item| item.id)
+        .expect("tray menu has Quit");
+
+    let menu_path = session.tray_menu_path_for_owner(&owner, &registration);
+    session.click_menu_entry(&owner, &menu_path, quit_id);
+
+    let status = session.wait_for_exit(&mut resident);
+    assert!(
+        status.success(),
+        "tray Quit must exit cleanly, not panic or abort: {status}\n{}",
+        std::fs::read_to_string(&session.stderr_path).unwrap_or_default()
+    );
+    session.wait_for_name_release();
+    session.assert_trigger_is_available();
+
+    let restarted = session.spawn_start();
+    session.wait_for_control();
+    assert_eq!(session.status_state(), "running (active)");
+    assert_success(&session.run(&["quit"]));
+    let mut restarted = restarted;
+    assert!(restarted.wait().success());
+}
+
+#[test]
+fn tray_pause_resume_and_autostart_events_delegate_to_the_service() {
+    let _serial = SERIAL
+        .get_or_init(Default::default)
+        .lock()
+        .expect("serial test lock");
+    let session = TestSession::start();
+    session.wait_for_empty_control();
+    let session = session.with_status_notifier_host();
+    let mut resident = session.spawn_start();
+    session.wait_for_control();
+
+    let deadline = Instant::now() + WAIT;
+    while Instant::now() < deadline && session.read_registrations().is_empty() {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let (owner, registration) = session.registered_sender_and_path();
+    let menu_path = session.tray_menu_path_for_owner(&owner, &registration);
+    let entries = session.tray_menu_items(&owner, &menu_path);
+    let pause_id = entries[0].id;
+    let autostart_id = entries[1].id;
+    assert_eq!(entries[1].checked, Some(0));
+
+    session.click_menu_entry(&owner, &menu_path, pause_id);
+    assert_eq!(session.status_state(), "running (paused)");
+    let entries = session.tray_menu_items(&owner, &menu_path);
+    assert_eq!(entries[0].label, "Resume");
+
+    session.click_menu_entry(&owner, &menu_path, pause_id);
+    assert_eq!(session.status_state(), "running (active)");
+    let entries = session.tray_menu_items(&owner, &menu_path);
+    assert_eq!(entries[0].label, "Pause");
+
+    session.click_menu_entry(&owner, &menu_path, autostart_id);
+    let deadline = Instant::now() + WAIT;
+    while Instant::now() < deadline && !session.managed_autostart_path().exists() {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        session.managed_autostart_path().exists(),
+        "Autostart tray event did not create the managed entry"
+    );
+    let output = session.run(&["autostart", "status"]);
+    assert_success(&output);
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "autostart: on\n");
+    let entries = session.tray_menu_items(&owner, &menu_path);
+    assert_eq!(entries[1].checked, Some(1));
+
+    session.click_menu_entry(&owner, &menu_path, autostart_id);
+    let deadline = Instant::now() + WAIT;
+    while Instant::now() < deadline && session.managed_autostart_path().exists() {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        !session.managed_autostart_path().exists(),
+        "second Autostart tray event did not remove the managed entry"
+    );
+    let entries = session.tray_menu_items(&owner, &menu_path);
+    assert_eq!(entries[1].checked, Some(0));
+
+    assert_success(&session.run(&["quit"]));
+    let status = session.wait_for_exit(&mut resident);
+    assert!(status.success(), "wcenter exited with {status}");
 }
 
 #[test]

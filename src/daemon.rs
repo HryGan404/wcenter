@@ -105,6 +105,9 @@ pub fn run(resident: Resident) -> Result<(), StartupError> {
     loop {
         if let Some(tray) = &resident._tray {
             tray.pump();
+            if tray.quit_requested() {
+                return Ok(());
+            }
         }
         if let Some(message) = resident.connection.incoming(100).next() {
             if message

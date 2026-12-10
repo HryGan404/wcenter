@@ -146,6 +146,7 @@ where
     _quit: gtk::MenuItem,
     syncing_autostart: std::rc::Rc<std::cell::Cell<bool>>,
     last_refresh: std::cell::Cell<std::time::Instant>,
+    quit_requested: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 pub struct TrayInitialization<W>
@@ -182,6 +183,11 @@ where
         if self.last_refresh.get().elapsed() >= std::time::Duration::from_secs(1) {
             self.refresh();
         }
+    }
+
+    pub fn quit_requested(&self) -> bool {
+        self.quit_requested
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 }
 
@@ -232,6 +238,7 @@ where
     }
 
     gtk::init().map_err(|error| TrayError::Gtk(error.to_string()))?;
+    let quit_requested = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
 
     let menu = gtk::Menu::new();
     let pause = gtk::MenuItem::with_label("Pause");
@@ -280,11 +287,15 @@ where
             }
         });
         let service_quit = std::sync::Arc::clone(&service);
-        quit.connect_activate(move |_| {
-            if let Err(error) = dispatch(&service_quit, MenuAction::Quit) {
+        let quit_requested_for_callback = std::sync::Arc::clone(&quit_requested);
+        quit.connect_activate(move |_| match dispatch(&service_quit, MenuAction::Quit) {
+            Ok(MenuActionOutcome::QuitRequested) => {
+                quit_requested_for_callback.store(true, std::sync::atomic::Ordering::Release);
+            }
+            Ok(MenuActionOutcome::Continue) => {}
+            Err(error) => {
                 crate::logging::diagnostic(&format!("tray quit failed: {error}"));
             }
-            gtk::main_quit();
         });
     }
 
@@ -307,6 +318,7 @@ where
         _quit: quit,
         syncing_autostart,
         last_refresh: std::cell::Cell::new(std::time::Instant::now()),
+        quit_requested,
     };
     runtime.refresh();
     Ok(TrayInitialization {
