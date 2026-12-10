@@ -8,6 +8,15 @@ pub struct ActiveWindow {
     pub eligibility: Eligibility,
     pub client_geometry: Rect,
     pub outer_geometry: Rect,
+    pub frame_extents: FrameExtents,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct FrameExtents {
+    pub left: u32,
+    pub right: u32,
+    pub top: u32,
+    pub bottom: u32,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -89,6 +98,7 @@ pub struct MoveTarget {
     pub outer_y: i32,
     pub client_width: u32,
     pub client_height: u32,
+    pub frame_extents: FrameExtents,
 }
 
 #[derive(Debug, thiserror::Error)]

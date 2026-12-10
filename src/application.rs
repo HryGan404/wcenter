@@ -206,6 +206,7 @@ where
             outer_y: target.y,
             client_width: snapshot.client_geometry.width,
             client_height: snapshot.client_geometry.height,
+            frame_extents: snapshot.frame_extents,
         };
         self.window_system
             .move_window_keep_size(snapshot.window, move_target)?;
@@ -310,7 +311,7 @@ fn floor_half(value: i64) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::system::{ActiveWindow, MoveTarget, SystemError};
+    use crate::system::{ActiveWindow, FrameExtents, MoveTarget, SystemError};
     use std::cell::RefCell;
 
     struct FakeWindowSystem {
@@ -398,6 +399,12 @@ mod tests {
                     width: 520,
                     height: 355,
                 },
+                frame_extents: FrameExtents {
+                    left: 10,
+                    right: 10,
+                    top: 37,
+                    bottom: 18,
+                },
             }),
             work_areas: vec![Rect {
                 x: 0,
@@ -455,6 +462,12 @@ mod tests {
                     outer_y: 222,
                     client_width: 500,
                     client_height: 300,
+                    frame_extents: FrameExtents {
+                        left: 10,
+                        right: 10,
+                        top: 37,
+                        bottom: 18,
+                    },
                 }
             )]
         );
@@ -477,6 +490,7 @@ mod tests {
                 width: 100,
                 height: 50,
             },
+            frame_extents: FrameExtents::default(),
         });
         let service = ApplicationService::new(fake);
 
@@ -494,6 +508,7 @@ mod tests {
                         outer_y: 25,
                         client_width: 100,
                         client_height: 50,
+                        frame_extents: FrameExtents::default(),
                     }
                 ),
                 (
@@ -503,6 +518,7 @@ mod tests {
                         outer_y: 25,
                         client_width: 100,
                         client_height: 50,
+                        frame_extents: FrameExtents::default(),
                     }
                 ),
             ]
@@ -526,6 +542,7 @@ mod tests {
                 width: 100,
                 height: 50,
             },
+            frame_extents: FrameExtents::default(),
         });
         let service = ApplicationService::new(fake);
         assert_eq!(service.pause(), Response::Paused);
@@ -542,7 +559,7 @@ mod tests {
     fn pause_and_resume_are_idempotent_without_touching_the_window_system() {
         let fake = FakeWindowSystem::new(ActiveWindow {
             window: 42,
-            eligible: true,
+            eligibility: Eligibility::Eligible,
             client_geometry: Rect {
                 x: 10,
                 y: 20,
@@ -555,6 +572,7 @@ mod tests {
                 width: 100,
                 height: 50,
             },
+            frame_extents: FrameExtents::default(),
         });
         let service = ApplicationService::new(fake);
 
@@ -586,6 +604,7 @@ mod tests {
                     width: 100,
                     height: 50,
                 },
+                frame_extents: FrameExtents::default(),
             }),
             work_areas: Vec::new(),
             work_area_error: true,
@@ -622,6 +641,7 @@ mod tests {
                 width: 100,
                 height: 50,
             },
+            frame_extents: FrameExtents::default(),
         });
         let service = ApplicationService::new(fake);
 
@@ -732,6 +752,12 @@ mod tests {
                     width: 320,
                     height: 240,
                 },
+                frame_extents: FrameExtents {
+                    left: 10,
+                    right: 10,
+                    top: 20,
+                    bottom: 20,
+                },
             }),
             work_areas: vec![
                 Rect {
@@ -825,6 +851,49 @@ mod tests {
             select_work_area(&snapshot, outer).expect("tie is selectable"),
             WorkAreaSelection {
                 candidate: snapshot.candidates[0],
+                fallback: Some(WorkAreaSelectionFallback::Tie),
+            }
+        );
+    }
+
+    #[test]
+    fn primary_work_area_breaks_a_tie() {
+        let snapshot = WorkAreaSnapshot {
+            candidates: vec![
+                WorkAreaCandidate {
+                    index: 3,
+                    rect: Rect {
+                        x: 0,
+                        y: 0,
+                        width: 1_000,
+                        height: 800,
+                    },
+                },
+                WorkAreaCandidate {
+                    index: 8,
+                    rect: Rect {
+                        x: 1_000,
+                        y: 0,
+                        width: 1_000,
+                        height: 800,
+                    },
+                },
+            ],
+            primary_index: Some(8),
+            source: crate::system::WorkAreaSource::GtkPerDesktop,
+            source_fallback: None,
+        };
+        let outer = Rect {
+            x: 900,
+            y: 100,
+            width: 200,
+            height: 200,
+        };
+
+        assert_eq!(
+            select_work_area(&snapshot, outer).expect("primary breaks the tie"),
+            WorkAreaSelection {
+                candidate: snapshot.candidates[1],
                 fallback: Some(WorkAreaSelectionFallback::Tie),
             }
         );
@@ -999,6 +1068,7 @@ mod tests {
                     width: 100,
                     height: 50,
                 },
+                frame_extents: FrameExtents::default(),
             }));
             assert_eq!(
                 service.trigger().expect("ineligible Trigger is skipped"),

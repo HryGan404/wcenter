@@ -3,8 +3,9 @@
 use std::collections::HashSet;
 use std::sync::Mutex;
 
-use x11rb::connection::Connection;
+use x11rb::connection::{Connection, RequestConnection};
 use x11rb::protocol::Event;
+use x11rb::protocol::randr::{self, ConnectionExt as _};
 use x11rb::protocol::xproto::{
     Atom, AtomEnum, ClientMessageData, ClientMessageEvent, ConnectionExt as _, EventMask, GrabMode,
     Keycode, MapState, ModMask, Window,
@@ -13,7 +14,7 @@ use x11rb::rust_connection::RustConnection;
 
 use crate::application::Rect;
 use crate::system::{
-    ActiveWindow, Eligibility, MoveTarget, SkipReason, SystemError, WindowSystem,
+    ActiveWindow, Eligibility, FrameExtents, MoveTarget, SkipReason, SystemError, WindowSystem,
     WorkAreaCandidate, WorkAreaSnapshot, WorkAreaSource, WorkAreaSourceFallback,
 };
 
@@ -206,10 +207,6 @@ impl X11WindowSystem {
         &self.connection
     }
 
-    fn read_property_u32(&self, window: Window, property: Atom) -> Result<Vec<u32>, X11Error> {
-        self.read_property_u32_as(window, property, AtomEnum::ANY.into())
-    }
-
     fn read_optional_property_u32(
         &self,
         window: Window,
@@ -222,20 +219,17 @@ impl X11WindowSystem {
         if reply.type_ == AtomEnum::NONE.into() {
             return Ok(Vec::new());
         }
-        decode_property_u32(&reply, AtomEnum::ANY.into())
+        self.decode_optional_property_u32(&reply)
     }
 
-    fn read_property_u32_as(
+    fn decode_optional_property_u32(
         &self,
-        window: Window,
-        property: Atom,
-        expected_type: Atom,
+        reply: &x11rb::protocol::xproto::GetPropertyReply,
     ) -> Result<Vec<u32>, X11Error> {
-        let reply = self
-            .connection
-            .get_property(false, window, property, AtomEnum::ANY, 0, u32::MAX)?
-            .reply()?;
-        decode_property_u32(&reply, expected_type)
+        if reply.type_ == AtomEnum::NONE.into() {
+            return Ok(Vec::new());
+        }
+        decode_property_u32(reply, AtomEnum::ANY.into())
     }
 
     fn read_nonempty_property_u32_as(
@@ -275,10 +269,65 @@ impl X11WindowSystem {
         Ok((id != 0).then_some(id))
     }
 
+    fn randr_primary_monitor(&self) -> Result<Option<MonitorGeometry>, X11Error> {
+        let Some(_) = self
+            .connection
+            .extension_information(randr::X11_EXTENSION_NAME)?
+        else {
+            return Ok(None);
+        };
+        let version = self
+            .connection
+            .randr_query_version(1, 5)?
+            .reply()
+            .map_err(|error| X11Error::Operation(format!("RandR version query failed: {error}")))?;
+        if version.major_version < 1 || (version.major_version == 1 && version.minor_version < 5) {
+            return Ok(None);
+        }
+        let reply = self
+            .connection
+            .randr_get_monitors(self.root, true)?
+            .reply()
+            .map_err(|error| X11Error::Operation(format!("RandR monitor query failed: {error}")))?;
+        let mut primaries = reply.monitors.into_iter().filter(|monitor| monitor.primary);
+        let Some(primary) = primaries.next() else {
+            return Ok(None);
+        };
+        if primaries.next().is_some() {
+            return Ok(None);
+        }
+        let width = u32::from(primary.width);
+        let height = u32::from(primary.height);
+        if width == 0 || height == 0 {
+            return Ok(None);
+        }
+        Ok(Some(MonitorGeometry {
+            primary: true,
+            rect: Rect {
+                x: i32::from(primary.x),
+                y: i32::from(primary.y),
+                width,
+                height,
+            },
+        }))
+    }
+
     fn client_list_contains(&self, window: Window) -> Result<bool, X11Error> {
-        Ok(self
-            .read_property_u32(self.root, self.atoms.client_list)?
-            .contains(&window))
+        let reply = self
+            .connection
+            .get_property(
+                false,
+                self.root,
+                self.atoms.client_list,
+                AtomEnum::ANY,
+                0,
+                u32::MAX,
+            )?
+            .reply()?;
+        if reply.type_ == AtomEnum::NONE.into() {
+            return Ok(false);
+        }
+        Ok(self.decode_optional_property_u32(&reply)?.contains(&window))
     }
 
     fn owns_window(&self, window: Window) -> bool {
@@ -326,10 +375,28 @@ impl X11WindowSystem {
         })
     }
 
-    fn outer_geometry(&self, window: Window, client: Rect) -> Result<Rect, X11Error> {
+    fn frame_extents(&self, window: Window) -> Result<FrameExtents, X11Error> {
         let net = self.read_optional_property_u32(window, self.atoms.net_frame_extents)?;
         let gtk = self.read_optional_property_u32(window, self.atoms.gtk_frame_extents)?;
-        Ok(outer_geometry(client, &net, &gtk))
+        Ok(frame_extents(&net, &gtk))
+    }
+
+    fn window_geometry(&self, window: Window) -> Result<(Rect, FrameExtents, Rect), X11Error> {
+        let client = self.client_geometry(window)?;
+        let extents = self.frame_extents(window)?;
+        Ok((client, extents, outer_geometry(client, extents)))
+    }
+
+    fn read_window_snapshot(&self, window: Window) -> Result<Option<ActiveWindow>, X11Error> {
+        let eligibility = self.eligibility(window)?;
+        let (client, frame_extents, outer) = self.window_geometry(window)?;
+        Ok(Some(ActiveWindow {
+            window,
+            eligibility,
+            client_geometry: client,
+            outer_geometry: outer,
+            frame_extents,
+        }))
     }
 
     fn eligibility(&self, window: Window) -> Result<Eligibility, X11Error> {
@@ -396,17 +463,10 @@ impl WindowSystem for X11WindowSystem {
                     width: 0,
                     height: 0,
                 },
+                frame_extents: FrameExtents::default(),
             }));
         }
-        let eligibility = self.eligibility(window)?;
-        let client = self.client_geometry(window)?;
-        let outer = self.outer_geometry(window, client)?;
-        Ok(Some(ActiveWindow {
-            window,
-            eligibility,
-            client_geometry: client,
-            outer_geometry: outer,
-        }))
+        self.read_window_snapshot(window).map_err(SystemError::from)
     }
 
     fn work_areas(&self) -> Result<WorkAreaSnapshot, SystemError> {
@@ -465,12 +525,15 @@ impl X11WindowSystem {
             ));
         }
         match choose_work_area_source(&gtk_values, gtk_property_exists, gtk_read_error.is_some()) {
-            WorkAreaSourceChoice::Gtk(candidates) => Ok(WorkAreaSnapshot {
-                primary_index: None,
-                candidates,
-                source: WorkAreaSource::GtkPerDesktop,
-                source_fallback: None,
-            }),
+            WorkAreaSourceChoice::Gtk(candidates) => {
+                let primary_index = self.primary_candidate_index(&candidates);
+                Ok(WorkAreaSnapshot {
+                    primary_index,
+                    candidates,
+                    source: WorkAreaSource::GtkPerDesktop,
+                    source_fallback: None,
+                })
+            }
             WorkAreaSourceChoice::Net(source_fallback) => {
                 let values = self.read_nonempty_property_u32_as(
                     self.root,
@@ -478,15 +541,30 @@ impl X11WindowSystem {
                     AtomEnum::CARDINAL.into(),
                 )?;
                 let area = net_work_area(&values, desktop).map_err(X11Error::Operation)?;
+                let candidates = vec![WorkAreaCandidate {
+                    index: 0,
+                    rect: area,
+                }];
+                let primary_index = self.primary_candidate_index(&candidates);
                 Ok(WorkAreaSnapshot {
-                    candidates: vec![WorkAreaCandidate {
-                        index: 0,
-                        rect: area,
-                    }],
-                    primary_index: None,
+                    candidates,
+                    primary_index,
                     source: WorkAreaSource::NetCurrentDesktop,
                     source_fallback: Some(source_fallback),
                 })
+            }
+        }
+    }
+
+    fn primary_candidate_index(&self, candidates: &[WorkAreaCandidate]) -> Option<usize> {
+        match self.randr_primary_monitor() {
+            Ok(Some(primary)) => primary_candidate_index(candidates, &[primary]),
+            Ok(None) => None,
+            Err(error) => {
+                crate::logging::diagnostic(&format!(
+                    "RandR primary monitor unavailable; leaving primary Work area unknown: {error}"
+                ));
+                None
             }
         }
     }
@@ -662,22 +740,65 @@ fn parse_work_area(values: &[u32]) -> Option<Rect> {
     })
 }
 
-fn outer_geometry(client: Rect, net_extents: &[u32], gtk_extents: &[u32]) -> Rect {
+fn frame_extents(net_extents: &[u32], gtk_extents: &[u32]) -> FrameExtents {
     let extents = [net_extents, gtk_extents]
         .into_iter()
         .find(|extents| valid_frame_extents(extents));
     let Some([left, right, top, bottom]) = extents else {
-        return client;
+        return FrameExtents::default();
     };
+    FrameExtents {
+        left: *left,
+        right: *right,
+        top: *top,
+        bottom: *bottom,
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct MonitorGeometry {
+    primary: bool,
+    rect: Rect,
+}
+
+fn primary_candidate_index(
+    candidates: &[WorkAreaCandidate],
+    monitors: &[MonitorGeometry],
+) -> Option<usize> {
+    let mut primaries = monitors.iter().filter(|monitor| monitor.primary);
+    let primary = primaries.next()?;
+    if primaries.next().is_some() {
+        return None;
+    }
+    let contained = candidates
+        .iter()
+        .filter(|candidate| {
+            let candidate = candidate.rect;
+            let monitor = primary.rect;
+            i64::from(candidate.x) >= i64::from(monitor.x)
+                && i64::from(candidate.y) >= i64::from(monitor.y)
+                && i64::from(candidate.x) + i64::from(candidate.width)
+                    <= i64::from(monitor.x) + i64::from(monitor.width)
+                && i64::from(candidate.y) + i64::from(candidate.height)
+                    <= i64::from(monitor.y) + i64::from(monitor.height)
+        })
+        .collect::<Vec<_>>();
+    let [candidate] = contained.as_slice() else {
+        return None;
+    };
+    Some(candidate.index)
+}
+
+fn outer_geometry(client: Rect, extents: FrameExtents) -> Rect {
     let width = u64::from(client.width)
-        .saturating_add(u64::from(*left))
-        .saturating_add(u64::from(*right));
+        .saturating_add(u64::from(extents.left))
+        .saturating_add(u64::from(extents.right));
     let height = u64::from(client.height)
-        .saturating_add(u64::from(*top))
-        .saturating_add(u64::from(*bottom));
+        .saturating_add(u64::from(extents.top))
+        .saturating_add(u64::from(extents.bottom));
     Rect {
-        x: client.x.saturating_sub(*left as i32),
-        y: client.y.saturating_sub(*top as i32),
+        x: client.x.saturating_sub(extents.left as i32),
+        y: client.y.saturating_sub(extents.top as i32),
         width: u32::try_from(width).unwrap_or(u32::MAX),
         height: u32::try_from(height).unwrap_or(u32::MAX),
     }
@@ -862,21 +983,28 @@ fn net_work_area(values: &[u32], desktop: u32) -> Result<Rect, String> {
 }
 
 fn move_resize_flags() -> u32 {
-    // Bits 8-11 request x, y, width and height. StaticGravity makes x/y
-    // refer to the outer frame, matching the centering target coordinates.
+    // Bits 8-11 request x, y, width and height. StaticGravity refers to the
+    // client top-left, so move_resize_event translates the outer target using
+    // the same frame extents that produced the outer geometry.
     let gravity: u32 = x11rb::protocol::xproto::Gravity::STATIC.into();
     (0b1111u32 << 8) | gravity
 }
 
 fn move_resize_event(window: Window, atom: Atom, target: MoveTarget) -> ClientMessageEvent {
+    let client_x = target
+        .outer_x
+        .saturating_add_unsigned(target.frame_extents.left);
+    let client_y = target
+        .outer_y
+        .saturating_add_unsigned(target.frame_extents.top);
     ClientMessageEvent::new(
         32,
         window,
         atom,
         ClientMessageData::from([
             move_resize_flags(),
-            target.outer_x as u32,
-            target.outer_y as u32,
+            client_x as u32,
+            client_y as u32,
             target.client_width,
             target.client_height,
         ]),
@@ -930,6 +1058,120 @@ mod tests {
                 width: 1866,
                 height: 1055,
             })
+        );
+    }
+
+    #[test]
+    fn randr_primary_monitor_maps_to_the_unique_work_area_inside_it() {
+        let candidates = [
+            WorkAreaCandidate {
+                index: 4,
+                rect: Rect {
+                    x: 0,
+                    y: 25,
+                    width: 1_920,
+                    height: 1_055,
+                },
+            },
+            WorkAreaCandidate {
+                index: 7,
+                rect: Rect {
+                    x: 1_920,
+                    y: 25,
+                    width: 1_280,
+                    height: 1_055,
+                },
+            },
+        ];
+        let monitors = [
+            MonitorGeometry {
+                primary: false,
+                rect: candidates[0].rect,
+            },
+            MonitorGeometry {
+                primary: true,
+                rect: Rect {
+                    x: 1_920,
+                    y: 0,
+                    width: 1_280,
+                    height: 1_080,
+                },
+            },
+        ];
+
+        assert_eq!(primary_candidate_index(&candidates, &monitors), Some(7));
+    }
+
+    #[test]
+    fn unavailable_or_ambiguous_primary_monitor_does_not_guess() {
+        let candidates = [
+            WorkAreaCandidate {
+                index: 0,
+                rect: Rect {
+                    x: 0,
+                    y: 25,
+                    width: 1_920,
+                    height: 1_055,
+                },
+            },
+            WorkAreaCandidate {
+                index: 1,
+                rect: Rect {
+                    x: 1_920,
+                    y: 25,
+                    width: 1_280,
+                    height: 1_055,
+                },
+            },
+        ];
+
+        assert_eq!(primary_candidate_index(&candidates, &[]), None);
+        assert_eq!(
+            primary_candidate_index(
+                &candidates[..2],
+                &[MonitorGeometry {
+                    primary: true,
+                    rect: Rect {
+                        x: 300,
+                        y: 25,
+                        width: 1_320,
+                        height: 1_055,
+                    },
+                }],
+            ),
+            None
+        );
+        assert_eq!(
+            primary_candidate_index(
+                &candidates,
+                &[
+                    MonitorGeometry {
+                        primary: true,
+                        rect: candidates[0].rect,
+                    },
+                    MonitorGeometry {
+                        primary: true,
+                        rect: candidates[1].rect,
+                    },
+                ],
+            ),
+            None
+        );
+        assert_eq!(
+            primary_candidate_index(
+                &[],
+                &[MonitorGeometry {
+                    primary: true,
+                    rect: Rect {
+                        x: 0,
+                        y: 25,
+                        width: 1_920,
+                        height: 1_055,
+                    },
+                }],
+            ),
+            None,
+            "_NET_WORKAREA may exclude panels and must not be treated as monitor geometry"
         );
     }
 
@@ -1029,7 +1271,7 @@ mod tests {
             height: 300,
         };
         assert_eq!(
-            outer_geometry(client, &[10, 12, 20, 22], &[99, 99, 99, 99]),
+            outer_geometry(client, frame_extents(&[10, 12, 20, 22], &[99, 99, 99, 99])),
             Rect {
                 x: 143,
                 y: 100,
@@ -1048,7 +1290,7 @@ mod tests {
             height: 300,
         };
         assert_eq!(
-            outer_geometry(client, &[], &[10, 12, 20, 22]),
+            outer_geometry(client, frame_extents(&[], &[10, 12, 20, 22])),
             Rect {
                 x: 143,
                 y: 100,
@@ -1057,7 +1299,7 @@ mod tests {
             }
         );
         assert_eq!(
-            outer_geometry(client, &[10, 12, 20], &[10, 12, 20, 22]),
+            outer_geometry(client, frame_extents(&[10, 12, 20], &[10, 12, 20, 22])),
             Rect {
                 x: 143,
                 y: 100,
@@ -1075,7 +1317,7 @@ mod tests {
             width: 500,
             height: 300,
         };
-        assert_eq!(outer_geometry(client, &[], &[]), client);
+        assert_eq!(outer_geometry(client, frame_extents(&[], &[])), client);
     }
 
     #[test]
@@ -1748,6 +1990,85 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires isolated GNOME Shell/Mutter Xorg; run with WCENTER_TEST_DISPLAY"]
+    fn isolated_mutter_x11_primary_monitor_maps_to_gtk_work_area() {
+        let _serial = isolated_x11_test_lock();
+        let display = std::env::var("WCENTER_TEST_DISPLAY")
+            .expect("set WCENTER_TEST_DISPLAY to an isolated GNOME Shell Xorg display");
+        let (connection, screen_number) =
+            x11rb::connect(Some(&display)).expect("connect to isolated display");
+        let root = connection.setup().roots[screen_number].root;
+        let atoms = Atoms::intern(&connection).expect("intern EWMH atoms");
+        let system = X11WindowSystem {
+            connection,
+            root,
+            atoms,
+            trigger_keycode: 0,
+            grabbed_keys: Mutex::new(Vec::new()),
+        };
+        set_cardinal(&system.connection, root, system.atoms.current_desktop, &[0]);
+        set_cardinal(
+            &system.connection,
+            root,
+            system.atoms.number_of_desktops,
+            &[1],
+        );
+        let primary = system
+            .randr_primary_monitor()
+            .expect("query RandR primary monitor")
+            .expect("GNOME Shell exposes one primary monitor");
+        set_cardinal(
+            &system.connection,
+            root,
+            system.atoms.workarea,
+            &[
+                primary.rect.x as u32,
+                primary.rect.y as u32,
+                primary.rect.width,
+                primary.rect.height,
+            ],
+        );
+        system
+            .connection
+            .delete_property(
+                root,
+                intern(&system.connection, "_GTK_WORKAREAS_D0")
+                    .expect("intern GTK Work area property"),
+            )
+            .expect("delete GTK Work area")
+            .check()
+            .expect("GTK Work area deleted");
+        let fallback = system
+            .work_areas()
+            .expect("read Mutter _NET_WORKAREA fallback");
+        assert_eq!(fallback.source, WorkAreaSource::NetCurrentDesktop);
+        assert_eq!(fallback.primary_index, Some(0));
+        assert!(primary.primary);
+        let desktop_work_area = Rect {
+            x: primary.rect.x,
+            y: primary.rect.y,
+            width: primary.rect.width,
+            height: primary.rect.height,
+        };
+        let candidates = vec![
+            WorkAreaCandidate {
+                index: 0,
+                rect: Rect {
+                    x: desktop_work_area.x - 10,
+                    y: desktop_work_area.y,
+                    width: desktop_work_area.width,
+                    height: desktop_work_area.height,
+                },
+            },
+            WorkAreaCandidate {
+                index: 1,
+                rect: desktop_work_area,
+            },
+        ];
+        assert_eq!(system.primary_candidate_index(&candidates), Some(1));
+    }
+
+    #[test]
     #[ignore = "requires isolated Xvfb; run with WCENTER_TEST_DISPLAY"]
     fn isolated_x11_trigger_snapshot_rereads_desktop_active_window_and_work_areas() {
         let _serial = isolated_x11_test_lock();
@@ -1888,6 +2209,110 @@ mod tests {
             .expect("destroy second window")
             .check()
             .expect("second window destroyed");
+    }
+
+    #[test]
+    #[ignore = "requires isolated GNOME Shell/Mutter Xorg; run with WCENTER_TEST_DISPLAY"]
+    fn isolated_mutter_x11_centered_outer_frame_has_no_gravity_offset() {
+        let _serial = isolated_x11_test_lock();
+        let (connection, screen_number) = connect_isolated_x11();
+        let root = connection.setup().roots[screen_number].root;
+        let atoms = Atoms::intern(&connection).expect("intern EWMH atoms");
+        let window = make_managed_normal_window(&connection, root, &atoms, 200, 150, 500, 300);
+        let normal = atoms.normal;
+        let move_action = atoms.move_action;
+        let window_type_atom = atoms.window_type;
+        let allowed_actions_atom = atoms.allowed_actions;
+        set_property32(
+            &connection,
+            window,
+            window_type_atom,
+            AtomEnum::ATOM.into(),
+            &[normal],
+        );
+        set_property32(
+            &connection,
+            window,
+            allowed_actions_atom,
+            AtomEnum::ATOM.into(),
+            &[move_action],
+        );
+        let system = X11WindowSystem {
+            connection,
+            root,
+            atoms,
+            trigger_keycode: 0,
+            grabbed_keys: Mutex::new(Vec::new()),
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let snapshot = loop {
+            let snapshot = system
+                .read_window_snapshot(window)
+                .expect("direct Mutter synthetic window snapshot")
+                .expect("Mutter decorated the synthetic window");
+            if snapshot.frame_extents != FrameExtents::default() {
+                break snapshot;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for Mutter frame extents"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        assert_eq!(snapshot.client_geometry.width, 500);
+        assert_eq!(snapshot.client_geometry.height, 300);
+        assert!(snapshot.frame_extents.top > 0);
+
+        let work_area = system
+            .work_areas()
+            .expect("read Mutter Work area")
+            .candidates
+            .into_iter()
+            .next()
+            .expect("one Work area");
+        let target = crate::application::center(work_area.rect, snapshot.outer_geometry);
+        system
+            .move_window_keep_size(
+                window,
+                MoveTarget {
+                    outer_x: target.x,
+                    outer_y: target.y,
+                    client_width: snapshot.client_geometry.width,
+                    client_height: snapshot.client_geometry.height,
+                    frame_extents: snapshot.frame_extents,
+                },
+            )
+            .expect("move through EWMH StaticGravity");
+        system.connection.sync().expect("flush move");
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let observed = loop {
+            let current = system
+                .read_window_snapshot(window)
+                .expect("direct Mutter snapshot after move")
+                .expect("synthetic window after move");
+            if current.outer_geometry.x == target.x && current.outer_geometry.y == target.y {
+                break current;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for outer target {target:?}, observed {current:?}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        assert_eq!(observed.client_geometry.width, 500);
+        assert_eq!(observed.client_geometry.height, 300);
+        let x_error = (observed.outer_geometry.center().x - work_area.rect.center().x).abs();
+        let y_error = (observed.outer_geometry.center().y - work_area.rect.center().y).abs();
+        assert!(x_error <= 2, "outer x center error was {x_error}px");
+        assert!(y_error <= 2, "outer y center error was {y_error}px");
+
+        system
+            .connection
+            .destroy_window(window)
+            .expect("destroy Mutter synthetic window")
+            .check()
+            .expect("synthetic window destroyed");
     }
 
     #[test]
@@ -2162,7 +2587,7 @@ mod tests {
 
     #[test]
     #[ignore = "requires isolated Xvfb; run with WCENTER_TEST_DISPLAY"]
-    fn isolated_x11_move_preserves_client_size_and_uses_static_outer_coordinates() {
+    fn isolated_x11_move_preserves_client_size_and_converts_outer_target_to_client_coordinates() {
         let _serial = isolated_x11_test_lock();
         let (connection, screen_number) = connect_isolated_x11();
         let (client, _) = connect_isolated_x11();
@@ -2232,6 +2657,7 @@ mod tests {
                     outer_y: target.y,
                     client_width: snapshot.client_geometry.width,
                     client_height: snapshot.client_geometry.height,
+                    frame_extents: snapshot.frame_extents,
                 },
             )
             .expect("send move message");
@@ -2239,7 +2665,7 @@ mod tests {
         let message = receive_move_message(&client, window, system.atoms.move_resize_window);
         assert_eq!(
             message.data.as_data32(),
-            [0x0000_0f0a, 339_u32, 329_u32, 500_u32, 300_u32,]
+            [0x0000_0f0a, 349_u32, 349_u32, 500_u32, 300_u32,]
         );
 
         client
@@ -2348,6 +2774,7 @@ mod tests {
         height: u16,
     ) -> Window {
         let window = connection.generate_id().expect("generate window");
+        let class_name = b"wcenter\0Wcenter\0";
         connection
             .create_window(
                 COPY_DEPTH_FROM_PARENT,
@@ -2379,6 +2806,17 @@ mod tests {
             AtomEnum::ATOM.into(),
             &[atoms.move_action],
         );
+        connection
+            .change_property8(
+                x11rb::protocol::xproto::PropMode::REPLACE,
+                window,
+                AtomEnum::WM_CLASS,
+                AtomEnum::STRING,
+                class_name,
+            )
+            .expect("set WM_CLASS")
+            .check()
+            .expect("WM_CLASS accepted");
         connection
             .map_window(window)
             .expect("map managed window")
@@ -2420,7 +2858,7 @@ mod tests {
     }
 
     #[test]
-    fn move_request_uses_static_gravity_with_outer_frame_coordinates() {
+    fn move_request_converts_outer_frame_target_to_static_client_coordinates() {
         let event = move_resize_event(
             0x1234_5678,
             0x9abc_def0,
@@ -2429,6 +2867,12 @@ mod tests {
                 outer_y: 41,
                 client_width: 500,
                 client_height: 300,
+                frame_extents: FrameExtents {
+                    left: 10,
+                    right: 12,
+                    top: 20,
+                    bottom: 22,
+                },
             },
         );
 
@@ -2437,7 +2881,7 @@ mod tests {
         assert_eq!(event.type_, 0x9abc_def0);
         assert_eq!(
             event.data.as_data32(),
-            [0x0000_0f0a, (-73_i32) as u32, 41, 500, 300,]
+            [0x0000_0f0a, (-63_i32) as u32, 61, 500, 300,]
         );
     }
 
