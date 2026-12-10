@@ -2,6 +2,7 @@
 
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader};
+use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -474,10 +475,12 @@ impl ReplaySession {
     }
 
     fn daemon_action_count(&self) -> usize {
-        fs::read_to_string(&self.stderr_path)
-            .expect("read daemon log")
+        let current = fs::read_to_string(&self.log_path).unwrap_or_default();
+        let older = fs::read_to_string(self.log_path.with_extension("log.1")).unwrap_or_default();
+        current
             .lines()
-            .filter(|line| line.starts_with("trigger window="))
+            .chain(older.lines())
+            .filter(|line| line.contains("] trigger window="))
             .count()
     }
 
@@ -674,7 +677,10 @@ fn two_process_probe_rejects_replay_and_forwards_no_trigger_key() {
         );
     }
     let stderr = fs::read_to_string(&session.stderr_path).expect("read daemon stderr");
-    assert!(stderr.contains(&expected_trigger));
+    assert!(
+        stderr.lines().any(|line| line.contains(&expected_trigger)),
+        "stderr did not contain the timestamped Trigger record:\n{stderr}"
+    );
     assert_eq!(session.target_key_release_count(), 0);
     assert_eq!(session.assert_no_trigger_keys_held(), 0);
 
@@ -797,6 +803,112 @@ fn full_stderr_smoke_uses_the_release_binary() {
             .success()
     );
     assert!(daemon.wait().success());
+}
+
+#[test]
+fn limited_file_size_rotation_preserves_existing_diagnostics() {
+    let _serial = SERIAL
+        .get_or_init(Default::default)
+        .lock()
+        .expect("serial replay test lock");
+    let session = ReplaySession::start();
+    let wm = MinimalWindowManager::start(&session.display, session.target, session.move_atom);
+    let log_dir = session.state_home.join("wcenter");
+    fs::create_dir_all(&log_dir).expect("create diagnostics directory");
+    let log_path = log_dir.join("wcenter.log");
+    let old_path = log_dir.join("wcenter.log.1");
+    let newest_tail = b"newest-current-tail\n";
+    let mut current = vec![b'o'; 1_100_000];
+    current[1_100_000 - newest_tail.len()..].copy_from_slice(newest_tail);
+    fs::write(&log_path, current).expect("write oversized current log");
+    fs::write(&old_path, b"older-sentinel\n").expect("write older sentinel");
+    fs::write(log_dir.join("wcenter.log.2"), b"extra archive").expect("write extra archive");
+
+    let mut command = session.command();
+    command.stderr(Stdio::from(
+        File::create(&session.stderr_path).expect("create daemon stderr"),
+    ));
+    // SAFETY: the child-only hook calls async-signal-safe setrlimit and
+    // constructs no Rust runtime state before returning.
+    unsafe {
+        command.pre_exec(|| {
+            let limit = libc::rlimit {
+                rlim_cur: 600 * 1024,
+                rlim_max: 600 * 1024,
+            };
+            if libc::setrlimit(libc::RLIMIT_FSIZE, &limit) == 0 {
+                Ok(())
+            } else {
+                Err(std::io::Error::last_os_error())
+            }
+        });
+    }
+    let daemon = ChildGuard::new(command.spawn().expect("spawn size-limited wcenter"));
+    session.wait_for_control();
+    session.inject_trigger_fully_released();
+    assert_eq!(session.assert_no_trigger_keys_held(), 0);
+    assert_eq!(
+        wm.next_move(),
+        MoveRequest {
+            window: session.target,
+            x: 390,
+            y: 362,
+            width: 500,
+            height: 300,
+        }
+    );
+    assert!(session.run(&["pause"]).status.success());
+    assert!(session.run(&["resume"]).status.success());
+    let quit = session.run(&["quit"]);
+    assert!(
+        quit.status.success(),
+        "quit failed: {}",
+        String::from_utf8_lossy(&quit.stderr)
+    );
+    assert!(daemon.wait().success());
+
+    let current = fs::read(&log_path).expect("current diagnostics remain");
+    let old = fs::read(&old_path).expect("older diagnostics remain");
+    assert!(
+        current.len() as u64 <= 1_048_576,
+        "current was {} bytes",
+        current.len()
+    );
+    assert!(old.len() as u64 <= 1_048_576);
+    assert!(old.ends_with(newest_tail));
+    assert!(!log_dir.join("wcenter.log.2").exists());
+}
+
+#[test]
+fn stderr_diagnostics_share_the_file_timestamp_and_record() {
+    let _serial = SERIAL
+        .get_or_init(Default::default)
+        .lock()
+        .expect("serial replay test lock");
+    let session = ReplaySession::start();
+    let daemon = session.spawn_start();
+    session.wait_for_control();
+    assert!(session.run(&["pause"]).status.success());
+    assert!(session.run(&["resume"]).status.success());
+    assert!(session.run(&["quit"]).status.success());
+    assert!(daemon.wait().success());
+
+    let file = fs::read_to_string(&session.log_path).expect("read diagnostics file");
+    let stderr = fs::read_to_string(&session.stderr_path).expect("read diagnostics stderr");
+    let file_records: Vec<_> = file
+        .lines()
+        .filter(|line| line.ends_with(" paused") || line.ends_with(" resumed"))
+        .collect();
+    let stderr_records: Vec<_> = stderr
+        .lines()
+        .filter(|line| line.ends_with(" paused") || line.ends_with(" resumed"))
+        .collect();
+    assert_eq!(stderr_records, file_records);
+    assert!(
+        file_records
+            .iter()
+            .all(|record| { record.starts_with('[') && record.as_bytes().get(20) == Some(&b']') })
+    );
 }
 
 #[test]

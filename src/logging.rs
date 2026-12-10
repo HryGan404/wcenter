@@ -6,6 +6,43 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+#[cfg(test)]
+thread_local! {
+    static FAIL_BOUNDED_TAIL_COPY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static FAIL_DIRECTORY_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static LEAVE_RECOVERABLE_BACKUP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+fn set_bounded_tail_copy_failure(enabled: bool) {
+    FAIL_BOUNDED_TAIL_COPY.with(|value| value.set(enabled));
+}
+
+#[cfg(test)]
+fn set_directory_sync_failure(enabled: bool) {
+    FAIL_DIRECTORY_SYNC.with(|value| value.set(enabled));
+}
+
+#[cfg(test)]
+fn set_leave_recoverable_backup(enabled: bool) {
+    LEAVE_RECOVERABLE_BACKUP.with(|value| value.set(enabled));
+}
+
+#[cfg(test)]
+fn bounded_tail_copy_failure() -> bool {
+    FAIL_BOUNDED_TAIL_COPY.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+fn directory_sync_failure() -> bool {
+    FAIL_DIRECTORY_SYNC.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+fn leave_recoverable_backup() -> bool {
+    LEAVE_RECOVERABLE_BACKUP.with(std::cell::Cell::get)
+}
+
 pub type DiagnosticSink = Arc<dyn Fn(&str) + Send + Sync>;
 pub type Clock = Arc<dyn Fn() -> String + Send + Sync>;
 
@@ -90,17 +127,15 @@ impl FileDiagnostics {
         }
     }
 
-    fn append_message(&self, message: &str) -> std::io::Result<()> {
-        let entry = format!("[{}] {message}\n", (self.clock)());
-        self.append(&entry)
-    }
-
     pub fn diagnostic(&self, message: &str) {
-        (self.fallback)(message);
-        if self.path.is_none() {
-            return;
-        }
-        if self.append_message(message).is_err() {
+        static RECOVERY: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = RECOVERY.lock().unwrap_or_else(|poison| poison.into_inner());
+        let timestamp = (self.clock)();
+        let entry = format!("[{timestamp}] {message}");
+        let _ = disable_file_size_signal();
+        (self.fallback)(&entry);
+        let append_result = self.path.as_ref().map_or(Ok(()), |_| self.append(&entry));
+        if append_result.is_err() {
             (self.fallback)("log error: failed to write the diagnostics file");
         }
     }
@@ -120,6 +155,8 @@ impl FileDiagnostics {
             ));
         };
         fs::create_dir_all(parent)?;
+        let old = older_path(path)?;
+        restore_backup(&old)?;
         let current_len = match fs::metadata(path) {
             Ok(metadata) => metadata.len(),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
@@ -129,32 +166,11 @@ impl FileDiagnostics {
             || (entry.len() as u64 <= LOG_LIMIT
                 && current_len.saturating_add(entry.len() as u64) > LOG_LIMIT);
         if should_rotate {
-            let old = older_path(path)?;
-            let displaced = current_archive_path(path);
-            match fs::rename(&old, &displaced) {
-                Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error),
-            }
-            let renamed = match fs::rename(path, &old) {
-                Ok(()) => true,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
-                Err(error) => {
-                    let _ = fs::rename(&displaced, &old);
-                    return Err(error);
-                }
-            };
-            if let Err(error) = cap_file_to_tail(&old) {
-                if renamed {
-                    let _ = fs::rename(&old, path);
-                }
-                let _ = fs::rename(&displaced, &old);
-                return Err(error);
-            }
-            let _ = fs::remove_file(&displaced);
+            replace_with_bounded_tail(path, &old)?;
+            fs::remove_file(path)?;
+            File::open(parent)?.sync_all()?;
         }
         remove_additional_archives(parent, path)?;
-        cap_older_file(parent, path)?;
         if entry.len() as u64 > LOG_LIMIT {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
@@ -163,7 +179,8 @@ impl FileDiagnostics {
         }
         let mut file = OpenOptions::new().create(true).append(true).open(path)?;
         file.write_all(entry.as_bytes())?;
-        file.flush()?;
+        file.write_all(b"\n")?;
+        file.sync_all()?;
         ensure_bounded_files(parent, path)?;
         Ok(())
     }
@@ -179,8 +196,140 @@ fn older_path(current: &Path) -> std::io::Result<PathBuf> {
     Ok(current.with_file_name(format!("{current_name}.1")))
 }
 
-fn current_archive_path(current: &Path) -> PathBuf {
-    current.with_extension("log.current")
+fn replace_with_bounded_tail(source: &Path, destination: &Path) -> std::io::Result<()> {
+    let parent = destination.parent().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "older log path has no parent",
+        )
+    })?;
+    let temporary = unique_sibling(destination, "tmp");
+    let backup = unique_sibling(destination, "backup");
+    let result = (|| {
+        let limit = bounded_tail_limit()?;
+        if limit == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "log file size limit is zero",
+            ));
+        }
+        let mut input = File::open(source)?;
+        let len = input.metadata()?.len();
+        input.seek(SeekFrom::Start(len.saturating_sub(limit)))?;
+        #[cfg(test)]
+        if bounded_tail_copy_failure() {
+            return Err(std::io::Error::other("injected bounded tail copy failure"));
+        }
+        let mut output = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&temporary)?;
+        let copied = std::io::copy(&mut input.take(limit), &mut output)?;
+        if copied > LOG_LIMIT {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "bounded log replacement exceeded the size limit",
+            ));
+        }
+        output.sync_all()?;
+        drop(output);
+        let backed_up = match fs::rename(destination, &backup) {
+            Ok(()) => true,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(error) => return Err(error),
+        };
+        if let Err(error) = fs::rename(&temporary, destination) {
+            if backed_up {
+                let _ = fs::rename(&backup, destination);
+            }
+            return Err(error);
+        }
+        #[cfg(test)]
+        if directory_sync_failure() {
+            let _ = fs::remove_file(destination);
+            if backed_up && !leave_recoverable_backup() {
+                let _ = fs::rename(&backup, destination);
+            }
+            return Err(std::io::Error::other(
+                "injected directory sync failure after replacement",
+            ));
+        }
+        if let Err(error) = File::open(parent).and_then(|directory| directory.sync_all()) {
+            let _ = fs::remove_file(destination);
+            if backed_up {
+                let _ = fs::rename(&backup, destination);
+            }
+            return Err(error);
+        }
+        if backed_up {
+            fs::remove_file(&backup)?;
+            File::open(parent)?.sync_all()?;
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    result
+}
+
+fn bounded_tail_limit() -> std::io::Result<u64> {
+    let mut limit = std::mem::MaybeUninit::<libc::rlimit>::uninit();
+    if unsafe { libc::getrlimit(libc::RLIMIT_FSIZE, limit.as_mut_ptr()) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let limit = unsafe { limit.assume_init() }.rlim_cur;
+    Ok(LOG_LIMIT.min(limit))
+}
+
+fn unique_sibling(path: &Path, suffix: &str) -> PathBuf {
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_nanos());
+    path.with_file_name(format!(
+        "{}.{suffix}.{}.{nonce}",
+        path.file_name().unwrap_or_default().to_string_lossy(),
+        std::process::id()
+    ))
+}
+
+fn backup_pattern(path: &Path) -> Option<String> {
+    let name = path.file_name()?.to_str()?;
+    Some(format!("{name}.backup."))
+}
+
+fn restore_backup(path: &Path) -> std::io::Result<()> {
+    let pattern = backup_pattern(path).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "older log path is not valid UTF-8",
+        )
+    })?;
+    let parent = path.parent().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "older log path has no parent",
+        )
+    })?;
+    let candidates = fs::read_dir(parent)?
+        .filter_map(Result::ok)
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.starts_with(&pattern))
+        })
+        .collect::<Vec<_>>();
+    let Some(entry) = candidates.into_iter().next() else {
+        return Ok(());
+    };
+    if fs::symlink_metadata(path).is_ok() {
+        fs::remove_file(entry.path())?;
+    } else {
+        fs::rename(entry.path(), path)?;
+        File::open(parent)?.sync_all()?;
+    }
+    Ok(())
 }
 
 fn remove_additional_archives(parent: &Path, current: &Path) -> std::io::Result<()> {
@@ -202,17 +351,26 @@ fn remove_additional_archives(parent: &Path, current: &Path) -> std::io::Result<
             fs::remove_file(entry.path())?;
         }
     }
+    let backup_prefix = format!("{current_name}.");
+    for entry in fs::read_dir(parent)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if name.starts_with(&backup_prefix) && name.contains(".backup.") {
+            #[cfg(test)]
+            if leave_recoverable_backup() {
+                continue;
+            }
+            fs::remove_file(entry.path())?;
+        }
+    }
     Ok(())
-}
-
-fn cap_older_file(parent: &Path, current: &Path) -> std::io::Result<()> {
-    cap_file_to_tail(&older_path(current)?)?;
-    remove_additional_archives(parent, current)
 }
 
 fn ensure_bounded_files(parent: &Path, current: &Path) -> std::io::Result<()> {
     remove_additional_archives(parent, current)?;
-    cap_older_file(parent, current)?;
     let older = older_path(current)?;
     for path in [current, older.as_path()] {
         if let Ok(metadata) = fs::metadata(path)
@@ -225,25 +383,6 @@ fn ensure_bounded_files(parent: &Path, current: &Path) -> std::io::Result<()> {
         }
     }
     Ok(())
-}
-
-fn cap_file_to_tail(path: &Path) -> std::io::Result<()> {
-    let mut source = match File::open(path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error),
-    };
-    let len = source.metadata()?.len();
-    if len <= LOG_LIMIT {
-        return Ok(());
-    }
-    source.seek(SeekFrom::Start(len - LOG_LIMIT))?;
-    let mut tail = Vec::with_capacity(LOG_LIMIT as usize);
-    source.read_to_end(&mut tail)?;
-    drop(source);
-    let mut file = OpenOptions::new().write(true).truncate(true).open(path)?;
-    file.write_all(&tail)?;
-    file.flush()
 }
 
 impl Diagnostics for FileDiagnostics {
@@ -337,6 +476,14 @@ pub fn diagnostic(message: &str) {
 pub fn stderr_diagnostic(message: &str) {
     let mut stderr = std::io::stderr().lock();
     let _ = writeln!(stderr, "{message}");
+}
+
+fn disable_file_size_signal() -> std::io::Result<()> {
+    if unsafe { libc::signal(libc::SIGXFSZ, libc::SIG_IGN) } == libc::SIG_ERR {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
 }
 
 pub fn local_timestamp() -> String {
@@ -493,7 +640,7 @@ mod tests {
         assert_eq!(
             *messages.lock().expect("fallback messages"),
             vec![
-                "centering continued".to_owned(),
+                "[2026-01-02 03:04:05] centering continued".to_owned(),
                 "log error: failed to write the diagnostics file".to_owned()
             ]
         );
@@ -537,7 +684,7 @@ mod tests {
         );
         assert_eq!(
             *messages.lock().expect("fallback messages"),
-            vec!["boundary one".to_owned()]
+            vec!["[2026-01-02 03:04:05] boundary one".to_owned()]
         );
 
         logger.diagnostic("boundary two");
@@ -551,7 +698,10 @@ mod tests {
         assert!(!extra_path.exists(), "additional archives must be removed");
         assert_eq!(
             *messages.lock().expect("fallback messages"),
-            vec!["boundary one".to_owned(), "boundary two".to_owned()]
+            vec![
+                "[2026-01-02 03:04:05] boundary one".to_owned(),
+                "[2026-01-02 03:04:05] boundary two".to_owned()
+            ]
         );
     }
 
@@ -675,7 +825,7 @@ mod tests {
         assert_eq!(
             *messages.lock().expect("fallback messages"),
             vec![
-                "centering continued".to_owned(),
+                "[2026-01-02 03:04:05] centering continued".to_owned(),
                 "log error: failed to write the diagnostics file".to_owned()
             ]
         );
@@ -691,8 +841,7 @@ mod tests {
             Arc::new(|| "2026-01-02 03:04:05".to_owned()),
             fallback,
         );
-        let oversized = "x".repeat(1_048_576);
-
+        let oversized = "x".repeat(LOG_LIMIT as usize);
         logger.diagnostic(&oversized);
 
         assert!(
@@ -702,7 +851,7 @@ mod tests {
         assert_eq!(
             *messages.lock().expect("fallback messages"),
             vec![
-                oversized,
+                format!("[2026-01-02 03:04:05] {oversized}"),
                 "log error: failed to write the diagnostics file".to_owned()
             ]
         );
@@ -734,6 +883,157 @@ mod tests {
         );
         let older = fs::read(&old_path).expect("read bounded older file");
         assert_eq!(older.first(), Some(&b'x'));
+    }
+
+    #[test]
+    fn bounded_tail_copy_failure_leaves_source_older_and_extra_files_intact() {
+        let directory = TemporaryDirectory::new("copy-failure");
+        let path = directory.0.join("wcenter.log");
+        let old_path = directory.0.join("wcenter.log.1");
+        let extra_path = directory.0.join("wcenter.log.2");
+        fs::write(&path, vec![b'c'; LOG_LIMIT as usize + 1]).expect("write current");
+        fs::write(&old_path, b"older-sentinel\n").expect("write older");
+        fs::write(&extra_path, b"extra").expect("write extra");
+        let (fallback, _messages) = recording_fallback();
+        let logger = FileDiagnostics::with_clock(
+            path.clone(),
+            Arc::new(|| "2026-01-02 03:04:05".to_owned()),
+            fallback,
+        );
+
+        set_bounded_tail_copy_failure(true);
+        let _ = logger.append("[2026-01-02 03:04:05] entry\n");
+        set_bounded_tail_copy_failure(false);
+
+        assert!(fs::read(&path).is_ok(), "current source must survive");
+        assert_eq!(
+            fs::read(&old_path).expect("older survives"),
+            b"older-sentinel\n"
+        );
+        assert_eq!(
+            fs::read(&extra_path).expect("extra survives failure"),
+            b"extra"
+        );
+        assert!(
+            fs::read_dir(&directory.0)
+                .expect("read directory")
+                .filter_map(Result::ok)
+                .all(|entry| !entry.file_name().to_string_lossy().contains(".tmp."))
+        );
+        assert!(
+            fs::read_dir(&directory.0)
+                .expect("read directory")
+                .filter_map(Result::ok)
+                .all(|entry| !entry.file_name().to_string_lossy().contains(".backup."))
+        );
+    }
+
+    #[test]
+    fn bounded_tail_directory_sync_failure_keeps_new_older_and_source_files() {
+        let directory = TemporaryDirectory::new("directory-sync-failure");
+        let path = directory.0.join("wcenter.log");
+        let old_path = directory.0.join("wcenter.log.1");
+        let extra_path = directory.0.join("wcenter.log.2");
+        fs::write(&path, vec![b'c'; LOG_LIMIT as usize + 1]).expect("write current");
+        fs::write(&old_path, b"older-sentinel\n").expect("write older");
+        fs::write(&extra_path, b"extra").expect("write extra");
+        let (fallback, _messages) = recording_fallback();
+        let logger = FileDiagnostics::with_clock(
+            path.clone(),
+            Arc::new(|| "2026-01-02 03:04:05".to_owned()),
+            fallback,
+        );
+
+        set_directory_sync_failure(true);
+        let _ = logger.append("[2026-01-02 03:04:05] entry\n");
+        set_directory_sync_failure(false);
+
+        assert_eq!(
+            fs::metadata(&path).expect("current metadata").len(),
+            LOG_LIMIT + 1,
+            "the original current remains when replacement recovery fails"
+        );
+        assert_eq!(
+            fs::metadata(&old_path).expect("older metadata").len(),
+            15,
+            "the original older sentinel is restored"
+        );
+        assert_eq!(
+            fs::read(&extra_path).expect("extra survives failure"),
+            b"extra"
+        );
+        assert!(
+            fs::read_dir(&directory.0)
+                .expect("read directory")
+                .filter_map(Result::ok)
+                .all(|entry| !entry.file_name().to_string_lossy().contains(".tmp."))
+        );
+        assert!(
+            fs::read_dir(&directory.0)
+                .expect("read directory")
+                .filter_map(Result::ok)
+                .all(|entry| !entry.file_name().to_string_lossy().contains(".backup."))
+        );
+    }
+
+    #[test]
+    fn failed_old_file_restore_is_available_but_does_not_replace_newer_current_tail() {
+        let directory = TemporaryDirectory::new("restore-failure");
+        let path = directory.0.join("wcenter.log");
+        let old_path = directory.0.join("wcenter.log.1");
+        fs::write(&path, vec![b'c'; LOG_LIMIT as usize + 1]).expect("write current");
+        fs::write(&old_path, b"older-sentinel\n").expect("write older");
+        let (fallback, _messages) = recording_fallback();
+        let logger = FileDiagnostics::with_clock(
+            path.clone(),
+            Arc::new(|| "2026-01-02 03:04:05".to_owned()),
+            fallback,
+        );
+
+        set_directory_sync_failure(true);
+        set_leave_recoverable_backup(true);
+        let _ = logger.append("[2026-01-02 03:04:05] entry\n");
+        set_directory_sync_failure(false);
+        set_leave_recoverable_backup(true);
+        assert!(
+            !old_path.exists(),
+            "old .1 is absent while its original contents are in backup"
+        );
+
+        assert_eq!(
+            fs::metadata(&path).expect("current survives").len(),
+            LOG_LIMIT + 1
+        );
+        let backups = fs::read_dir(&directory.0)
+            .expect("read directory")
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name().to_string_lossy().contains(".backup."))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            backups.len(),
+            1,
+            "the original older file must remain recoverable"
+        );
+        assert_eq!(
+            fs::read(backups[0].path()).expect("read backup"),
+            b"older-sentinel\n"
+        );
+
+        set_leave_recoverable_backup(false);
+        let _ = logger.append("[2026-01-02 03:04:05] retry\n");
+        let old = fs::read(&old_path).expect("older restored on the next call");
+        assert!(
+            old.len() <= LOG_LIMIT as usize,
+            "older log must stay bounded after recovery, got {}",
+            old.len()
+        );
+        assert!(
+            fs::read_dir(&directory.0)
+                .expect("read directory")
+                .filter_map(Result::ok)
+                .all(|entry| !entry.file_name().to_string_lossy().contains(".backup.")),
+            "recoverable backups are consumed after restoration"
+        );
     }
 
     #[test]
