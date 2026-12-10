@@ -2,7 +2,7 @@ use std::process::ExitCode;
 
 use wcenter::cli::{self, Command, ParseError};
 use wcenter::control;
-use wcenter::daemon::{self, Startup, StartupError};
+use wcenter::daemon::{self, Startup};
 
 fn main() -> ExitCode {
     match run() {
@@ -33,10 +33,6 @@ fn run() -> Result<(), ExitCodeValue> {
             }
             Ok(Startup::Started(resident)) => {
                 daemon::run(resident).map_err(|error| ExitCodeValue::Failure(error.to_string()))
-            }
-            Err(StartupError::Control(error)) if error.to_string().contains("already running") => {
-                println!("wcenter is already running");
-                Ok(())
             }
             Err(error) => Err(ExitCodeValue::Failure(error.to_string())),
         },
