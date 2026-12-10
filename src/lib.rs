@@ -1,4 +1,5 @@
 pub mod application;
+pub mod autostart;
 pub mod cli;
 pub mod control;
 pub mod daemon;

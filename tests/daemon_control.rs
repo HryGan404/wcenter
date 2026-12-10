@@ -48,6 +48,7 @@ struct TestSession {
     display: String,
     stderr_path: PathBuf,
     state_home: PathBuf,
+    config_home: PathBuf,
     x11: x11rb::rust_connection::RustConnection,
 }
 
@@ -97,7 +98,13 @@ impl TestSession {
             std::process::id(),
             display_number
         ));
+        let config_home = std::env::temp_dir().join(format!(
+            "wcenter-test-config-{}-{}",
+            std::process::id(),
+            display_number
+        ));
         std::fs::create_dir_all(&state_home).expect("create test state directory");
+        std::fs::create_dir_all(&config_home).expect("create test config directory");
 
         let x11 = x11rb::connect(Some(&display)).expect("connect test X11").0;
         let session = Self {
@@ -107,6 +114,7 @@ impl TestSession {
             display,
             stderr_path,
             state_home,
+            config_home,
             x11,
         };
         session.set_root_properties();
@@ -120,6 +128,8 @@ impl TestSession {
             .env("DBUS_SESSION_BUS_ADDRESS", &self.bus_address)
             .env("DISPLAY", &self.display)
             .env("XDG_STATE_HOME", &self.state_home)
+            .env("XDG_CONFIG_HOME", &self.config_home)
+            .env("HOME", self.config_home.join("home"))
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -140,6 +150,18 @@ impl TestSession {
                 .stderr(Stdio::from(stderr))
                 .spawn()
                 .expect("spawn wcenter"),
+        )
+    }
+
+    fn spawn_start_without_home(&self) -> ChildGuard {
+        let stderr = std::fs::File::create(&self.stderr_path).expect("create fixture stderr");
+        ChildGuard::new(
+            self.command()
+                .env_remove("HOME")
+                .env_remove("XDG_CONFIG_HOME")
+                .stderr(Stdio::from(stderr))
+                .spawn()
+                .expect("spawn wcenter without HOME"),
         )
     }
 
@@ -354,6 +376,7 @@ impl Drop for TestSession {
         let _ = self.bus.kill();
         let _ = self.bus.wait();
         let _ = std::fs::remove_dir_all(&self.state_home);
+        let _ = std::fs::remove_dir_all(&self.config_home);
         remove_file_if_exists(&self.stderr_path);
     }
 }
@@ -488,6 +511,88 @@ fn real_binary_controls_without_an_instance_fail_without_starting_core() {
     }
 
     assert!(!session.name_is_owned());
+}
+
+#[test]
+fn real_binary_autostart_uses_xdg_path_and_refuses_unmanaged_file() {
+    let _serial = SERIAL
+        .get_or_init(Default::default)
+        .lock()
+        .expect("serial test lock");
+    let session = TestSession::start();
+    let entry = session.config_home.join("autostart/wcenter.desktop");
+    let first = session.spawn_start();
+    session.wait_for_control();
+
+    let status = session.run(&["autostart", "status"]);
+    assert_success(&status);
+    assert_eq!(String::from_utf8_lossy(&status.stdout), "autostart: off\n");
+    assert!(!entry.exists(), "first run must not create autostart");
+
+    let enable = session.run(&["autostart", "on"]);
+    assert_success(&enable);
+    assert_eq!(String::from_utf8_lossy(&enable.stdout), "autostart: on\n");
+    let enabled = std::fs::read_to_string(&entry).expect("read enabled entry");
+    assert!(enabled.contains("X-Wcenter-Managed=true"));
+    assert!(enabled.contains("Exec="));
+
+    let disable = session.run(&["autostart", "off"]);
+    assert_success(&disable);
+    assert_eq!(String::from_utf8_lossy(&disable.stdout), "autostart: off\n");
+    assert!(!entry.exists());
+
+    let unrelated = "[Desktop Entry]\nType=Application\nName=unrelated\nExec=/usr/bin/true\n";
+    std::fs::create_dir_all(entry.parent().expect("entry has parent"))
+        .expect("create autostart directory");
+    std::fs::write(&entry, unrelated).expect("write unrelated entry");
+    let refused = session.run(&["autostart", "on"]);
+    assert_eq!(refused.status.code(), Some(1));
+    assert_eq!(
+        std::fs::read_to_string(&entry).expect("unrelated entry remains"),
+        unrelated
+    );
+
+    assert_success(&session.run(&["quit"]));
+    let mut first = first;
+    assert!(first.wait().success());
+}
+
+#[test]
+fn real_binary_autostart_reports_missing_home_without_touching_files() {
+    let _serial = SERIAL
+        .get_or_init(Default::default)
+        .lock()
+        .expect("serial test lock");
+    let session = TestSession::start();
+    let first = session.spawn_start_without_home();
+    let deadline = Instant::now() + WAIT;
+    while Instant::now() < deadline && !session.name_is_owned() {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        session.name_is_owned(),
+        "core should acquire its singleton name"
+    );
+
+    let status = session.run(&["autostart", "status"]);
+    assert_eq!(status.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&status.stderr).contains("HOME"),
+        "missing HOME should be explicit: {}",
+        TestSession::output_text(&status)
+    );
+    let enable = session.run(&["autostart", "on"]);
+    assert_eq!(enable.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&enable.stderr).contains("HOME"),
+        "missing HOME should be explicit: {}",
+        TestSession::output_text(&enable)
+    );
+    assert!(!session.config_home.join("autostart").exists());
+
+    assert_success(&session.run(&["quit"]));
+    let mut first = first;
+    assert!(first.wait().success());
 }
 
 #[test]

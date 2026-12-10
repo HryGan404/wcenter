@@ -7,7 +7,9 @@ use dbus::ffidisp::Connection as FfiConnection;
 use dbus::message::{Message, MessageType};
 use dbus::strings::ErrorName;
 
-use crate::application::{ApplicationService, Request, Response, RunState, ServiceError};
+use crate::application::{
+    ApplicationService, AutostartRequest, Request, Response, RunState, ServiceError,
+};
 use crate::system::WindowSystem;
 
 pub const SERVICE_NAME: &str = "org.wcenter.Wcenter";
@@ -68,8 +70,19 @@ pub fn request_from_member(member: &str) -> Result<Request, ControlError> {
         "Pause" => Ok(Request::Pause),
         "Resume" => Ok(Request::Resume),
         "Status" => Ok(Request::Status),
+        "AutostartStatus" => Ok(Request::Autostart(AutostartRequest::Status)),
+        "EnableAutostart" => Ok(Request::Autostart(AutostartRequest::On)),
+        "DisableAutostart" => Ok(Request::Autostart(AutostartRequest::Off)),
         "Quit" => Ok(Request::Quit),
         _ => Err(ControlError::InvalidRequest),
+    }
+}
+
+pub fn autostart_member(operation: AutostartRequest) -> &'static str {
+    match operation {
+        AutostartRequest::On => "EnableAutostart",
+        AutostartRequest::Off => "DisableAutostart",
+        AutostartRequest::Status => "AutostartStatus",
     }
 }
 
@@ -93,6 +106,7 @@ pub fn render_response(call: &Message, response: Response) -> Message {
         Response::Status { state, autostart } => call
             .method_return()
             .append2(run_state_label(state), autostart),
+        Response::Autostart(autostart) => call.method_return().append1(autostart),
         Response::Centered(_) | Response::Skipped(_) => call.method_return(),
     }
 }
@@ -186,6 +200,7 @@ fn control_request_message(member: &str) -> Result<Message, ControlError> {
 mod tests {
     use super::*;
     use crate::application::Rect;
+    use crate::autostart::{Autostart, AutostartError};
     use crate::system::{
         ActiveWindow, MoveTarget, SystemError, WorkAreaCandidate, WorkAreaSnapshot, WorkAreaSource,
     };
@@ -196,6 +211,22 @@ mod tests {
     use std::time::Duration;
 
     struct NoopWindowSystem;
+
+    struct NoopAutostart;
+
+    impl Autostart for NoopAutostart {
+        fn status(&self) -> Result<bool, AutostartError> {
+            Ok(false)
+        }
+
+        fn enable(&self) -> Result<(), AutostartError> {
+            Ok(())
+        }
+
+        fn disable(&self) -> Result<(), AutostartError> {
+            Ok(())
+        }
+    }
 
     impl WindowSystem for NoopWindowSystem {
         fn snapshot_active_window(&self) -> Result<Option<ActiveWindow>, SystemError> {
@@ -230,7 +261,7 @@ mod tests {
 
     #[test]
     fn control_members_map_to_the_shared_service() {
-        let service = ApplicationService::new(NoopWindowSystem);
+        let service = ApplicationService::new(NoopWindowSystem, NoopAutostart);
 
         assert_eq!(
             request_from_member("Pause").expect("pause request"),
@@ -243,6 +274,18 @@ mod tests {
         assert_eq!(
             request_from_member("Status").expect("status request"),
             Request::Status
+        );
+        assert_eq!(
+            request_from_member("EnableAutostart").expect("enable request"),
+            Request::Autostart(AutostartRequest::On)
+        );
+        assert_eq!(
+            request_from_member("DisableAutostart").expect("disable request"),
+            Request::Autostart(AutostartRequest::Off)
+        );
+        assert_eq!(
+            request_from_member("AutostartStatus").expect("autostart status request"),
+            Request::Autostart(AutostartRequest::Status)
         );
         assert_eq!(
             request_from_member("Quit").expect("quit request"),
@@ -289,11 +332,23 @@ mod tests {
     }
 
     #[test]
+    fn autostart_status_round_trips_the_actual_boolean() {
+        let mut call =
+            Message::new_method_call(SERVICE_NAME, OBJECT_PATH, INTERFACE, "AutostartStatus")
+                .expect("valid method call");
+        call.set_serial(8);
+
+        let reply = render_response(&call, Response::Autostart(true));
+
+        assert_eq!(reply.get1::<bool>(), Some(true));
+    }
+
+    #[test]
     fn unknown_member_is_rendered_as_a_dbus_unknown_method_error() {
         let mut call = Message::new_method_call(SERVICE_NAME, OBJECT_PATH, INTERFACE, "Center")
             .expect("valid method call");
         call.set_serial(11);
-        let service = ApplicationService::new(NoopWindowSystem);
+        let service = ApplicationService::new(NoopWindowSystem, NoopAutostart);
 
         let reply = process_message(&service, &call);
 
@@ -311,7 +366,7 @@ mod tests {
     #[test]
     fn serve_rejects_unknown_member_without_stopping_and_still_serves_status() {
         let bus = PrivateBus::start();
-        let service = Arc::new(ApplicationService::new(NoopWindowSystem));
+        let service = Arc::new(ApplicationService::new(NoopWindowSystem, NoopAutostart));
         let serve_service = Arc::clone(&service);
         let serve_bus = bus.address.clone();
         let (done_tx, done_rx) = mpsc::channel();
