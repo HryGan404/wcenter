@@ -5,6 +5,7 @@ use std::sync::Arc;
 use dbus::blocking::{BlockingSender, Connection};
 use dbus::ffidisp::Connection as FfiConnection;
 use dbus::message::{Message, MessageType};
+use dbus::strings::ErrorName;
 
 use crate::application::{ApplicationService, Request, Response, RunState, ServiceError};
 use crate::system::WindowSystem;
@@ -106,6 +107,33 @@ pub fn run_state_label(state: RunState) -> &'static str {
 
 pub type SharedService<W> = Arc<ApplicationService<W>>;
 
+/// Handles one control-path method call. Invalid or failed control requests are
+/// returned as method errors so the serving loop can remain alive.
+pub fn process_message<W: WindowSystem>(
+    service: &ApplicationService<W>,
+    message: &Message,
+) -> Message {
+    match control_call(service, message) {
+        Ok(reply) => reply,
+        Err(ControlError::InvalidRequest) => {
+            let error_name = ErrorName::new("org.freedesktop.DBus.Error.UnknownMethod")
+                .expect("static D-Bus error name is valid");
+            let error_message = std::ffi::CString::new("unknown control method")
+                .expect("static D-Bus error message has no NUL");
+            message.error(&error_name, &error_message)
+        }
+        Err(error) => render_error_message(message, &error),
+    }
+}
+
+fn render_error_message(call: &Message, error: &ControlError) -> Message {
+    let error_name =
+        ErrorName::new("org.freedesktop.DBus.Error.Failed").expect("static D-Bus name is valid");
+    let error_message = std::ffi::CString::new(error.to_string())
+        .expect("control error message must not contain NUL");
+    call.error(&error_name, &error_message)
+}
+
 /// Runs the blocking object-path dispatcher until Quit is accepted.
 pub fn serve<W: WindowSystem>(
     connection: &FfiConnection,
@@ -124,8 +152,9 @@ pub fn serve<W: WindowSystem>(
         {
             continue;
         }
-        let reply = control_call(&service, &message)?;
-        let quit = message.member().is_some_and(|member| &*member == "Quit");
+        let reply = process_message(&service, &message);
+        let quit = message.member().is_some_and(|member| &*member == "Quit")
+            && reply.msg_type() == MessageType::MethodReturn;
         connection.send(reply).map_err(|_| {
             ControlError::Dbus(dbus::Error::new_failed("failed to send control reply"))
         })?;
@@ -149,6 +178,11 @@ mod tests {
     use super::*;
     use crate::application::Rect;
     use crate::system::{ActiveWindow, SystemError};
+    use dbus::ffidisp::RequestNameReply;
+    use std::io::{BufRead, BufReader};
+    use std::process::{Command, Stdio};
+    use std::sync::mpsc;
+    use std::time::Duration;
 
     struct NoopWindowSystem;
 
@@ -222,5 +256,145 @@ mod tests {
         let (state, autostart) = reply.get2::<&str, bool>();
         assert_eq!(state, Some("paused"));
         assert_eq!(autostart, Some(true));
+    }
+
+    #[test]
+    fn unknown_member_is_rendered_as_a_dbus_unknown_method_error() {
+        let mut call = Message::new_method_call(SERVICE_NAME, OBJECT_PATH, INTERFACE, "Center")
+            .expect("valid method call");
+        call.set_serial(11);
+        let service = ApplicationService::new(NoopWindowSystem);
+
+        let reply = process_message(&service, &call);
+
+        assert_eq!(reply.msg_type(), MessageType::Error);
+        let mut reply = reply;
+        let error = reply
+            .as_result()
+            .expect_err("unknown member reply is an error");
+        assert_eq!(
+            error.name(),
+            Some("org.freedesktop.DBus.Error.UnknownMethod")
+        );
+    }
+
+    #[test]
+    fn serve_rejects_unknown_member_without_stopping_and_still_serves_status() {
+        let bus = PrivateBus::start();
+        let service = Arc::new(ApplicationService::new(NoopWindowSystem));
+        let serve_service = Arc::clone(&service);
+        let serve_bus = bus.address.clone();
+        let (done_tx, done_rx) = mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let connection =
+                FfiConnection::open_private(&serve_bus).expect("server connects to private bus");
+            connection
+                .register()
+                .expect("server registers on private bus");
+            assert_eq!(
+                connection
+                    .register_name(SERVICE_NAME, 4)
+                    .expect("request private bus name"),
+                RequestNameReply::PrimaryOwner
+            );
+            let result = serve(&connection, serve_service);
+            done_tx.send(result).expect("signal serve completion");
+        });
+
+        let client =
+            FfiConnection::open_private(&bus.address).expect("client connects to private bus");
+        client.register().expect("client registers on private bus");
+        wait_until_service_ready(&client);
+
+        let unknown = Message::call_with_args(SERVICE_NAME, OBJECT_PATH, INTERFACE, "Center", ());
+        let error = client
+            .send_with_reply_and_block(unknown, 2000)
+            .expect_err("unknown member must return a D-Bus error");
+        assert_eq!(
+            error.name(),
+            Some("org.freedesktop.DBus.Error.UnknownMethod")
+        );
+        assert!(
+            done_rx.try_recv().is_err(),
+            "unknown member must not terminate serve"
+        );
+
+        let status = Message::new_method_call(SERVICE_NAME, OBJECT_PATH, INTERFACE, "Status")
+            .expect("valid status call");
+        let status = client
+            .send_with_reply_and_block(status, 2000)
+            .expect("server remains healthy after unknown member");
+        let (state, autostart) = status.get2::<&str, bool>();
+        assert_eq!(state, Some("active"));
+        assert_eq!(autostart, Some(false));
+
+        let quit = Message::new_method_call(SERVICE_NAME, OBJECT_PATH, INTERFACE, "Quit")
+            .expect("valid quit call");
+        client
+            .send_with_reply_and_block(quit, 2000)
+            .expect("quit returns normally");
+        assert!(
+            done_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("serve exits after quit")
+                .is_ok()
+        );
+        server.join().expect("server thread exits cleanly");
+    }
+
+    fn wait_until_service_ready(client: &FfiConnection) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            let name_has_owner = Message::call_with_args(
+                "org.freedesktop.DBus",
+                "/org/freedesktop/DBus",
+                "org.freedesktop.DBus",
+                "NameHasOwner",
+                (SERVICE_NAME,),
+            );
+            let reply = client
+                .send_with_reply_and_block(name_has_owner, 1000)
+                .expect("query private bus name owner");
+            if reply.get1::<bool>() == Some(true) {
+                let status =
+                    Message::new_method_call(SERVICE_NAME, OBJECT_PATH, INTERFACE, "Status")
+                        .expect("valid readiness call");
+                if client.send_with_reply_and_block(status, 1000).is_ok() {
+                    return;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("control service did not become ready");
+    }
+
+    struct PrivateBus {
+        child: std::process::Child,
+        address: String,
+    }
+
+    impl PrivateBus {
+        fn start() -> Self {
+            let mut child = Command::new("dbus-daemon")
+                .args(["--session", "--nofork", "--print-address=1"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("start private dbus-daemon");
+            let address = BufReader::new(child.stdout.take().expect("dbus-daemon stdout"))
+                .lines()
+                .next()
+                .expect("dbus-daemon prints an address")
+                .expect("dbus-daemon address is UTF-8");
+            Self { child, address }
+        }
+    }
+
+    impl Drop for PrivateBus {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
     }
 }

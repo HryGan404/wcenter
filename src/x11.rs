@@ -335,19 +335,7 @@ impl WindowSystem for X11WindowSystem {
     }
 
     fn move_window_keep_size(&self, window: Window, target: Rect) -> Result<(), SystemError> {
-        let flags = move_resize_flags();
-        let event = ClientMessageEvent::new(
-            32,
-            window,
-            self.atoms.move_resize_window,
-            ClientMessageData::from([
-                flags,
-                target.x as u32,
-                target.y as u32,
-                target.width,
-                target.height,
-            ]),
-        );
+        let event = move_resize_event(window, self.atoms.move_resize_window, target);
         self.connection
             .send_event(
                 false,
@@ -517,8 +505,17 @@ fn decode_property_u32(
     reply: &x11rb::protocol::xproto::GetPropertyReply,
     expected_type: Atom,
 ) -> Result<Vec<u32>, X11Error> {
+    let any_type = AtomEnum::ANY.into();
+    let accepted_type = if expected_type == any_type {
+        [AtomEnum::WINDOW, AtomEnum::ATOM, AtomEnum::CARDINAL]
+            .into_iter()
+            .map(Atom::from)
+            .any(|accepted| accepted == reply.type_)
+    } else {
+        reply.type_ == expected_type
+    };
     if reply.bytes_after != 0
-        || reply.type_ != expected_type
+        || !accepted_type
         || reply.format != 32
         || reply.value_len != (reply.value.len() / 4) as u32
         || reply.value.len() % 4 != 0
@@ -609,9 +606,25 @@ fn net_work_area(values: &[u32], desktop: u32) -> Result<Rect, String> {
 }
 
 fn move_resize_flags() -> u32 {
-    // x, y, width and height all use outer-frame semantics (bits 8-11).
-    // Source indication 2 identifies a direct user action (bits 12-13).
-    (0b1111u32 << 8) | (2u32 << 12)
+    // Bits 8-11 request x, y, width and height. StaticGravity makes x/y
+    // refer to the outer frame, matching the centering target coordinates.
+    let gravity: u32 = x11rb::protocol::xproto::Gravity::STATIC.into();
+    (0b1111u32 << 8) | gravity
+}
+
+fn move_resize_event(window: Window, atom: Atom, target: Rect) -> ClientMessageEvent {
+    ClientMessageEvent::new(
+        32,
+        window,
+        atom,
+        ClientMessageData::from([
+            move_resize_flags(),
+            target.x as u32,
+            target.y as u32,
+            target.width,
+            target.height,
+        ]),
+    )
 }
 
 fn trigger_modifier_masks() -> std::collections::HashSet<u16> {
@@ -721,6 +734,46 @@ mod tests {
                     .is_empty()
             );
         }
+    }
+
+    #[test]
+    fn any_type_u32_properties_accept_ewmh_window_atom_and_cardinal_types() {
+        let values = 0x89ab_cdef_u32.to_ne_bytes();
+        for property_type in [AtomEnum::WINDOW, AtomEnum::ATOM, AtomEnum::CARDINAL] {
+            let reply = property_reply(property_type.into(), 32, 0, 1, values.to_vec());
+            assert_eq!(
+                decode_property_u32(&reply, AtomEnum::ANY.into()).expect("valid property decodes"),
+                vec![0x89ab_cdef]
+            );
+        }
+    }
+
+    #[test]
+    fn any_type_u32_properties_reject_invalid_format_and_truncation() {
+        let any = AtomEnum::ANY.into();
+        let replies = [
+            property_reply(AtomEnum::WINDOW.into(), 8, 0, 4, vec![0; 4]),
+            property_reply(AtomEnum::ATOM.into(), 32, 1, 4, vec![0; 16]),
+            property_reply(AtomEnum::CARDINAL.into(), 32, 0, 2, vec![0; 4]),
+            property_reply(AtomEnum::CARDINAL.into(), 32, 0, 1, vec![0; 3]),
+        ];
+        for reply in replies {
+            assert!(
+                decode_property_u32(&reply, any)
+                    .expect("invalid property is unavailable")
+                    .is_empty()
+            );
+        }
+    }
+
+    #[test]
+    fn any_type_u32_properties_reject_unexpected_32_bit_types() {
+        let reply = property_reply(AtomEnum::STRING.into(), 32, 0, 1, vec![0; 4]);
+        assert!(
+            decode_property_u32(&reply, AtomEnum::ANY.into())
+                .expect("unexpected property type is unavailable")
+                .is_empty()
+        );
     }
 
     #[test]
@@ -908,6 +961,91 @@ mod tests {
         drop(system);
     }
 
+    #[test]
+    #[ignore = "requires an isolated Xvfb display through WCENTER_TEST_DISPLAY"]
+    fn isolated_x11_snapshot_reads_window_atom_and_cardinal_properties() {
+        let display = std::env::var("WCENTER_TEST_DISPLAY")
+            .expect("set WCENTER_TEST_DISPLAY to an isolated Xvfb display");
+        let (connection, screen_number) =
+            x11rb::connect(Some(&display)).expect("connect to isolated Xvfb");
+        let root = connection.setup().roots[screen_number].root;
+        let atoms = Atoms::intern(&connection).expect("intern EWMH atoms");
+        let supported = intern(&connection, "_NET_SUPPORTED").expect("intern supported");
+        connection
+            .change_property32(
+                x11rb::protocol::xproto::PropMode::REPLACE,
+                root,
+                supported,
+                AtomEnum::ATOM,
+                &[
+                    atoms.active_window,
+                    atoms.workarea,
+                    atoms.move_resize_window,
+                ],
+            )
+            .expect("set supported atoms")
+            .check()
+            .expect("supported atoms accepted");
+
+        let window = make_window(&connection, root);
+        let foreign_window = make_window(&connection, root);
+        set_property32(
+            &connection,
+            root,
+            atoms.active_window,
+            AtomEnum::WINDOW.into(),
+            &[window],
+        );
+        let active = read_property(&connection, root, atoms.active_window);
+        assert_eq!(active, vec![window]);
+
+        set_property32(
+            &connection,
+            window,
+            atoms.window_type,
+            AtomEnum::ATOM.into(),
+            &[atoms.normal],
+        );
+        let window_types = read_property(&connection, window, atoms.window_type);
+        assert_eq!(window_types, vec![atoms.normal]);
+        assert!(!window_types.contains(&foreign_window));
+
+        set_property32(
+            &connection,
+            window,
+            atoms.net_frame_extents,
+            AtomEnum::CARDINAL.into(),
+            &[11, 13, 17, 19],
+        );
+        let extents = read_property(&connection, window, atoms.net_frame_extents);
+        assert_eq!(extents, vec![11, 13, 17, 19]);
+
+        for property in [atoms.window_type, atoms.net_frame_extents] {
+            let reply = connection
+                .get_property(false, foreign_window, property, AtomEnum::ANY, 0, u32::MAX)
+                .expect("read property")
+                .reply()
+                .expect("property reply");
+            assert!(
+                decode_property_u32(&reply, AtomEnum::ANY.into())
+                    .expect("unset property is unavailable")
+                    .is_empty(),
+                "a property set on another window must not appear on this window"
+            );
+        }
+
+        connection
+            .destroy_window(foreign_window)
+            .expect("destroy foreign window")
+            .check()
+            .expect("foreign window destroyed");
+        connection
+            .destroy_window(window)
+            .expect("destroy test window")
+            .check()
+            .expect("test window destroyed");
+    }
+
     fn property_reply(
         type_: Atom,
         format: u8,
@@ -927,12 +1065,28 @@ mod tests {
     }
 
     fn set_cardinal(connection: &RustConnection, window: Window, property: Atom, values: &[u32]) {
+        set_property32(
+            connection,
+            window,
+            property,
+            AtomEnum::CARDINAL.into(),
+            values,
+        );
+    }
+
+    fn set_property32(
+        connection: &RustConnection,
+        window: Window,
+        property: Atom,
+        type_: Atom,
+        values: &[u32],
+    ) {
         connection
             .change_property32(
                 x11rb::protocol::xproto::PropMode::REPLACE,
                 window,
                 property,
-                AtomEnum::CARDINAL,
+                type_,
                 values,
             )
             .expect("set property")
@@ -973,7 +1127,29 @@ mod tests {
 
     #[test]
     fn move_request_preserves_the_existing_window_size() {
-        assert_eq!(move_resize_flags(), 0x2f00);
+        assert_eq!(move_resize_flags(), 0x0f0a);
+    }
+
+    #[test]
+    fn move_request_uses_static_gravity_with_outer_frame_coordinates() {
+        let event = move_resize_event(
+            0x1234_5678,
+            0x9abc_def0,
+            Rect {
+                x: -73,
+                y: 41,
+                width: 640,
+                height: 480,
+            },
+        );
+
+        assert_eq!(event.format, 32);
+        assert_eq!(event.window, 0x1234_5678);
+        assert_eq!(event.type_, 0x9abc_def0);
+        assert_eq!(
+            event.data.as_data32(),
+            [0x0f0a, (-73_i32) as u32, 41, 640, 480,]
+        );
     }
 
     #[test]
