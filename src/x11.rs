@@ -61,6 +61,10 @@ impl From<X11Error> for SystemError {
     }
 }
 
+pub fn log_trigger_processing_error(error: &X11Error, sink: &crate::logging::DiagnosticSink) {
+    sink(&format!("trigger processing failed: {error}"));
+}
+
 pub struct X11WindowSystem {
     connection: RustConnection,
     root: Window,
@@ -170,21 +174,23 @@ impl X11WindowSystem {
         let _ = self.connection.flush();
     }
 
-    pub fn is_trigger_key_press(&self, event: &Event) -> bool {
+    pub fn trigger_key_press(&self, event: &Event) -> Result<bool, X11Error> {
         let Event::KeyPress(event) = event else {
-            return false;
+            return Ok(false);
         };
         let masks = trigger_modifier_masks();
         let state = u16::from(event.state);
         let trigger = event.detail == self.trigger_keycode && masks.contains(&state);
         if trigger {
-            // #7 owns the isolated ReplayKeyboard experiment. Until accepted,
-            // release this passive grab without replaying the key.
-            let _ = self
-                .connection
-                .allow_events(x11rb::protocol::xproto::Allow::ASYNC_KEYBOARD, event.time);
+            // ADR-0003 keeps replay disabled: an independent two-process probe
+            // observed no forwarded Trigger and a stuck modifier sequence.
+            self.connection
+                .allow_events(x11rb::protocol::xproto::Allow::ASYNC_KEYBOARD, event.time)
+                .map_err(X11Error::from)?
+                .check()
+                .map_err(X11Error::from)?;
         }
-        trigger
+        Ok(trigger)
     }
 
     pub fn connection(&self) -> &RustConnection {

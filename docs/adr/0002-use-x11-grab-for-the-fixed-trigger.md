@@ -10,4 +10,4 @@ The MVP has one fixed Trigger, `Ctrl+Alt+C`, and must work without registering a
 
 ## Consequences
 
-The public MVP contract does not promise that the focused application also receives `Ctrl+Alt+C`. `XAllowEvents(ReplayKeyboard)` may be enabled only after an isolated experiment proves exactly one application key event and exactly one centering action without feedback loops. If that experiment fails, the grab remains non-replaying. The application never queries or guesses which process owns a conflicting grab.
+The public MVP contract does not promise that the focused application also receives `Ctrl+Alt+C`. The isolated two-process experiment failed to prove exact forwarding, so ADR-0003 keeps the grab non-replaying with `XAllowEvents(AsyncKeyboard)`. A future replay change requires the same exact-once proof and a new decision record. The application never queries or guesses which process owns a conflicting grab.
