@@ -1,0 +1,433 @@
+//! The single application-service seam used by every adapter.
+
+use std::sync::{Mutex, MutexGuard};
+
+use crate::system::{SystemError, WindowSystem};
+
+/// The fixed public trigger. It is deliberately not configurable.
+pub const TRIGGER_LABEL: &str = "Ctrl+Alt+C";
+
+/// User-visible state reported by `wcenter status`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RunState {
+    Active,
+    Paused,
+}
+
+/// The service-facing description of one Trigger action.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TriggerOutcome {
+    pub window: u32,
+    pub original: Rect,
+    pub target: Rect,
+}
+
+/// A position and size in the coordinate space named by the containing type.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Point {
+    pub x: i32,
+    pub y: i32,
+}
+
+/// A rectangle. A Window's outer frame and client geometry use this shape.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Rect {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl Rect {
+    pub fn intersects(self, other: Self) -> bool {
+        i64::from(self.x) < i64::from(other.x) + i64::from(other.width)
+            && i64::from(other.x) < i64::from(self.x) + i64::from(self.width)
+            && i64::from(self.y) < i64::from(other.y) + i64::from(other.height)
+            && i64::from(other.y) < i64::from(self.y) + i64::from(self.height)
+    }
+
+    pub fn center(self) -> Point {
+        Point {
+            x: self.x + (self.width as i32 / 2),
+            y: self.y + (self.height as i32 / 2),
+        }
+    }
+}
+
+/// Errors returned by a service request.
+#[derive(Debug, thiserror::Error)]
+pub enum ServiceError {
+    #[error("window system operation failed: {0}")]
+    WindowSystem(#[from] SystemError),
+    #[error("the window system reported no active window")]
+    NoActiveWindow,
+}
+
+/// A request accepted by the service. Control adapters map directly onto these.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Request {
+    Pause,
+    Resume,
+    Status,
+    Trigger,
+    Quit,
+}
+
+/// Observable result for a control request.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Response {
+    Paused,
+    Resumed,
+    Status { state: RunState, autostart: bool },
+    Centered(Option<TriggerOutcome>),
+    Quit,
+}
+
+/// The service is the only owner of active/paused state and Trigger policy.
+pub struct ApplicationService<W> {
+    window_system: W,
+    state: Mutex<RunState>,
+}
+
+impl<W> ApplicationService<W>
+where
+    W: WindowSystem,
+{
+    pub fn new(window_system: W) -> Self {
+        Self {
+            window_system,
+            state: Mutex::new(RunState::Active),
+        }
+    }
+
+    pub fn state(&self) -> RunState {
+        *state_lock(&self.state)
+    }
+
+    pub fn window_system(&self) -> &W {
+        &self.window_system
+    }
+
+    pub fn status(&self) -> Response {
+        Response::Status {
+            state: self.state(),
+            autostart: false,
+        }
+    }
+
+    pub fn pause(&self) -> Response {
+        *state_lock(&self.state) = RunState::Paused;
+        Response::Paused
+    }
+
+    pub fn resume(&self) -> Response {
+        *state_lock(&self.state) = RunState::Active;
+        Response::Resumed
+    }
+
+    /// Handles exactly one Trigger event. The active-window snapshot is taken
+    /// here, on every press, and never during service construction.
+    pub fn trigger(&self) -> Result<Response, ServiceError> {
+        if self.state() == RunState::Paused {
+            return Ok(Response::Centered(None));
+        }
+
+        let snapshot = self.window_system.snapshot_active_window()?;
+        let Some(snapshot) = snapshot else {
+            return Ok(Response::Centered(None));
+        };
+        if !snapshot.eligible {
+            return Ok(Response::Centered(None));
+        }
+        let work_area = self
+            .window_system
+            .work_area_containing(snapshot.geometry)
+            .unwrap_or_else(|| self.window_system.current_work_area());
+        let target = center(work_area, snapshot.geometry);
+        self.window_system
+            .move_window_keep_size(snapshot.window, target)?;
+        Ok(Response::Centered(Some(TriggerOutcome {
+            window: snapshot.window,
+            original: snapshot.geometry,
+            target,
+        })))
+    }
+
+    pub fn request(&self, request: Request) -> Result<Response, ServiceError> {
+        match request {
+            Request::Pause => Ok(self.pause()),
+            Request::Resume => Ok(self.resume()),
+            Request::Status => Ok(self.status()),
+            Request::Trigger => self.trigger(),
+            Request::Quit => Ok(Response::Quit),
+        }
+    }
+}
+
+fn state_lock(state: &Mutex<RunState>) -> MutexGuard<'_, RunState> {
+    state.lock().expect("application state mutex poisoned")
+}
+
+/// Center an outer frame in a work area using integer floor division.
+pub fn center(work_area: Rect, outer: Rect) -> Rect {
+    let target_x = work_area.x + floor_half((work_area.width as i64) - i64::from(outer.width));
+    let target_y = work_area.y + floor_half((work_area.height as i64) - i64::from(outer.height));
+    Rect {
+        x: target_x,
+        y: target_y,
+        width: outer.width,
+        height: outer.height,
+    }
+}
+
+fn floor_half(value: i64) -> i32 {
+    value
+        .div_euclid(2)
+        .try_into()
+        .expect("centering coordinate exceeds i32 range")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::system::{ActiveWindow, SystemError};
+    use std::cell::RefCell;
+
+    struct FakeWindowSystem {
+        snapshot: Option<ActiveWindow>,
+        work_area: Option<Rect>,
+        snapshots: RefCell<u32>,
+        moves: RefCell<Vec<(u32, Rect)>>,
+    }
+
+    impl FakeWindowSystem {
+        fn new(snapshot: ActiveWindow) -> Self {
+            Self {
+                snapshot: Some(snapshot),
+                work_area: None,
+                snapshots: RefCell::new(0),
+                moves: RefCell::new(Vec::new()),
+            }
+        }
+    }
+
+    impl WindowSystem for FakeWindowSystem {
+        fn snapshot_active_window(&self) -> Result<Option<ActiveWindow>, SystemError> {
+            *self.snapshots.borrow_mut() += 1;
+            Ok(self.snapshot)
+        }
+
+        fn current_work_area(&self) -> Rect {
+            self.work_area.unwrap_or(Rect {
+                x: 0,
+                y: 0,
+                width: 100,
+                height: 100,
+            })
+        }
+
+        fn move_window_keep_size(&self, window: u32, target: Rect) -> Result<(), SystemError> {
+            self.moves.borrow_mut().push((window, target));
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn trigger_centers_the_snapshot_window_without_resizing_it() {
+        let fake = FakeWindowSystem {
+            snapshot: Some(ActiveWindow {
+                window: 42,
+                eligible: true,
+                geometry: Rect {
+                    x: 10,
+                    y: 20,
+                    width: 100,
+                    height: 50,
+                },
+            }),
+            work_area: Some(Rect {
+                x: 0,
+                y: 0,
+                width: 100,
+                height: 100,
+            }),
+            snapshots: RefCell::new(0),
+            moves: RefCell::new(Vec::new()),
+        };
+        let service = ApplicationService::new(fake);
+
+        let response = service.trigger().expect("trigger succeeds");
+
+        assert_eq!(
+            response,
+            Response::Centered(Some(TriggerOutcome {
+                window: 42,
+                original: Rect {
+                    x: 10,
+                    y: 20,
+                    width: 100,
+                    height: 50,
+                },
+                target: Rect {
+                    x: 0,
+                    y: 25,
+                    width: 100,
+                    height: 50,
+                },
+            }))
+        );
+        assert_eq!(*service.window_system.snapshots.borrow(), 1);
+        assert_eq!(
+            *service.window_system.moves.borrow(),
+            vec![(
+                42,
+                Rect {
+                    x: 0,
+                    y: 25,
+                    width: 100,
+                    height: 50,
+                }
+            )]
+        );
+    }
+
+    #[test]
+    fn every_active_trigger_takes_a_fresh_active_window_snapshot() {
+        let fake = FakeWindowSystem::new(ActiveWindow {
+            window: 42,
+            eligible: true,
+            geometry: Rect {
+                x: 10,
+                y: 20,
+                width: 100,
+                height: 50,
+            },
+        });
+        let service = ApplicationService::new(fake);
+
+        service.trigger().expect("first trigger succeeds");
+        service.trigger().expect("second trigger succeeds");
+
+        assert_eq!(*service.window_system.snapshots.borrow(), 2);
+        assert_eq!(
+            *service.window_system.moves.borrow(),
+            vec![
+                (
+                    42,
+                    Rect {
+                        x: 0,
+                        y: 25,
+                        width: 100,
+                        height: 50,
+                    }
+                ),
+                (
+                    42,
+                    Rect {
+                        x: 0,
+                        y: 25,
+                        width: 100,
+                        height: 50,
+                    }
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn paused_trigger_does_not_take_a_snapshot_or_move_a_window() {
+        let fake = FakeWindowSystem::new(ActiveWindow {
+            window: 42,
+            eligible: true,
+            geometry: Rect {
+                x: 10,
+                y: 20,
+                width: 100,
+                height: 50,
+            },
+        });
+        let service = ApplicationService::new(fake);
+        assert_eq!(service.pause(), Response::Paused);
+
+        assert_eq!(
+            service.trigger().expect("paused trigger is ignored"),
+            Response::Centered(None)
+        );
+        assert_eq!(*service.window_system.snapshots.borrow(), 0);
+        assert!(service.window_system.moves.borrow().is_empty());
+    }
+
+    #[test]
+    fn ineligible_window_is_skipped_without_moving() {
+        let fake = FakeWindowSystem::new(ActiveWindow {
+            window: 42,
+            eligible: false,
+            geometry: Rect {
+                x: 10,
+                y: 20,
+                width: 100,
+                height: 50,
+            },
+        });
+        let service = ApplicationService::new(fake);
+
+        assert_eq!(
+            service.trigger().expect("ineligible trigger is ignored"),
+            Response::Centered(None)
+        );
+        assert_eq!(*service.window_system.snapshots.borrow(), 1);
+        assert!(service.window_system.moves.borrow().is_empty());
+    }
+
+    #[test]
+    fn centering_uses_integer_floor_and_allows_negative_coordinates() {
+        assert_eq!(
+            center(
+                Rect {
+                    x: -100,
+                    y: -100,
+                    width: 101,
+                    height: 101,
+                },
+                Rect {
+                    x: 0,
+                    y: 0,
+                    width: 100,
+                    height: 100,
+                },
+            ),
+            Rect {
+                x: -100,
+                y: -100,
+                width: 100,
+                height: 100,
+            }
+        );
+    }
+
+    #[test]
+    fn centering_oversized_window_allows_equal_overflow() {
+        assert_eq!(
+            center(
+                Rect {
+                    x: 0,
+                    y: 0,
+                    width: 101,
+                    height: 100,
+                },
+                Rect {
+                    x: 0,
+                    y: 0,
+                    width: 200,
+                    height: 300,
+                },
+            ),
+            Rect {
+                x: -50,
+                y: -100,
+                width: 200,
+                height: 300,
+            }
+        );
+    }
+}

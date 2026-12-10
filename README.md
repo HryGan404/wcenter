@@ -2,7 +2,7 @@
 
 `wcenter` 是一个面向 X11 的轻量桌面工具：按一次 `Ctrl+Alt+C`，将当前活动窗口移动到其**工作区**中心，并保持窗口原有尺寸。
 
-> 当前状态：MVP 规格和关键架构决策已确认，源码实现尚未开始；仓库中暂时没有可用的 Cargo 项目。
+> 当前状态：固定 Trigger 居中路径已实现。单实例控制、CLI、X11/EWMH 居中与启动失败语义可用；托盘、Autostart 和完整日志轮转仍由后续票据实现。
 
 ## MVP 功能
 
@@ -14,6 +14,8 @@
 - 支持桌面会话级自启，默认关闭。
 - 提供暂停、恢复、状态、退出和自启控制的命令行入口。
 - 日志写入 `${XDG_STATE_HOME:-~/.local/state}/wcenter/wcenter.log`。
+
+当前实现边界：固定 Trigger、单实例、Pause/Resume/Status/Quit、X11/EWMH 居中与必需能力启动门控已完成；StatusNotifier 托盘、Autostart 文件和完整日志轮转尚未实现。
 
 ## 首版范围
 
@@ -46,8 +48,6 @@ sudo apt install build-essential pkg-config libx11-dev libgtk-3-dev libayatana-a
 运行时还需要 GTK 3 和 Ayatana AppIndicator 的共享库；Ubuntu GNOME 桌面安装通常已提供它们。
 
 ## 构建与运行
-
-以下命令适用于实现完成后的源码工程；当前仓库尚未提供这些源码。
 
 ```bash
 cargo build --release
@@ -109,7 +109,7 @@ autostart: off
 - 开发时会对 `ReplayKeyboard` 做隔离实验。只有确认应用恰好收到一次按键且窗口只居中一次，该能力才可作为不改变公开契约的增强；否则保留当前独占式行为。
 - 没有 frame extents 时，使用客户端绝对几何计算中心；GNOME 合成器绘制的阴影不纳入验收。
 - 单一逻辑屏幕是可靠验收范围。独立多显示器会按窗口与工作区的交集选择目标，但不能保证 GNOME 特定布局完全正确。
-- `_GTK_WORKAREAS` 的数据格式和当前 GNOME 会话行为仍需在实现前通过探针确认；无法使用时回退到当前桌面的 `_NET_WORKAREA`。
+- `_GTK_WORKAREAS_D<n>` 的已验证格式是 `CARDINAL[4] = x,y,w,h`；缺失或格式无效时回退到当前桌面的 `_NET_WORKAREA`。
 - 托盘宿主在运行中消失时不会动态恢复；重新启动进程时才会再次尝试注册。
 
 详细行为、几何算法和验收标准见 [MVP 规格](docs/specs/mvp.md)。
