@@ -31,7 +31,6 @@ pub enum Ownership {
 
 /// Must be called before X11 grab or any other initialization.
 pub fn acquire_singleton_name() -> Result<Ownership, ControlError> {
-    let _connection = Connection::new_session()?;
     let ffidisp = FfiConnection::new_session()?;
     let request = Message::call_with_args(
         "org.freedesktop.DBus",
@@ -170,11 +169,17 @@ pub fn serve<W: WindowSystem>(
 
 pub fn call_control(member: &str) -> Result<Message, ControlError> {
     let connection = Connection::new_session()?;
-    let message = Message::new_method_call(SERVICE_NAME, OBJECT_PATH, INTERFACE, member)
-        .map_err(|error| ControlError::Dbus(dbus::Error::new_failed(&error)))?;
+    let message = control_request_message(member)?;
     connection
         .send_with_reply_and_block(message, std::time::Duration::from_secs(5))
         .map_err(Into::into)
+}
+
+fn control_request_message(member: &str) -> Result<Message, ControlError> {
+    let mut message = Message::new_method_call(SERVICE_NAME, OBJECT_PATH, INTERFACE, member)
+        .map_err(|error| ControlError::Dbus(dbus::Error::new_failed(&error)))?;
+    message.set_auto_start(false);
+    Ok(message)
 }
 
 #[cfg(test)]
@@ -247,6 +252,13 @@ mod tests {
     fn status_state_is_rendered_with_the_fixed_public_vocabulary() {
         assert_eq!(run_state_label(RunState::Active), "active");
         assert_eq!(run_state_label(RunState::Paused), "paused");
+    }
+
+    #[test]
+    fn control_calls_never_allow_the_bus_to_start_an_instance() {
+        let message = control_request_message("Status").expect("valid control request");
+
+        assert!(!message.get_auto_start());
     }
 
     #[test]
