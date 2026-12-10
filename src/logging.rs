@@ -4,6 +4,9 @@
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::PathBuf;
+use std::sync::Arc;
+
+pub type DiagnosticSink = Arc<dyn Fn(&str) + Send + Sync>;
 
 pub fn log_path() -> PathBuf {
     let state = std::env::var_os("XDG_STATE_HOME")
