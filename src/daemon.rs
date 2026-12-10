@@ -141,19 +141,35 @@ fn process_trigger_event<W: WindowSystem>(
         return;
     }
     match service.request(Request::Trigger) {
-        Ok(Response::Centered(Some(outcome))) => sink(&format!(
-            "trigger window={} original=({}, {}, {}, {}) target=({}, {}, {}, {})",
-            outcome.window,
-            outcome.original.x,
-            outcome.original.y,
-            outcome.original.width,
-            outcome.original.height,
-            outcome.target.x,
-            outcome.target.y,
-            outcome.target.width,
-            outcome.target.height,
-        )),
-        Ok(_) => sink("trigger skipped"),
+        Ok(Response::Centered(Some(outcome))) => {
+            sink(&format!(
+                "trigger window={} original=({}, {}, {}, {}) target=({}, {}, {}, {})",
+                outcome.window,
+                outcome.original.x,
+                outcome.original.y,
+                outcome.original.width,
+                outcome.original.height,
+                outcome.target.x,
+                outcome.target.y,
+                outcome.target.width,
+                outcome.target.height,
+            ));
+            sink(&format!(
+                "trigger work_area={} rect=({}, {}, {}, {}) source={:?} source_fallback={:?} selection_fallback={:?}",
+                outcome.work_area.candidate.index,
+                outcome.work_area.candidate.rect.x,
+                outcome.work_area.candidate.rect.y,
+                outcome.work_area.candidate.rect.width,
+                outcome.work_area.candidate.rect.height,
+                outcome.work_area_source,
+                outcome.work_area_source_fallback,
+                outcome.work_area.fallback,
+            ));
+        }
+        Ok(Response::Skipped(reason)) => {
+            sink(&format!("trigger skipped: {}", reason.diagnostic()));
+        }
+        Ok(_) => {}
         Err(error) => sink(&format!("trigger failed: {error}")),
     }
 }
@@ -162,7 +178,10 @@ fn process_trigger_event<W: WindowSystem>(
 mod tests {
     use super::*;
     use crate::application::Rect;
-    use crate::system::{ActiveWindow, MoveTarget, SystemError, WindowSystem};
+    use crate::system::{
+        ActiveWindow, MoveTarget, SystemError, WindowSystem, WorkAreaCandidate, WorkAreaSnapshot,
+        WorkAreaSource,
+    };
 
     struct NoopWindowSystem;
 
@@ -171,12 +190,20 @@ mod tests {
             Ok(None)
         }
 
-        fn current_work_area(&self) -> Result<Rect, SystemError> {
-            Ok(Rect {
-                x: 0,
-                y: 0,
-                width: 1,
-                height: 1,
+        fn work_areas(&self) -> Result<WorkAreaSnapshot, SystemError> {
+            Ok(WorkAreaSnapshot {
+                candidates: vec![WorkAreaCandidate {
+                    index: 0,
+                    rect: Rect {
+                        x: 0,
+                        y: 0,
+                        width: 1,
+                        height: 1,
+                    },
+                }],
+                primary_index: None,
+                source: WorkAreaSource::NetCurrentDesktop,
+                source_fallback: None,
             })
         }
 
