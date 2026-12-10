@@ -2367,7 +2367,13 @@ mod tests {
             trigger_keycode: 0,
             grabbed_keys: Mutex::new(Vec::new()),
         };
-        let service = crate::application::ApplicationService::new(system);
+        let service = crate::application::ApplicationService::new(
+            system,
+            crate::autostart::XdgAutostart::from_parts(
+                std::env::temp_dir().join("wcenter-x11-test-autostart.desktop"),
+                std::env::current_exe().expect("current test executable"),
+            ),
+        );
         let response = service.trigger().expect("oversized Trigger succeeds");
         let crate::application::Response::Centered(Some(outcome)) = response else {
             panic!("oversized eligible window must produce a Centered response");

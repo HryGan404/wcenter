@@ -2,6 +2,7 @@
 
 use std::sync::{Mutex, MutexGuard};
 
+use crate::autostart::{Autostart, AutostartError};
 use crate::system::{
     Eligibility, MoveTarget, SkipReason as WindowSkipReason, SystemError, WindowSystem,
     WorkAreaCandidate, WorkAreaSnapshot,
@@ -89,6 +90,8 @@ impl TriggerSkip {
 pub enum ServiceError {
     #[error("window system operation failed: {0}")]
     WindowSystem(#[from] SystemError),
+    #[error("autostart operation failed: {0}")]
+    Autostart(#[from] AutostartError),
     #[error("the window system reported no active window")]
     NoActiveWindow,
     #[error("the window system reported no Work area candidates")]
@@ -101,8 +104,16 @@ pub enum Request {
     Pause,
     Resume,
     Status,
+    Autostart(AutostartRequest),
     Trigger,
     Quit,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AutostartRequest {
+    On,
+    Off,
+    Status,
 }
 
 /// Observable result for a control request.
@@ -111,6 +122,7 @@ pub enum Response {
     Paused,
     Resumed,
     Status { state: RunState, autostart: bool },
+    Autostart(bool),
     Centered(Option<TriggerOutcome>),
     Skipped(TriggerSkip),
     Quit,
@@ -141,6 +153,7 @@ pub struct WorkAreaSelection {
 /// The service is the only owner of active/paused state and Trigger policy.
 pub struct ApplicationService<W> {
     window_system: W,
+    autostart: Box<dyn Autostart + Send + Sync>,
     state: Mutex<RunState>,
 }
 
@@ -148,9 +161,13 @@ impl<W> ApplicationService<W>
 where
     W: WindowSystem,
 {
-    pub fn new(window_system: W) -> Self {
+    pub fn new<A>(window_system: W, autostart: A) -> Self
+    where
+        A: Autostart + Send + Sync + 'static,
+    {
         Self {
             window_system,
+            autostart: Box::new(autostart),
             state: Mutex::new(RunState::Active),
         }
     }
@@ -163,11 +180,11 @@ where
         &self.window_system
     }
 
-    pub fn status(&self) -> Response {
-        Response::Status {
+    pub fn status(&self) -> Result<Response, ServiceError> {
+        Ok(Response::Status {
             state: self.state(),
-            autostart: false,
-        }
+            autostart: self.autostart.status()?,
+        })
     }
 
     pub fn pause(&self) -> Response {
@@ -178,6 +195,15 @@ where
     pub fn resume(&self) -> Response {
         *state_lock(&self.state) = RunState::Active;
         Response::Resumed
+    }
+
+    pub fn autostart(&self, request: AutostartRequest) -> Result<Response, ServiceError> {
+        match request {
+            AutostartRequest::On => self.autostart.enable()?,
+            AutostartRequest::Off => self.autostart.disable()?,
+            AutostartRequest::Status => {}
+        }
+        Ok(Response::Autostart(self.autostart.status()?))
     }
 
     /// Handles exactly one Trigger event. The active-window snapshot is taken
@@ -224,7 +250,8 @@ where
         match request {
             Request::Pause => Ok(self.pause()),
             Request::Resume => Ok(self.resume()),
-            Request::Status => Ok(self.status()),
+            Request::Status => self.status(),
+            Request::Autostart(request) => self.autostart(request),
             Request::Trigger => self.trigger(),
             Request::Quit => Ok(Response::Quit),
         }
@@ -311,8 +338,78 @@ fn floor_half(value: i64) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::autostart::{Autostart, AutostartError};
     use crate::system::{ActiveWindow, FrameExtents, MoveTarget, SystemError};
     use std::cell::RefCell;
+    use std::sync::Mutex;
+
+    struct FakeAutostart {
+        enabled: Mutex<bool>,
+        fail_enable: bool,
+        fail_disable: bool,
+    }
+
+    impl FakeAutostart {
+        fn disabled() -> Self {
+            Self {
+                enabled: Mutex::new(false),
+                fail_enable: false,
+                fail_disable: false,
+            }
+        }
+
+        fn enabled() -> Self {
+            Self {
+                enabled: Mutex::new(true),
+                ..Self::disabled()
+            }
+        }
+
+        fn failing_enable() -> Self {
+            Self {
+                fail_enable: true,
+                ..Self::disabled()
+            }
+        }
+
+        fn failing_disable() -> Self {
+            Self {
+                enabled: Mutex::new(true),
+                fail_disable: true,
+                ..Self::disabled()
+            }
+        }
+    }
+
+    impl Autostart for FakeAutostart {
+        fn status(&self) -> Result<bool, AutostartError> {
+            Ok(*self.enabled.lock().expect("fake autostart mutex poisoned"))
+        }
+
+        fn enable(&self) -> Result<(), AutostartError> {
+            if self.fail_enable {
+                return Err(AutostartError::Io {
+                    operation: "write",
+                    path: "fake.desktop".into(),
+                    source: std::io::Error::other("write refused"),
+                });
+            }
+            *self.enabled.lock().expect("fake autostart mutex poisoned") = true;
+            Ok(())
+        }
+
+        fn disable(&self) -> Result<(), AutostartError> {
+            if self.fail_disable {
+                return Err(AutostartError::Io {
+                    operation: "remove",
+                    path: "fake.desktop".into(),
+                    source: std::io::Error::other("remove refused"),
+                });
+            }
+            *self.enabled.lock().expect("fake autostart mutex poisoned") = false;
+            Ok(())
+        }
+    }
 
     struct FakeWindowSystem {
         snapshot: Option<ActiveWindow>,
@@ -416,7 +513,7 @@ mod tests {
             snapshots: RefCell::new(0),
             moves: RefCell::new(Vec::new()),
         };
-        let service = ApplicationService::new(fake);
+        let service = ApplicationService::new(fake, FakeAutostart::disabled());
 
         let response = service.trigger().expect("trigger succeeds");
 
@@ -492,7 +589,7 @@ mod tests {
             },
             frame_extents: FrameExtents::default(),
         });
-        let service = ApplicationService::new(fake);
+        let service = ApplicationService::new(fake, FakeAutostart::disabled());
 
         service.trigger().expect("first trigger succeeds");
         service.trigger().expect("second trigger succeeds");
@@ -544,7 +641,7 @@ mod tests {
             },
             frame_extents: FrameExtents::default(),
         });
-        let service = ApplicationService::new(fake);
+        let service = ApplicationService::new(fake, FakeAutostart::disabled());
         assert_eq!(service.pause(), Response::Paused);
 
         assert_eq!(
@@ -574,7 +671,7 @@ mod tests {
             },
             frame_extents: FrameExtents::default(),
         });
-        let service = ApplicationService::new(fake);
+        let service = ApplicationService::new(fake, FakeAutostart::disabled());
 
         assert_eq!(service.pause(), Response::Paused);
         assert_eq!(service.pause(), Response::Paused);
@@ -611,7 +708,7 @@ mod tests {
             snapshots: RefCell::new(0),
             moves: RefCell::new(Vec::new()),
         };
-        let service = ApplicationService::new(fake);
+        let service = ApplicationService::new(fake, FakeAutostart::disabled());
 
         let error = service
             .trigger()
@@ -643,7 +740,7 @@ mod tests {
             },
             frame_extents: FrameExtents::default(),
         });
-        let service = ApplicationService::new(fake);
+        let service = ApplicationService::new(fake, FakeAutostart::disabled());
 
         assert_eq!(
             service.trigger().expect("ineligible trigger is ignored"),
@@ -777,7 +874,7 @@ mod tests {
             snapshots: RefCell::new(0),
             moves: RefCell::new(Vec::new()),
         };
-        let service = ApplicationService::new(fake);
+        let service = ApplicationService::new(fake, FakeAutostart::disabled());
 
         assert_eq!(
             service.trigger().expect("trigger succeeds"),
@@ -1014,7 +1111,7 @@ mod tests {
             }
         }
 
-        let service = ApplicationService::new(NoActive);
+        let service = ApplicationService::new(NoActive, FakeAutostart::disabled());
         service.pause();
         assert_eq!(
             service.trigger().expect("paused Trigger is skipped"),
@@ -1053,9 +1150,45 @@ mod tests {
             WindowSkipReason::MoveNotAllowed,
         ];
         for reason in reasons {
-            let service = ApplicationService::new(FakeWindowSystem::new(ActiveWindow {
+            let service = ApplicationService::new(
+                FakeWindowSystem::new(ActiveWindow {
+                    window: 42,
+                    eligibility: Eligibility::Ineligible(reason),
+                    client_geometry: Rect {
+                        x: 10,
+                        y: 20,
+                        width: 100,
+                        height: 50,
+                    },
+                    outer_geometry: Rect {
+                        x: 10,
+                        y: 20,
+                        width: 100,
+                        height: 50,
+                    },
+                    frame_extents: FrameExtents::default(),
+                }),
+                FakeAutostart::disabled(),
+            );
+            assert_eq!(
+                service.trigger().expect("ineligible Trigger is skipped"),
+                Response::Skipped(TriggerSkip::IneligibleWindow { window: 42, reason })
+            );
+            assert!(service.window_system.moves.borrow().is_empty());
+            assert!(
+                TriggerSkip::IneligibleWindow { window: 42, reason }
+                    .diagnostic()
+                    .contains(&format!("{reason:?}"))
+            );
+        }
+    }
+
+    #[test]
+    fn status_reads_autostart_from_the_effect_port() {
+        let service = ApplicationService::new(
+            FakeWindowSystem::new(ActiveWindow {
                 window: 42,
-                eligibility: Eligibility::Ineligible(reason),
+                eligibility: Eligibility::Eligible,
                 client_geometry: Rect {
                     x: 10,
                     y: 20,
@@ -1069,17 +1202,156 @@ mod tests {
                     height: 50,
                 },
                 frame_extents: FrameExtents::default(),
-            }));
-            assert_eq!(
-                service.trigger().expect("ineligible Trigger is skipped"),
-                Response::Skipped(TriggerSkip::IneligibleWindow { window: 42, reason })
-            );
-            assert!(service.window_system.moves.borrow().is_empty());
-            assert!(
-                TriggerSkip::IneligibleWindow { window: 42, reason }
-                    .diagnostic()
-                    .contains(&format!("{reason:?}"))
-            );
-        }
+            }),
+            FakeAutostart::enabled(),
+        );
+
+        assert_eq!(
+            service.status().expect("status succeeds"),
+            Response::Status {
+                state: RunState::Active,
+                autostart: true,
+            }
+        );
+    }
+
+    #[test]
+    fn autostart_requests_create_read_remove_and_preserve_failure_state() {
+        let service = ApplicationService::new(
+            FakeWindowSystem::new(ActiveWindow {
+                window: 42,
+                eligibility: Eligibility::Eligible,
+                client_geometry: Rect {
+                    x: 10,
+                    y: 20,
+                    width: 100,
+                    height: 50,
+                },
+                outer_geometry: Rect {
+                    x: 10,
+                    y: 20,
+                    width: 100,
+                    height: 50,
+                },
+                frame_extents: FrameExtents::default(),
+            }),
+            FakeAutostart::disabled(),
+        );
+
+        assert_eq!(
+            service
+                .request(Request::Autostart(AutostartRequest::On))
+                .expect("enable succeeds"),
+            Response::Autostart(true)
+        );
+        assert_eq!(
+            service
+                .request(Request::Autostart(AutostartRequest::Status))
+                .expect("status succeeds"),
+            Response::Autostart(true)
+        );
+        assert_eq!(
+            service
+                .request(Request::Autostart(AutostartRequest::Off))
+                .expect("disable succeeds"),
+            Response::Autostart(false)
+        );
+
+        let enabled = ApplicationService::new(
+            FakeWindowSystem::new(ActiveWindow {
+                window: 42,
+                eligibility: Eligibility::Eligible,
+                client_geometry: Rect {
+                    x: 10,
+                    y: 20,
+                    width: 100,
+                    height: 50,
+                },
+                outer_geometry: Rect {
+                    x: 10,
+                    y: 20,
+                    width: 100,
+                    height: 50,
+                },
+                frame_extents: FrameExtents::default(),
+            }),
+            FakeAutostart::failing_disable(),
+        );
+        assert!(matches!(
+            enabled.request(Request::Autostart(AutostartRequest::Off)),
+            Err(ServiceError::Autostart(_))
+        ));
+        assert_eq!(
+            enabled
+                .request(Request::Autostart(AutostartRequest::Status))
+                .expect("status after failed disable"),
+            Response::Autostart(true)
+        );
+
+        let disabled = ApplicationService::new(
+            FakeWindowSystem::new(ActiveWindow {
+                window: 42,
+                eligibility: Eligibility::Eligible,
+                client_geometry: Rect {
+                    x: 10,
+                    y: 20,
+                    width: 100,
+                    height: 50,
+                },
+                outer_geometry: Rect {
+                    x: 10,
+                    y: 20,
+                    width: 100,
+                    height: 50,
+                },
+                frame_extents: FrameExtents::default(),
+            }),
+            FakeAutostart::failing_enable(),
+        );
+        assert!(matches!(
+            disabled.request(Request::Autostart(AutostartRequest::On)),
+            Err(ServiceError::Autostart(_))
+        ));
+        assert_eq!(
+            disabled
+                .request(Request::Autostart(AutostartRequest::Status))
+                .expect("status after failed enable"),
+            Response::Autostart(false)
+        );
+    }
+
+    #[test]
+    fn quit_does_not_touch_autostart() {
+        let service = ApplicationService::new(
+            FakeWindowSystem::new(ActiveWindow {
+                window: 42,
+                eligibility: Eligibility::Eligible,
+                client_geometry: Rect {
+                    x: 10,
+                    y: 20,
+                    width: 100,
+                    height: 50,
+                },
+                outer_geometry: Rect {
+                    x: 10,
+                    y: 20,
+                    width: 100,
+                    height: 50,
+                },
+                frame_extents: FrameExtents::default(),
+            }),
+            FakeAutostart::enabled(),
+        );
+
+        assert_eq!(
+            service.request(Request::Quit).expect("quit succeeds"),
+            Response::Quit
+        );
+        assert_eq!(
+            service
+                .request(Request::Autostart(AutostartRequest::Status))
+                .expect("autostart remains readable"),
+            Response::Autostart(true)
+        );
     }
 }
