@@ -150,6 +150,19 @@ impl X11WindowSystem {
                 }
             }
         }
+        self.connection
+            .get_input_focus()?
+            .reply()
+            .map_err(|error| match error {
+                x11rb::errors::ReplyError::X11Error(details)
+                    if details.error_kind == x11rb::protocol::ErrorKind::Access =>
+                {
+                    X11Error::TriggerConflict
+                }
+                other => {
+                    X11Error::Operation(format!("X11 roundtrip after XGrabKey failed: {other}"))
+                }
+            })?;
         *self
             .grabbed_keys
             .lock()
@@ -593,8 +606,15 @@ mod tests {
                     GrabMode::ASYNC,
                     GrabMode::ASYNC,
                 )
-                .expect("first grab request");
+                .expect("first grab request")
+                .check()
+                .expect("first grab must be accepted");
         }
+        first
+            .get_input_focus()
+            .expect("first roundtrip request")
+            .reply()
+            .expect("first roundtrip must complete");
         let Ok((second, _)) = x11rb::connect(None) else {
             return;
         };
@@ -626,6 +646,9 @@ mod tests {
             let _ = cookie.check();
         }
         let _ = second.flush();
+        if let Ok(cookie) = second.get_input_focus() {
+            let _ = cookie.reply();
+        }
         assert!(matches!(
             error,
             x11rb::errors::ReplyError::X11Error(details)
