@@ -395,6 +395,36 @@ mod tests {
     }
 
     #[test]
+    fn pause_and_resume_are_idempotent_without_touching_the_window_system() {
+        let fake = FakeWindowSystem::new(ActiveWindow {
+            window: 42,
+            eligible: true,
+            client_geometry: Rect {
+                x: 10,
+                y: 20,
+                width: 100,
+                height: 50,
+            },
+            outer_geometry: Rect {
+                x: 10,
+                y: 20,
+                width: 100,
+                height: 50,
+            },
+        });
+        let service = ApplicationService::new(fake);
+
+        assert_eq!(service.pause(), Response::Paused);
+        assert_eq!(service.pause(), Response::Paused);
+        assert_eq!(service.state(), RunState::Paused);
+        assert_eq!(service.resume(), Response::Resumed);
+        assert_eq!(service.resume(), Response::Resumed);
+        assert_eq!(service.state(), RunState::Active);
+        assert_eq!(*service.window_system.snapshots.borrow(), 0);
+        assert!(service.window_system.moves.borrow().is_empty());
+    }
+
+    #[test]
     fn work_area_failure_is_propagated_without_moving_the_window() {
         let fake = FakeWindowSystem {
             snapshot: Some(ActiveWindow {
