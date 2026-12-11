@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=wcenter
+Comment=Center the current X11 window
+Exec=wcenter
+Terminal=false
+Categories=Utility;
+Keywords=window;center;X11;
+StartupNotify=false

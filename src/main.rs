@@ -35,6 +35,10 @@ fn run() -> Result<(), ExitCodeValue> {
         ExitCodeValue::InvalidArguments
     })?;
     match command {
+        Command::Version => {
+            println!("wcenter {}", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
         Command::Start => match daemon::start() {
             Ok(Startup::AlreadyRunning) => {
                 println!("wcenter is already running");

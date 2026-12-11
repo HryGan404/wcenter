@@ -486,13 +486,13 @@ fn ensure_bounded_files_at(
     remove_additional_archives_at(directory, current_name)?;
     let older_name = format!("{}.1", current_name.to_string_lossy());
     for name in [current_name, std::ffi::OsStr::new(&older_name)] {
-        if let Ok(file) = open_regular_append_at(directory, name, false)
-            && file.metadata()?.len() > LOG_LIMIT
-        {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "log file exceeds the size limit",
-            ));
+        if let Ok(file) = open_regular_append_at(directory, name, false) {
+            if file.metadata()?.len() > LOG_LIMIT {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "log file exceeds the size limit",
+                ));
+            }
         }
     }
     Ok(())

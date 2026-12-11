@@ -35,3 +35,21 @@ _Avoid_: Stop, disable, suspend
 **Autostart**:
 Starting wcenter automatically when the user's desktop session begins.
 _Avoid_: System service, boot startup
+
+**Release artifact**:
+A downloadable product file or verification manifest attached to a versioned
+GitHub Release. The first release contains one deb and `SHA256SUMS`; an AppImage
+is not yet a **Release artifact**.
+_Avoid_: Build output, download, binary
+
+**Compatibility level**:
+The declared amount of verification for a platform. Supported means Ubuntu 22.04
+x86_64 is the intended platform; package checks and isolated behavior tests
+provide evidence, and physical acceptance tests verify target-machine behavior.
+Best-effort means newer Ubuntu releases may work but are not claimed as verified.
+_Avoid_: Fully compatible, universal support, works everywhere
+
+**Candidate icon**:
+An unreviewed icon preview that is not a **Release artifact** and is not
+installed by a package.
+_Avoid_: Placeholder icon, final icon

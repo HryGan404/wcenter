@@ -1,41 +1,62 @@
-# Wcenter MVP 规格
+# Wcenter MVP specification
 
-状态：功能已在集成分支实现；隔离 Xvfb 与隔离 GNOME 42/Mutter X11 验收通过。物理 Ubuntu/Xorg、真实托盘宿主交互、登录会话 Autostart 和独立多显示器仍待目标机验证，因此本文件第 13 节的 MVP 完成定义尚未全部满足。
-目标环境：Ubuntu 22.04、GNOME 42、Xorg、EWMH/X11。  
-领域词汇：[GLOSSARY.md](../../GLOSSARY.md)。
+Status: The features are implemented on the integration branch, with automated
+tests, isolated Xvfb and GNOME 42/Mutter X11 acceptance, and physical
+Ubuntu/Xorg acceptance. Physical acceptance covered real tray-host interaction,
+login-session Autostart, and independent multi-display setups. The 0.1.0 deb
+builds and passes structural checks, but no GitHub Release has been published
+yet. All conditions in the MVP completion definition in Section 13 are
+satisfied.
 
-## 1. 产品目标
+Target environment: Ubuntu 22.04, GNOME 42, Xorg, EWMH/X11.
+Domain terms: [GLOSSARY.md](../../GLOSSARY.md).
 
-`wcenter` 是一个常驻桌面的 X11 小工具。用户按一次固定快捷键 `Ctrl+Alt+C` 后，当前窗口保持尺寸不变，并被移动到其目标**工作区**中心。
+## 1. Product goal
 
-首版优先验证窗口定位、快捷键和桌面驻留能力，不建设跨平台抽象、配置系统或发布流程。
+`wcenter` is a resident X11 desktop utility. After the user presses the fixed
+`Ctrl+Alt+C` shortcut once, the Current window keeps its size and moves to the
+center of its target **Work area**.
 
-## 2. 运行前提与启动
+The first version focuses on window positioning, the Trigger, and desktop
+residency. It does not build a cross-platform abstraction or a configuration
+system. Packaging and release automation are delivered separately under
+[ADR-0004](../adr/0004-use-a-jammy-baseline-for-linux-releases.md).
 
-### RUNTIME-01：平台检查
+## 2. Runtime prerequisites and startup
 
-进程必须连接到 X11 `DISPLAY`。Wayland 会话不在支持范围内。根窗口至少必须提供：
+### RUNTIME-01: Platform checks
+
+The process must connect to an X11 `DISPLAY`. Wayland sessions are not
+supported. The root window must provide at least:
 
 - `_NET_ACTIVE_WINDOW`
 - `_NET_WORKAREA`
 - `_NET_MOVERESIZE_WINDOW`
 
-缺少硬性 EWMH 能力、无法连接 X server、无法连接当前用户 D-Bus session bus，或快捷键注册失败时，启动失败、写标准错误和日志，并以退出码 `1` 结束。
+Startup fails, writes to standard error and the log, and exits with status `1`
+when a required EWMH capability is missing, the X server cannot be reached, the
+current user's D-Bus session bus cannot be reached, or the Trigger cannot be
+registered.
 
-`_GTK_WORKAREAS`、`_NET_FRAME_EXTENTS` 和 `_GTK_FRAME_EXTENTS` 是可选能力，存在时才使用。
+`_GTK_WORKAREAS`, `_NET_FRAME_EXTENTS`, and `_GTK_FRAME_EXTENTS` are optional
+capabilities and are used only when present.
 
-### RUNTIME-02：单实例
+### RUNTIME-02: Single instance
 
-核心实例通过当前用户 session bus 上的唯一服务名声明所有权。启动顺序为：
+The core instance claims ownership through a unique service name on the current
+user's session bus. Startup proceeds in this order:
 
-1. 检测预期服务名是否已由有效实例持有。
-2. 已持有时输出 `wcenter is already running`，退出码 `0`，不抓取按键、不写自启、不再初始化托盘。
-3. 未持有时取得服务名，再注册快捷键和初始化托盘。
-4. 后续初始化失败时释放服务名并结束进程。
+1. Check whether a valid instance already owns the expected service name.
+2. If it is owned, print `wcenter is already running`, exit with status `0`, and
+   do not grab keys, write Autostart, or initialize the tray.
+3. If it is not owned, acquire the service name, then register the Trigger and
+   initialize the tray.
+4. If later initialization fails, release the service name and end the process.
 
-不使用 PID 文件或额外 lock file。进程崩溃后由 D-Bus 自动释放名称。
+The implementation does not use a PID file or an additional lock file. D-Bus
+releases the name automatically after a process crash.
 
-建议稳定控制地址：
+Recommended stable control addresses:
 
 ```text
 bus:       org.wcenter.Wcenter
@@ -43,101 +64,162 @@ path:      /org/wcenter/Wcenter
 interface: org.wcenter.Control1
 ```
 
-控制接口只暴露暂停、恢复、查询状态、设置自启和退出。不得暴露居中动作，居中只能由固定快捷键触发。
+The control interface exposes only Pause, Resume, status queries, Autostart
+settings, and Quit. It must not expose a centering action; centering can be
+triggered only by the fixed Trigger.
 
-### RUNTIME-03：生命周期
+### RUNTIME-03: Lifecycle
 
-- 每次进程启动都处于启用状态；暂停状态不跨进程保留。
-- 暂停期间继续持有快捷键 grab，但不执行窗口动作。
-- `Quit` 释放快捷键 grab、注销 D-Bus 名称并结束进程。
-- 自启条目与进程生命周期独立；`Quit` 不改变是否自启。
-- 普通操作失败不弹通知，只写日志；CLI 操作仍通过文本和退出码报告结果。
+- Every process starts in the active state; Pause does not survive across
+  processes.
+- While paused, the process keeps the shortcut grab but performs no window
+  actions.
+- `Quit` releases the shortcut grab, unregisters the D-Bus name, and ends the
+  process.
+- The Autostart entry is independent of the process lifecycle; `Quit` does not
+  change whether Autostart is enabled.
+- Ordinary operation failures do not display notifications and are written only
+  to the log. CLI operations still report their result through text and exit
+  status.
 
-## 3. 快捷键契约
+## 3. Trigger contract
 
-### TRIGGER-01：固定触发
+### TRIGGER-01: Fixed Trigger
 
-- 快捷键固定为 `Ctrl+Alt+C`。
-- 每次按下即触发一次，不要求连按，不设置计时窗口。
-- 不提供快捷键、按下次数或连击间隔配置。
-- `Caps Lock` 和 `Num Lock` 的常见 modifier 组合必须能识别同一快捷键。
-- 通过 X11 `XGrabKey` 在根窗口注册，不使用 GNOME `move-to-center` 或 GSettings 自定义快捷键作为动作实现。
+- The shortcut is fixed at `Ctrl+Alt+C`.
+- Each press triggers one action; neither repeated presses nor a timing window
+  is required.
+- The shortcut, press count, and repeat interval are not configurable.
+- `Caps Lock` and `Num Lock` combinations commonly used as modifiers must
+  identify the same shortcut.
+- The shortcut is registered on the root window with X11 `XGrabKey`. GNOME
+  `move-to-center`, GSettings custom shortcuts, and equivalent mechanisms are
+  not used as the action implementation.
 
-### TRIGGER-02：冲突与失败
+### TRIGGER-02: Conflicts and failure
 
-- 注册时发生 `BadAccess` 或等价错误，视为快捷键冲突。
-- 启动错误只报告 `failed to register Ctrl+Alt+C (the shortcut may already be in use)` 或等价措辞，不推测占用者。
-- 启动失败后不自动重试，不自动更换按键。
-- 不做桌面快捷键数据库的主动冲突扫描。
+- A `BadAccess` error or equivalent during registration is treated as a
+  Trigger conflict.
+- Startup reports only `failed to register Ctrl+Alt+C (the shortcut may already
+  be in use)` or equivalent wording; it does not guess which process owns the
+  shortcut.
+- A failed startup does not retry automatically or switch keys automatically.
+- The implementation does not actively scan desktop shortcut databases for
+  conflicts.
 
-### TRIGGER-03：暂停
+### TRIGGER-03: Pause
 
-暂停不释放 grab。基础实现收到事件后应立即结束被动 grab 并丢弃本次动作；是否把输入继续分发给焦点应用取决于重放实验结果。其用户可见语义是：`Ctrl+Alt+C` 在暂停时不会居中窗口。
+Pause does not release the grab. After receiving an event, the base
+implementation immediately ends the passive grab and discards the action.
+Whether input is forwarded to the focused application depends on replay
+experiments. The user-visible contract is that `Ctrl+Alt+C` does not center a
+window while paused.
 
-### TRIGGER-04：事件重放实验
+### TRIGGER-04: Event replay experiment
 
-MVP 的公开契约不保证焦点应用同时收到 `Ctrl+Alt+C`。隔离实验已完成，结论记录在 [ADR-0003](../adr/0003-keep-trigger-input-non-replaying.md)：当前 X11 环境不启用重放，继续使用 `XAllowEvents(AsyncKeyboard)`。
+The public MVP contract does not guarantee that the focused application also
+receives `Ctrl+Alt+C`. The isolated experiment is complete, and its conclusion
+is recorded in [ADR-0003](../adr/0003-keep-trigger-input-non-replaying.md): the
+current X11 implementation keeps replay disabled and continues to use
+`XAllowEvents(AsyncKeyboard)`.
 
-实验事实：
+Experiment facts:
 
-- 无 grab 时，独立测试窗口收到 Ctrl、Alt、`c` 各一次 press/release。
-- 有 grab 时，`AsyncKeyboard` 与 `ReplayKeyboard` 均只让测试窗口收到 Ctrl/Alt，未收到 grabbed `c`。
-- wcenter 在 active 下每次接受 press 恰好居中一次，paused 下不居中。
-- 连续触发未产生反馈循环，Ctrl/Alt/`c` 均能释放。
+- Without a grab, an independent test window receives one press and release
+  each for Ctrl, Alt, and `c`.
+- With a grab, both `AsyncKeyboard` and `ReplayKeyboard` deliver only Ctrl and
+  Alt to the test window; the grabbed `c` is not received.
+- While active, wcenter centers exactly once for each accepted press. While
+  paused, it does not center.
+- Repeated Triggers do not create a feedback loop, and Ctrl, Alt, and `c` are
+  all released.
 
-维护约束：
+Maintenance constraints:
 
-- 继续使用非重放语义，只保留固定 X11 grab 这一个公开 Trigger 路径。
-- allow-events 失败只写日志，daemon 继续运行。
-- 若未来希望启用重放，必须先用两个独立进程重新证明应用恰好收到一次 Trigger、wcenter 恰好居中一次、暂停只转发不居中、无反馈循环和卡键，并新增 ADR。不得借此增加 D-Bus、CLI 或托盘居中入口。
-- 无论采用哪种输入语义，暂停状态都不得执行居中。
+- Continue using non-replaying semantics and keep the fixed X11 grab as the only
+  public Trigger path.
+- An allow-events failure is logged only, and the daemon continues running.
+- Enabling replay in the future requires a new two-process experiment proving
+  that the application receives exactly one Trigger, wcenter centers exactly
+  once, Pause forwards without centering, no feedback loop occurs, and no key
+  remains held. It also requires a new ADR. Replay must not add a D-Bus, CLI, or
+  tray centering entry point.
+- Regardless of the input semantics, the Paused state must never perform
+  centering.
 
-## 4. 目标窗口
+## 4. Target window
 
-按下快捷键时立即读取 `_NET_ACTIVE_WINDOW`，不延迟、不追踪历史焦点。若当前窗口是 wcenter 自身，静默跳过。
+On a Trigger, read `_NET_ACTIVE_WINDOW` immediately without delay and without
+tracking historical focus. If the Current window is wcenter itself, skip it
+silently.
 
-一个窗口只有同时满足以下条件才是**可居中窗口**：
+A window is **eligible for centering** only when all of the following are true:
 
-- 位于 `_NET_CLIENT_LIST` 中，是顶层客户端窗口。
-- 窗口已映射且不是 `_NET_WM_STATE_HIDDEN`。
-- 窗口类型为 `_NET_WM_WINDOW_TYPE_NORMAL`；按 EWMH 语义，缺少类型时可视为普通窗口。显式包含 `NORMAL` 时，还可同时包含唯一的兼容类型 `_KDE_NET_WM_WINDOW_TYPE_OVERRIDE`。
-- `_NET_WM_ALLOWED_ACTIONS` 明确包含 `_NET_WM_ACTION_MOVE`。
-- 不包含 `_NET_WM_STATE_MAXIMIZED_HORZ`、`_NET_WM_STATE_MAXIMIZED_VERT` 或 `_NET_WM_STATE_FULLSCREEN`。
-- 不是 `_NET_WM_WINDOW_TYPE_DESKTOP`、`DOCK`、`TOOLBAR`、`MENU`、`UTILITY`、`SPLASH`、`DIALOG`、`DROPDOWN_MENU`、`POPUP_MENU`、`TOOLTIP`、`NOTIFICATION`、`COMBO` 或 `DND`。
-- 除 `NORMAL` 和上述 `_KDE_NET_WM_WINDOW_TYPE_OVERRIDE` 兼容类型外，不包含未知类型；`_KDE_NET_WM_WINDOW_TYPE_OVERRIDE` 单独出现不构成普通窗口。
+- It is in `_NET_CLIENT_LIST` and is a top-level client window.
+- It is mapped and does not have `_NET_WM_STATE_HIDDEN`.
+- Its type is `_NET_WM_WINDOW_TYPE_NORMAL`. Under EWMH semantics, a missing type
+  may be treated as a normal window. When `NORMAL` is explicit, it may also
+  include the single compatible type `_KDE_NET_WM_WINDOW_TYPE_OVERRIDE`.
+- `_NET_WM_ALLOWED_ACTIONS` explicitly includes `_NET_WM_ACTION_MOVE`.
+- It does not include `_NET_WM_STATE_MAXIMIZED_HORZ`,
+  `_NET_WM_STATE_MAXIMIZED_VERT`, or `_NET_WM_STATE_FULLSCREEN`.
+- It is not `_NET_WM_WINDOW_TYPE_DESKTOP`, `DOCK`, `TOOLBAR`, `MENU`,
+  `UTILITY`, `SPLASH`, `DIALOG`, `DROPDOWN_MENU`, `POPUP_MENU`, `TOOLTIP`,
+  `NOTIFICATION`, `COMBO`, or `DND`.
+- It does not include an unknown type other than `NORMAL` and the compatible
+  `_KDE_NET_WM_WINDOW_TYPE_OVERRIDE` type described above. That override type
+  on its own does not make a window normal.
 
-条件不满足时静默跳过，并在日志中记录原因。不取消最大化、不切换到其他工作区、不寻找上一个焦点窗口。
+If any condition fails, skip the window silently and record the reason in the
+log. Do not unmaximize the window, switch to another desktop, or search for the
+previous focused window.
 
-## 5. 工作区与几何
+## 5. Work areas and geometry
 
-### GEO-01：实时读取
+### GEO-01: Live reads
 
-每次触发都必须重新读取当前桌面、窗口位置/尺寸、frame extents 和工作区。不得缓存启动时的显示布局或面板布局。
+Every Trigger must read the current desktop, window position and size, frame
+extents, and Work area again. Do not cache the display or panel layout from
+startup.
 
-### GEO-02：工作区来源
+### GEO-02: Work-area source
 
-1. 若 `_GTK_WORKAREAS` 存在、格式已验证有效，并且能可靠映射到逻辑显示器工作区，则使用每屏工作区候选。
-2. 否则读取 `_NET_WORKAREA` 中当前桌面对应的矩形，作为唯一回退工作区。
+1. If `_GTK_WORKAREAS` is present, has a verified valid format, and maps
+   reliably to Logical screen Work areas, use the per-screen Work-area
+   candidates.
+2. Otherwise, read the current desktop's rectangle from `_NET_WORKAREA` as the
+   only fallback Work area.
 
-`_NET_WORKAREA` 是每桌面一个矩形，不得假定它天然按物理显示器拆分。`_GTK_WORKAREAS` 的数据布局必须在实现前通过 X11 探针确认；格式未知或项目无法通过验证时，不得猜测解析。
+`_NET_WORKAREA` supplies one rectangle per desktop; do not assume it is
+naturally split by physical monitor. The data layout of `_GTK_WORKAREAS` must be
+confirmed with an X11 probe before implementation. If the format is unknown or
+the project cannot verify it, do not guess at a parser.
 
-工作区必须已排除顶部栏、Dock 等占用区域。目标是工作区中心，不是整个显示器中心。
+The Work area must already exclude space occupied by top panels, docks, and
+similar elements. The target is the center of the Work area, not the center of
+the whole display.
 
-### GEO-03：目标工作区选择
+### GEO-03: Target Work-area selection
 
-对每个候选工作区，计算它与窗口外框的交集面积，选择面积最大的候选。
+For each candidate Work area, calculate its intersection area with the window
+outer frame and choose the candidate with the largest area.
 
-若交集为零或出现并列，优先使用环境可明确识别的逻辑主工作区；如果无法明确识别，则按候选属性的稳定顺序选择第一个，并在日志中记录使用了回退。该选择只用于独立多显示器尽力兼容，不扩大单逻辑屏幕的承诺。
+If the intersection is zero or there is a tie, prefer the primary Logical screen
+Work area when the environment identifies one unambiguously. If it cannot be
+identified, choose the first candidate in a stable order based on candidate
+attributes and log that a fallback was used. This selection provides best-effort
+support for independent multi-display setups and does not expand the single
+Logical screen commitment.
 
-### GEO-04：外框
+### GEO-04: Outer frame
 
-外框读取优先级：
+Read frame extents in this order:
 
-1. `_NET_FRAME_EXTENTS`，格式为 `[left, right, top, bottom]`。
-2. `_GTK_FRAME_EXTENTS`，格式相同。
-3. 两者都缺失时，直接使用客户端绝对几何。
+1. `_NET_FRAME_EXTENTS`, in the format `[left, right, top, bottom]`.
+2. `_GTK_FRAME_EXTENTS`, in the same format.
+3. If both are missing, use the absolute client geometry directly.
 
-存在 extents 时：
+When extents are present:
 
 ```text
 outer_x = client_x - left
@@ -146,82 +228,103 @@ outer_w = client_w + left + right
 outer_h = client_h + top + bottom
 ```
 
-### GEO-05：位置公式
+### GEO-05: Position formula
 
-工作区使用 `(wa_x, wa_y, wa_w, wa_h)`，外框使用 `(outer_w, outer_h)`。目标外框左上角为：
+Represent the Work area as `(wa_x, wa_y, wa_w, wa_h)` and the outer frame as
+`(outer_w, outer_h)`. The target outer-frame top-left corner is:
 
 ```text
 target_x = wa_x + floor((wa_w - outer_w) / 2)
 target_y = wa_y + floor((wa_h - outer_h) / 2)
 ```
 
-要求：
+Requirements:
 
-- 使用整数向下取整，不使用 float。
-- 允许负坐标；工作区或显示器位于负坐标时仍按公式计算。
-- 窗口大于工作区时仍按中心对齐，允许等量溢出到两侧或上下方，不夹紧、不缩放。
-- 通过 EWMH `_NET_MOVERESIZE_WINDOW` 请求移动，保持窗口宽度和高度不变。
-- 坐标必须换算成该消息的客户端/外框语义后发送；最终可观察结果是外框中心与工作区中心对齐。
-- 外部 `wmctrl` 或 `xdotool` 只能用于测试对照，不能成为运行时依赖。
+- Use integer floor division, not floating point.
+- Negative coordinates are allowed; use the formula when a Work area or display
+  has negative coordinates.
+- If the window is larger than the Work area, still center it, allowing equal
+  overflow on both sides or vertically. Do not clamp or resize it.
+- Request the move through EWMH `_NET_MOVERESIZE_WINDOW` and preserve the
+  window's width and height.
+- Convert coordinates into the message's client or outer-frame semantics before
+  sending it. The observable result is that the outer-frame center aligns with
+  the Work-area center.
+- External tools such as `wmctrl` or `xdotool` may be used only as test
+  references, not as runtime dependencies.
 
-当没有 frame extents 时，以 `xwininfo` 等可观察的客户端绝对几何作为外框回退，不补猜 GNOME 装饰尺寸。
+When frame extents are missing, use the absolute client geometry observable
+through a tool such as `xwininfo` as the outer-frame fallback. Do not guess GNOME
+decoration dimensions.
 
-## 6. 托盘
+## 6. Tray
 
-### TRAY-01：协议与菜单
+### TRAY-01: Protocol and menu
 
-使用 StatusNotifierItem/AppIndicator 协议。菜单固定为三项英文标签：
+Use the StatusNotifierItem/AppIndicator protocol. The menu has exactly three
+English labels:
 
 ```text
-Pause        (active 时；paused 时改为 Resume)
-Autostart    (复选状态来自实际文件)
+Pause        (while active; Resume while paused)
+Autostart    (checked state comes from the actual file)
 Quit
 ```
 
-- 左键和右键都只打开菜单，不直接居中或切换暂停。
-- 不提供 `Center now` 或状态/设置窗口。
-- 不显示成功、失败或普通跳过通知。
+- Left-click and right-click both open only the menu; they do not center
+  directly or toggle Pause.
+- Do not provide `Center now`, a status window, or a settings window.
+- Do not display success, failure, or ordinary-skip notifications.
 
-### TRAY-02：宿主缺失
+### TRAY-02: Missing host
 
-启动时若找不到 StatusNotifierWatcher/Host：
+If no StatusNotifierWatcher/Host is found at startup:
 
-- 写标准错误和日志警告。
-- 继续启动核心功能、快捷键和 D-Bus 控制。
-- 不弹窗、不把托盘缺失视为启动失败。
+- Write a warning to standard error and the log.
+- Continue starting the core features, Trigger, and D-Bus control.
+- Do not show a dialog or treat a missing tray as a startup failure.
 
-运行中宿主消失时不动态重建托盘；进程重启后再尝试注册。
+If the host disappears during runtime, do not rebuild the tray dynamically. Try
+to register again after the process restarts.
 
-## 7. 自启
+## 7. Autostart
 
-### AUTO-01：文件与默认值
+### AUTO-01: File and defaults
 
-- 自启默认关闭。
-- 路径固定为 `${XDG_CONFIG_HOME:-~/.config}/autostart/wcenter.desktop`。
-- 设置状态以该文件实际存在、内容有效且带有 `X-Wcenter-Managed=true` 标记为准，不单独持久化意图。
-- 只实现桌面会话级自启，不创建 systemd 系统服务。
+- Autostart is disabled by default.
+- The path is fixed at
+  `${XDG_CONFIG_HOME:-~/.config}/autostart/wcenter.desktop`.
+- Status is determined by whether the file exists, has valid contents, and
+  includes the `X-Wcenter-Managed=true` marker. Do not persist intent
+  separately.
+- Implement desktop-session Autostart only; do not create a systemd system
+  service.
 
-### AUTO-02：写入规则
+### AUTO-02: Write rules
 
-启用时：
+When enabling:
 
-1. 检查当前可执行文件路径存在且可执行。
-2. 原子写入 managed autostart 条目。
-3. `Exec=` 使用带正确引用的当前可执行文件绝对路径。
-4. 使用例如 `X-Wcenter-Managed=true` 标记所有权。
+1. Check that the current executable path exists and is executable.
+2. Atomically write the managed Autostart entry.
+3. Set `Exec=` to the fully quoted absolute path of the current executable.
+4. Use a marker such as `X-Wcenter-Managed=true` to claim ownership.
 
-禁用时只删除由 wcenter 管理的固定文件。若固定路径已有无法识别为 wcenter 管理的文件，不得覆盖或删除；保持原状态并写日志。
+When disabling, remove only the fixed file managed by wcenter. If an
+unrecognized, non-managed file already exists at the fixed path, neither
+overwrite nor remove it; preserve its state and log the event.
 
-写入或删除失败时，菜单状态仍从文件实际内容读取，并记录错误。不尝试系统级安装。移动可执行文件不会自动更新已有自启条目。
+If writing or removing fails, continue reading the menu state from the actual
+file contents and log the error. Do not attempt a system-level installation.
+Moving the executable does not automatically update an existing Autostart entry.
 
 ## 8. CLI
 
-### CLI-01：入口
+### CLI-01: Entry points
 
-稳定入口只有 6 个顶层入口：
+There are seven stable top-level entry points:
 
 ```text
 wcenter
+wcenter --version
 wcenter pause
 wcenter resume
 wcenter status
@@ -229,11 +332,16 @@ wcenter quit
 wcenter autostart on|off|status
 ```
 
-`wcenter` 是启动入口；`pause`、`resume`、`status`、`quit` 和 `autostart` 是控制入口。控制命令必须连接当前会话已有实例；实例不存在时返回 `1`。控制命令不得为了执行操作而启动第二个核心实例。
+`wcenter` is the launch entry point; `pause`, `resume`, `status`, `quit`, and
+`autostart` are control entry points. Control commands must connect to an
+existing instance in the current session and return `1` if none exists. A control
+command must not start a second core instance merely to perform its action.
+`--version` is an informational command that prints `wcenter <version>`, returns
+`0`, and does not require a running instance or connection to X11 or D-Bus.
 
-### CLI-02：输出
+### CLI-02: Output
 
-`status` 固定输出：
+`status` prints exactly:
 
 ```text
 running (active|paused)
@@ -241,126 +349,174 @@ trigger: Ctrl+Alt+C
 autostart: on|off
 ```
 
-`pause`、`resume` 和自启切换为幂等操作，成功时返回 `0`。`quit` 请求被接受并完成连接返回后返回 `0`。首版不承诺 JSON 输出。
+`pause`, `resume`, and Autostart changes are idempotent and return `0` on
+success. `quit` returns `0` after the request is accepted and the connection
+completes. The first version does not promise JSON output.
 
-### CLI-03：退出码
+### CLI-03: Exit codes
 
-- `0`：成功、幂等操作成功，或普通启动检测到已有实例。
-- `1`：快捷键注册、D-Bus 连接、状态查询、自启操作或退出请求失败。
-- `2`：命令行参数错误。
+- `0`: Success, an idempotent operation, or an ordinary launch that detected an
+  existing instance.
+- `1`: Failure to register the Trigger, connect to D-Bus, query status, change
+  Autostart, or request Quit.
+- `2`: Invalid command-line arguments.
 
-不得提供绕过固定快捷键的 `center` 子命令。
+Do not provide a `center` subcommand that bypasses the fixed Trigger.
 
-## 9. 日志
+## 9. Logging
 
-### LOG-01：位置与轮转
+### LOG-01: Location and rotation
 
-- 同时写标准错误和 `${XDG_STATE_HOME:-~/.local/state}/wcenter/wcenter.log`。
-- 时间使用本地时间。
-- 当前日志和旧日志的单文件上限均为 1 MiB（1,048,576 字节）。
-- 只保留当前 `wcenter.log` 和一份 `wcenter.log.1`。
-- 写入会导致当前文件超限时，先以原子或等价安全方式把当前文件替换为 `wcenter.log.1`，再创建新文件写入。
-- 不创建时间戳归档，不保留更多历史。
+- Write to both standard error and
+  `${XDG_STATE_HOME:-~/.local/state}/wcenter/wcenter.log`.
+- Use local time.
+- Limit each active and rotated file to 1 MiB (1,048,576 bytes).
+- Retain only the current `wcenter.log` and one `wcenter.log.1`.
+- If writing would exceed the current file limit, replace the current file with
+  `wcenter.log.1` atomically or in an equivalent safe manner, then create a new
+  file for the write.
+- Do not create timestamped archives or retain more history.
 
-### LOG-02：内容
+### LOG-02: Contents
 
-至少记录：
+Record at least:
 
-- 启动、退出和暂停/恢复状态变化。
-- 固定快捷键名称及注册成功/失败。
-- 每次 Trigger 的当前窗口 ID、原坐标和目标坐标。
-- 静默跳过的原因。
-- X11、D-Bus、托盘、自启和日志操作错误。
+- Startup, exit, and Pause/Resume state changes.
+- The fixed shortcut name and whether registration succeeded.
+- The Current window ID, original coordinates, and target coordinates for every
+  Trigger.
+- Reason for each silent skip.
+- X11, D-Bus, tray, Autostart, and logging operation errors.
 
-不得记录窗口标题、应用名称或用户输入的其他按键。固定快捷键名称属于应用配置，可以记录。
+Do not log window titles, application names, or other keys the user pressed.
+The fixed shortcut name is application configuration and may be logged.
 
-日志目录或文件不可写时，核心功能继续运行并只写标准错误；日志故障本身不得阻止窗口居中。
+If the log directory or file is not writable, continue the core features and
+write only to standard error. A logging failure must not prevent window
+centering.
 
-## 10. 架构
+## 10. Architecture
 
-MVP 为 Rust 单可执行程序：
+The MVP is a single Rust executable:
 
-- `x11rb`：X11、EWMH 属性、`XGrabKey` 和窗口移动。
-- GTK 3 + Ayatana AppIndicator：StatusNotifierItem/AppIndicator 托盘。
-- session D-Bus：单实例和控制接口。
-- Rust 原生文件/日志能力：XDG Autostart 和轮转日志。
+- `x11rb`: X11, EWMH properties, `XGrabKey`, and window movement.
+- GTK 3 + Ayatana AppIndicator: StatusNotifierItem/AppIndicator tray.
+- Session D-Bus: single instance and control interface.
+- Rust's native file and logging capabilities: XDG Autostart and rotating logs.
 
-实现应将平台相关部分与纯几何/状态逻辑分离，至少形成窗口系统适配、触发状态、工作区选择、自启和日志边界，便于未来增加其他平台，但首版不得声称已经支持其他平台。
+The implementation should separate platform-specific code from pure geometry and
+state logic, with at least boundaries for the window system adapter, Trigger
+state, Work-area selection, Autostart, and logging. This keeps future platform
+work possible, but the first version must not claim support for other platforms.
 
-详见 [ADR-0001](../adr/0001-use-x11-ewmh-for-centering.md) 和 [ADR-0002](../adr/0002-use-x11-grab-for-the-fixed-trigger.md)。
+See [ADR-0001](../adr/0001-use-x11-ewmh-for-centering.md) and
+[ADR-0002](../adr/0002-use-x11-grab-for-the-fixed-trigger.md) for details.
 
-## 11. 测试与验收
+## 11. Testing and acceptance
 
-### TEST-01：自动测试
+### TEST-01: Automated tests
 
-以下纯逻辑必须有单元测试，不要求 CI：
+The following pure logic must have unit tests:
 
-- 工作区候选交集面积、并列、零交集和回退。
-- 居中公式的向下取整、负坐标、窗口大于工作区和等量溢出。
-- frame extents 存在与缺失时的外框计算。
-- 窗口类型、state 和 allowed action 的资格判断。
-- 启用/暂停状态转换与幂等操作。
-- D-Bus 控制命令到内部动作的映射。
-- 自启文件创建、删除、拒绝覆盖无关文件及失败保持状态。
-- 日志达到 1 MiB 后的单旧档轮转。
+- Work-area intersection area, ties, zero intersection, and fallback.
+- Floor division, negative coordinates, oversized windows, and equal overflow in
+  the centering formula.
+- Outer-frame calculation with and without frame extents.
+- Window eligibility based on type, state, and allowed actions.
+- Active/Paused transitions and idempotent operations.
+- Mapping D-Bus control commands to internal actions.
+- Creating and removing Autostart files, refusing to overwrite unrelated files,
+  and preserving state after failure.
+- Single-old-file rotation after the log reaches 1 MiB.
 
-### TEST-02：本机手动矩阵
+### TEST-02: Local manual matrix
 
-在 Ubuntu GNOME/Xorg 上至少验证：
+On Ubuntu GNOME/Xorg, verify at least:
 
-- GTK/GNOME 应用、Electron/Chromium 类应用和终端各一个普通窗口。
-- 按一次 `Ctrl+Alt+C` 后窗口不改变尺寸并居中。
-- 最大化、全屏和最小化窗口静默跳过。
-- 顶部栏和 Dock 不纳入中心；窗口中心落在 `_NET_WORKAREA` 描述的工作区内。
-- 窗口大于工作区时两侧/上下等量溢出。
-- 不设置 frame extents 的窗口按客户端几何验收。
-- 暂停时快捷键不移动窗口，恢复后重新生效。
-- 重复启动只保留一个实例。
-- 菜单中的暂停/恢复、自启和退出生效。
-- 无托盘宿主时核心和 CLI 仍可用。
-- 模拟快捷键被占用时启动失败。
-- 当前窗口不是可居中窗口时静默跳过。
-- 跨桌面切换和显示布局变化后，下一次 Trigger 使用实时工作区。
+- One normal window each from a GTK/GNOME application, an
+  Electron/Chromium-style application, and a terminal.
+- Pressing `Ctrl+Alt+C` once centers the window without changing its size.
+- Maximized, fullscreen, and minimized windows are skipped silently.
+- Top panels and docks are excluded from the center; the window center lands in
+  the Work area described by `_NET_WORKAREA`.
+- A window larger than the Work area overflows equally on both sides or
+  vertically.
+- A window without frame extents is accepted using client geometry.
+- The Trigger does not move a window while paused and works again after Resume.
+- Repeated launches leave only one instance.
+- Tray Pause/Resume, Autostart, and Quit work.
+- Core and CLI features remain usable without a tray host.
+- Startup fails when a simulated Trigger conflict exists.
+- The Current window being ineligible results in a silent skip.
+- After switching desktops or changing the display layout, the next Trigger uses
+  the live Work area.
 
-可使用合成 X11 测试窗口覆盖“大于工作区”的边界。独立多显示器应做手动尽力验证，但单逻辑屏幕是阻塞验收条件。
+Synthetic X11 test windows may cover the oversized-window boundary. Independent
+multi-display testing should be performed manually on a best-effort basis, but a
+single Logical screen is a blocking acceptance condition.
 
-### TEST-03：精度
+### TEST-03: Precision
 
-- 有外框 extents 时，外框中心与工作区中心误差不超过 2 px。
-- 无外框 extents 时，客户端绝对几何中心与工作区中心误差不超过 2 px。
-- 合成器阴影、圆角和视觉装饰不纳入误差评估。
-- 每个样例在日志中记录原坐标和目标坐标，便于复核。
+- With outer-frame extents, the outer-frame center and Work-area center differ by
+  no more than 2 px.
+- Without outer-frame extents, the absolute client-geometry center and Work-area
+  center differ by no more than 2 px.
+- Compositor shadows, rounded corners, and visual decoration are excluded from
+  precision evaluation.
+- Record original and target coordinates in the log for each sample.
 
-### TEST-04：快捷键重放探针
+### TEST-04: Trigger replay probe
 
-使用相互独立的测试进程记录按键事件。已提交的隔离测试锁定当前决议：
+Use independent test processes to record key events. The committed isolated tests
+lock in the current decision:
 
-- active 时测试窗口收到 0 次 Trigger，wcenter 每次 press 恰好居中一次。
-- paused 时测试窗口收到 0 次 Trigger，窗口完全不移动。
-- 连续三次触发得到三次居中，不产生额外反馈，且所有注入修饰键与 `c` 都释放。
-- 未来若重放实验通过并改变 ADR，此测试也必须同时改为断言测试窗口恰好收到一次 Trigger press/release；不能只放宽现有断言。
+- While active, the test window receives zero Triggers and wcenter centers exactly
+  once for each press.
+- While paused, the test window receives zero Triggers and the window does not
+  move at all.
+- Three consecutive Triggers produce three centers with no extra feedback, and
+  all injected modifiers and `c` are released.
+- If a future replay experiment succeeds and changes the ADR, this test must be
+  changed at the same time to assert that the test window receives exactly one
+  Trigger press and release; the existing assertions must not simply be
+  loosened.
 
-该探针继续作为维护门禁，不是 MVP 的公开功能承诺。
+This probe remains a maintenance gate, not a public feature promise of the MVP.
 
-## 12. 已知限制
+## 12. Known limitations
 
-- 不保证应用同时收到快捷键。
-- 不支持 Wayland 或其他平台。
-- 不提供快捷键、次数、计时窗口或自定义动作。
-- 没有设置窗口、状态窗口、通知或菜单中的立即居中。
-- 快捷键冲突不会自动重试或备用。
-- 多逻辑显示器和 GNOME 特定工作区几何为尽力兼容。
-- `_GTK_WORKAREAS_D<n>` 的 `CARDINAL[4] = x,y,w,h` 格式已在隔离 Xvfb 与 GNOME/Mutter 环境中探测；独立显示器到对应 work area 的完整映射仍未在目标机确认。
-- 托盘宿主缺失时没有图形图标，也没有动态恢复。
-- 无安装器；删除二进制不会自动关闭自启。
+- The focused application is not guaranteed to receive the shortcut.
+- Wayland and other platforms are not supported.
+- The shortcut, press count, timing window, and custom actions are not
+  configurable.
+- There is no settings window, status window, notification, or immediate-center
+  action in the menu.
+- Shortcut conflicts do not trigger automatic retries or fallback shortcuts.
+- Multi-Logical-screen and GNOME-specific Work-area geometry are best-effort.
+- The `_GTK_WORKAREAS_D<n>` format `CARDINAL[4] = x,y,w,h` has been probed in the
+  isolated Xvfb and GNOME/Mutter environments. The complete mapping from
+  independent monitors to their corresponding Work areas has not been confirmed
+  on the target machine.
+- `_KDE_NET_WM_WINDOW_TYPE_OVERRIDE` is accepted only when the window also
+  explicitly includes `_NET_WM_WINDOW_TYPE_NORMAL` and `_NET_WM_ACTION_MOVE`.
+  A real Weixin installation has not been verified.
+- There is no graphical icon when the tray host is missing and no dynamic
+  recovery.
+- The first version does not provide an uninstaller. Removing the deb or binary
+  does not automatically disable Autostart.
 
-## 13. MVP 完成定义
+## 13. MVP completion definition
 
-只有满足以下全部条件，MVP 才算完成。当前实现尚未全部满足这些条件：
+The MVP is complete only when all of the following conditions are satisfied. All
+conditions are satisfied:
 
-1. 源码可在 Ubuntu 22.04/GNOME 42/Xorg 环境构建；构建机需安装 GTK 3 和 Ayatana AppIndicator 开发包。
-2. 单元测试通过。
-3. `wcenter` 启动、单实例、快捷键居中、暂停/恢复、退出、自启和日志均通过手动验收。
-4. 托盘存在时菜单可用；托盘宿主缺失时降级路径可用。
-5. 窗口移动精度满足 TEST-03。
-6. 重放实验已得出明确结论；无论成功或失败，都不改变本规格的公开快捷键契约。
+1. The source builds on Ubuntu 22.04/GNOME 42/Xorg; the build machine has the
+   GTK 3 and Ayatana AppIndicator development packages installed.
+2. Unit tests pass.
+3. `wcenter` startup, single-instance behavior, Trigger centering,
+   Pause/Resume, Quit, Autostart, and logging pass manual acceptance.
+4. The menu works when a tray is present, and the degradation path works when no
+   tray host exists.
+5. Window-movement precision satisfies TEST-03.
+6. The replay experiment has a clear conclusion. Whether it succeeds or fails,
+   it must not change this specification's public Trigger contract.

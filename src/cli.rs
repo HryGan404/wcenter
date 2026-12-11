@@ -11,6 +11,7 @@ pub enum AutostartCommand {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Command {
+    Version,
     Start,
     Pause,
     Resume,
@@ -36,6 +37,7 @@ where
         .skip(1)
         .collect();
     match args.as_slice() {
+        [flag] if flag == "--version" => Ok(Command::Version),
         [] => Ok(Command::Start),
         [command] => match command.as_str() {
             "pause" => Ok(Command::Pause),
@@ -71,7 +73,7 @@ fn on_off(value: bool) -> &'static str {
 }
 
 pub const USAGE: &str =
-    "usage: wcenter [pause|resume|status|quit] | wcenter autostart on|off|status";
+    "usage: wcenter [--version|pause|resume|status|quit] | wcenter autostart on|off|status";
 
 #[cfg(test)]
 mod tests {
@@ -79,6 +81,7 @@ mod tests {
 
     #[test]
     fn public_cli_accepts_only_supported_entry_forms() {
+        assert_eq!(parse(["wcenter", "--version"]), Ok(Command::Version));
         assert_eq!(parse(["wcenter"]), Ok(Command::Start));
         assert_eq!(parse(["wcenter", "pause"]), Ok(Command::Pause));
         assert_eq!(parse(["wcenter", "resume"]), Ok(Command::Resume));

@@ -3543,11 +3543,10 @@ mod tests {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
         loop {
             while let Some(event) = connection.poll_for_event().expect("poll X11 events") {
-                if let Event::ClientMessage(event) = event
-                    && event.window == window
-                    && event.type_ == move_atom
-                {
-                    return event;
+                if let Event::ClientMessage(event) = event {
+                    if event.window == window && event.type_ == move_atom {
+                        return event;
+                    }
                 }
             }
             assert!(

@@ -773,10 +773,10 @@ fn trigger_keycode(connection: &x11rb::rust_connection::RustConnection) -> u8 {
 }
 
 fn remove_file_if_exists(path: &Path) {
-    if let Err(error) = std::fs::remove_file(path)
-        && error.kind() != std::io::ErrorKind::NotFound
-    {
-        panic!("remove fixture file {}: {error}", path.display());
+    if let Err(error) = std::fs::remove_file(path) {
+        if error.kind() != std::io::ErrorKind::NotFound {
+            panic!("remove fixture file {}: {error}", path.display());
+        }
     }
 }
 

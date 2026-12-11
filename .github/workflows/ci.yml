@@ -1,0 +1,56 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.85.0
+        with:
+          components: rustfmt, clippy
+      - name: Install build dependencies
+        run: sudo apt-get update && sudo apt-get install -y dbus-x11 desktop-file-utils libayatana-appindicator3-dev libgtk-3-dev libx11-dev x11-utils xdotool xvfb
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets --locked -- -D warnings
+      - name: Build release binary
+        run: cargo build --release --locked
+      - name: Run tests
+        run: cargo test --all-targets --locked
+      - name: Check runtime library resolution
+        run: |
+          ldd target/release/wcenter | tee /tmp/wcenter-ldd.txt
+          for library in libgtk-3.so.0 libayatana-appindicator3.so.1 libdbus-1.so.3 libX11.so.6 libc.so.6; do
+            grep -F "$library =>" /tmp/wcenter-ldd.txt
+          done
+      - name: Build deb
+        run: ./scripts/package-deb.sh
+        env:
+          WCENTER_MAINTAINER_NAME: ${{ vars.WCENTER_MAINTAINER_NAME || 'HryGan404' }}
+          WCENTER_MAINTAINER_EMAIL: ${{ vars.WCENTER_MAINTAINER_EMAIL || 'release-engineering@wcenter.invalid' }}
+      - name: Check deb
+        run: ./scripts/check-deb.sh
+      - name: Install deb
+        run: sudo apt-get install -y ./dist/wcenter_*_amd64.deb
+      - name: Verify installed package
+        run: |
+          test "$(wcenter --version)" = "wcenter $(sed -n 's/^version = \"\(.*\)\"$/\1/p' Cargo.toml | head -n 1)"
+          dpkg-query -W -f='${Status}\n' wcenter | grep -Fq 'install ok installed'
+      - name: Remove deb
+        run: sudo apt-get remove -y wcenter
+      - name: Create checksums
+        run: ./scripts/checksums.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wcenter-deb
+          path: |
+            dist/wcenter_*_amd64.deb
+            dist/SHA256SUMS
+          if-no-files-found: error
