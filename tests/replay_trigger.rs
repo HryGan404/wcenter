@@ -68,7 +68,7 @@ struct MinimalWindowManager {
 }
 
 impl MinimalWindowManager {
-    fn start(display: &str, target: Window, move_atom: Atom) -> Self {
+    fn start(display: &str, target: Window, move_atom: Atom, root_event_mask: EventMask) -> Self {
         let (moves_tx, moves) = mpsc::channel();
         let stop = Arc::new(AtomicBool::new(false));
         let thread_stop = Arc::clone(&stop);
@@ -80,9 +80,7 @@ impl MinimalWindowManager {
             connection
                 .change_window_attributes(
                     root,
-                    &ChangeWindowAttributesAux::new().event_mask(
-                        EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
-                    ),
+                    &ChangeWindowAttributesAux::new().event_mask(root_event_mask),
                 )
                 .expect("select WM root events")
                 .check()
@@ -146,6 +144,15 @@ impl MinimalWindowManager {
             other => panic!("expected no additional move, got {other:?}"),
         }
     }
+}
+
+fn start_minimal_window_manager(session: &ReplaySession) -> MinimalWindowManager {
+    MinimalWindowManager::start(
+        &session.display,
+        session.target,
+        session.move_atom,
+        EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
+    )
 }
 
 impl Drop for MinimalWindowManager {
@@ -661,7 +668,7 @@ fn two_process_probe_rejects_replay_and_forwards_no_trigger_key() {
         .lock()
         .expect("serial replay test lock");
     let session = ReplaySession::start();
-    let wm = MinimalWindowManager::start(&session.display, session.target, session.move_atom);
+    let wm = start_minimal_window_manager(&session);
     let daemon = session.spawn_start();
     session.wait_for_control();
 
@@ -770,7 +777,7 @@ fn real_trigger_centers_weixin_kde_override_window_without_resizing() {
         .reply()
         .expect("Weixin size reply before Trigger");
 
-    let wm = MinimalWindowManager::start(&session.display, session.target, session.move_atom);
+    let wm = start_minimal_window_manager(&session);
     let daemon = session.spawn_start();
     session.wait_for_control();
     session.inject_trigger_fully_released();
@@ -816,7 +823,7 @@ fn paused_trigger_forwards_no_key_and_never_centers() {
         .lock()
         .expect("serial replay test lock");
     let session = ReplaySession::start();
-    let wm = MinimalWindowManager::start(&session.display, session.target, session.move_atom);
+    let wm = start_minimal_window_manager(&session);
     let daemon = session.spawn_start();
     session.wait_for_control();
     assert!(session.run(&["pause"]).status.success());
@@ -839,7 +846,7 @@ fn full_stderr_does_not_prevent_logging_or_centering() {
         .lock()
         .expect("serial replay test lock");
     let session = ReplaySession::start();
-    let wm = MinimalWindowManager::start(&session.display, session.target, session.move_atom);
+    let wm = start_minimal_window_manager(&session);
     let daemon = session.spawn_start_with_stderr(Stdio::from(
         File::options()
             .write(true)
@@ -883,7 +890,7 @@ fn full_stderr_smoke_uses_the_release_binary() {
         .lock()
         .expect("serial replay test lock");
     let session = ReplaySession::start();
-    let wm = MinimalWindowManager::start(&session.display, session.target, session.move_atom);
+    let wm = start_minimal_window_manager(&session);
     let mut command = Command::new(&binary);
     command
         .env("DBUS_SESSION_BUS_ADDRESS", &session.bus_address)
@@ -933,7 +940,7 @@ fn limited_file_size_rotation_preserves_existing_diagnostics() {
         .lock()
         .expect("serial replay test lock");
     let session = ReplaySession::start();
-    let wm = MinimalWindowManager::start(&session.display, session.target, session.move_atom);
+    let wm = start_minimal_window_manager(&session);
     let log_dir = session.state_home.join("wcenter");
     fs::create_dir_all(&log_dir).expect("create diagnostics directory");
     let log_path = log_dir.join("wcenter.log");
@@ -1043,7 +1050,7 @@ fn release_fifo_log_path_does_not_block_startup_or_centering() {
         .lock()
         .expect("serial replay test lock");
     let session = ReplaySession::start();
-    let wm = MinimalWindowManager::start(&session.display, session.target, session.move_atom);
+    let wm = start_minimal_window_manager(&session);
     let log_dir = session.state_home.join("wcenter");
     fs::create_dir_all(&log_dir).expect("create diagnostics directory");
     let c_path =
@@ -1244,7 +1251,7 @@ fn repeated_triggers_center_once_per_press_without_feedback_or_stuck_keys() {
         .lock()
         .expect("serial replay test lock");
     let session = ReplaySession::start();
-    let wm = MinimalWindowManager::start(&session.display, session.target, session.move_atom);
+    let wm = start_minimal_window_manager(&session);
     let daemon = session.spawn_start();
     session.wait_for_control();
 
@@ -1280,7 +1287,7 @@ fn trigger_allows_events_while_paused() {
         .lock()
         .expect("serial replay test lock");
     let session = ReplaySession::start();
-    let wm = MinimalWindowManager::start(&session.display, session.target, session.move_atom);
+    let wm = start_minimal_window_manager(&session);
     let daemon = session.spawn_start();
     session.wait_for_control();
     assert!(session.run(&["pause"]).status.success());

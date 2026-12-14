@@ -96,7 +96,12 @@ Linux Release job and publisher do not depend on the Windows job succeeding.
 After a human completes
 [the physical acceptance matrix](windows-11-physical-acceptance.md), commit the
 completed record to a later `main` commit and dispatch the `Windows promotion`
-workflow with the release tag and repository-relative record path. The workflow
+workflow with the release tag and repository-relative record path. Update both
+README support sections as part of that promotion change; the workflow refuses
+to publish Windows artifacts unless both READMEs explicitly claim Windows 11
+x64 support. Before acceptance, tag and Windows build workflows refuse public
+support wording and require both READMEs to retain the unverified Windows
+status. The workflow
 selects the latest successful tag-triggered Release run for the dereferenced tag
 commit, downloads its internal Windows artifact, checks the completed record,
 the checksum manifest, and internal build manifest, and only then uploads the

@@ -22,6 +22,58 @@ def load_module():
 
 
 class WindowsReleaseGateTest(unittest.TestCase):
+    def test_internal_release_requires_unverified_windows_readme_wording(self) -> None:
+        module = load_module()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "README.md").write_text(
+                "Ubuntu is supported. Wayland, Windows, macOS, and non-x86_64 "
+                "architectures are not supported.\n",
+                encoding="utf-8",
+            )
+            (root / "README.zh-CN.md").write_text(
+                "Wayland、Windows、macOS 和非 x86_64 架构不在支持范围内。\n",
+                encoding="utf-8",
+            )
+            module.validate_support_wording(root, promoted=False)
+
+            (root / "README.md").write_text(
+                "Windows 11 x64 is a **Supported platform**.\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(module.ReleaseGateError, "before physical"):
+                module.validate_support_wording(root, promoted=False)
+
+            (root / "README.md").write_text(
+                "Wayland, Windows, macOS, and non-x86_64 architectures are not supported.\n",
+                encoding="utf-8",
+            )
+            (root / "README.zh-CN.md").write_text("Wayland 暂不支持。\n", encoding="utf-8")
+            with self.assertRaisesRegex(module.ReleaseGateError, "Chinese README"):
+                module.validate_support_wording(root, promoted=False)
+
+    def test_physical_promotion_requires_both_readme_support_claims(self) -> None:
+        module = load_module()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "README.md").write_text(
+                "Windows, macOS, and non-x86_64 architectures are not supported.\n",
+                encoding="utf-8",
+            )
+            (root / "README.zh-CN.md").write_text("Wayland 暂不支持。\n", encoding="utf-8")
+            with self.assertRaisesRegex(module.ReleaseGateError, "both READMEs"):
+                module.validate_support_wording(root, promoted=True)
+
+            (root / "README.md").write_text(
+                "Windows 11 x64 is a **Supported platform** after physical acceptance.\n",
+                encoding="utf-8",
+            )
+            (root / "README.zh-CN.md").write_text(
+                "Windows 11 x64 已完成物理验收并支持 Windows 11 x64。\n",
+                encoding="utf-8",
+            )
+            module.validate_support_wording(root, promoted=True)
+
     def test_tag_release_default_is_internal_without_record(self) -> None:
         module = load_module()
         gate = module.AcceptanceGate(False, None)
@@ -433,6 +485,7 @@ class WindowsReleaseGateTest(unittest.TestCase):
             {
                 "blocked-notes",
                 "promote-section",
+                "validate-support-wording",
                 "validate-record",
                 "verify-release-assets",
                 "verify-artifact-manifest",

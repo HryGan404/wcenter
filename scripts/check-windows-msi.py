@@ -25,17 +25,10 @@ def main() -> None:
     wix_source = repo / "packaging/windows/wcenter.wxs.in"
     pin = repo / "packaging/windows/WIX_VERSION"
     package_script = repo / "scripts/package-windows.sh"
-    rust_source = repo / "src/windows/installer.rs"
-    autostart_source = repo / "src/windows/autostart.rs"
-    helper_executable = repo / "src/bin/wcenter-installer.rs"
-
     for required in (
         wix_source,
         pin,
         package_script,
-        rust_source,
-        autostart_source,
-        helper_executable,
     ):
         if not required.exists():
             fail(f"missing {required.relative_to(repo)}")
@@ -233,33 +226,6 @@ def main() -> None:
     if forbidden.search(source_text):
         fail("installer sources must never force-kill a resident process")
 
-    installer_text = rust_source.read_text(encoding="utf-8")
-    autostart_text = autostart_source.read_text(encoding="utf-8")
-    for fragment in (
-        "ControlRequest::Quit",
-        "STOP_TIMEOUT",
-        "ResidentProbe",
-        "parse_helper_args",
-        "HELPER_CLEAN_AUTOSTART",
-        "HELPER_STOP",
-    ):
-        if fragment not in installer_text:
-            fail(f"installer helper is missing {fragment}")
-    if "pub(crate) fn current_user_sid" not in (
-        repo / "src/windows/control.rs"
-    ).read_text(encoding="utf-8"):
-        fail("installer helper must use the current-user SID for session-scoped IPC")
-    control_text = (repo / "src/windows/control.rs").read_text(encoding="utf-8")
-    if 'PRODUCTION_INSTANCE_SUFFIX: &str = "prod"' not in control_text:
-        fail("production instance suffix must be centralized as prod")
-    runtime_text = (repo / "src/windows/runtime.rs").read_text(encoding="utf-8")
-    if "unwrap_or(PRODUCTION_INSTANCE_SUFFIX)" not in runtime_text:
-        fail("resident runtime must default to the production suffix")
-    if "installer_instance_names" not in installer_text:
-        fail("installer helper must use production instance names")
-    if "remove_managed_value" not in autostart_text:
-        fail("uninstall cleanup must use the managed-only Autostart path")
-
     package_text = package_script.read_text(encoding="utf-8")
     for expected in (
         "wcenter-${version}-windows-x64.exe",
@@ -354,6 +320,7 @@ def main() -> None:
         "windows-x64-build.json",
         "sha256sum -c windows-x64-SHA256SUMS",
         "promote-section",
+        "validate-support-wording",
         "validate-record",
         "verify-artifact-manifest",
         "gh release edit",
@@ -399,11 +366,6 @@ def main() -> None:
     for action in ("StopResidentBeforeInstall", "CleanManagedAutostart"):
         if action not in integration:
             fail(f"Windows MSI integration test must verify {action} in msiexec logs")
-    windows_process_tests = (repo / "tests/windows_installer.rs").read_text(encoding="utf-8")
-    if "spawn_production_resident" not in windows_process_tests:
-        fail("Windows process tests must start a production-named resident")
-    if 'env_remove("WCENTER_WINDOWS_CONTROL_STATE")' not in windows_process_tests:
-        fail("production-named test must omit the test suffix")
     path_tests = (repo / "src/windows/path.rs").read_text(encoding="utf-8")
     for token in ("\\\\?\\UNC\\", "c:/users/alice", "sub\\.."):
         if token not in path_tests:

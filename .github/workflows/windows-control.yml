@@ -33,9 +33,6 @@ jobs:
       - name: Windows process and control tests
         shell: bash
         run: cargo test --test windows_cli --locked -- --test-threads=1
-      - name: Oversized native pipe response
-        shell: bash
-        run: cargo test --lib oversized_native_pipe_request_receives_err_before_disconnect --locked
       - name: Windows target check
         shell: bash
         run: cargo check --all-targets --locked

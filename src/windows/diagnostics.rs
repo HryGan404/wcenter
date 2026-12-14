@@ -338,6 +338,21 @@ fn sanitize_entry(entry: &str) -> String {
     sanitized
 }
 
+fn bounded_error_details(error: &str) -> String {
+    const MAX_DETAILS: usize = 512;
+    let mut sanitized = error
+        .chars()
+        .filter(|character| !character.is_control())
+        .collect::<Vec<_>>();
+    let truncated = sanitized.len() > MAX_DETAILS;
+    sanitized.truncate(MAX_DETAILS);
+    let mut details = sanitized.into_iter().collect::<String>();
+    if truncated {
+        details.push_str("...");
+    }
+    details
+}
+
 fn skip_reason_class(reason: &str) -> &str {
     match reason {
         "paused" => "paused",
@@ -378,8 +393,10 @@ impl<F: FileEffect> DiagnosticsEffect for WindowsDiagnostics<F> {
     }
 
     fn trigger_registration_failed(&self, error: &str) {
-        let _ = error;
-        self.diagnostic("trigger Ctrl+Alt+C registration failed");
+        self.diagnostic(&format!(
+            "trigger Ctrl+Alt+C registration failed: {}",
+            bounded_error_details(error)
+        ));
     }
 
     fn trigger_succeeded(&self, outcome: crate::application::TriggerOutcome) {
@@ -419,28 +436,27 @@ impl<F: FileEffect> DiagnosticsEffect for WindowsDiagnostics<F> {
         }
     }
 
-    fn window_system_warning(&self, _message: &str) {
-        self.diagnostic("Windows warning");
+    fn window_system_warning(&self, message: &str) {
+        self.diagnostic(&format!("Windows warning: {message}"));
     }
 
     fn window_system_error(&self, error: &str) {
-        let _ = error;
-        self.diagnostic("Windows error");
+        self.diagnostic(&format!("Windows error: {}", bounded_error_details(error)));
     }
 
     fn control_error(&self, error: &str) {
-        let _ = error;
-        self.diagnostic("control error");
+        self.diagnostic(&format!("control error: {}", bounded_error_details(error)));
     }
 
     fn tray_error(&self, error: &str) {
-        let _ = error;
-        self.diagnostic("tray error");
+        self.diagnostic(&format!("tray error: {}", bounded_error_details(error)));
     }
 
     fn autostart_error(&self, error: &str) {
-        let _ = error;
-        self.diagnostic("autostart error");
+        self.diagnostic(&format!(
+            "autostart error: {}",
+            bounded_error_details(error)
+        ));
     }
 }
 
@@ -1072,7 +1088,10 @@ mod tests {
                 .clone(),
         )
         .expect("UTF-8 diagnostics");
-        assert_eq!(text, "[2026-12-14 04:34:56] Windows error\n");
+        assert_eq!(
+            text,
+            "[2026-12-14 04:34:56] Windows error: failure[2026-01-01 00:00:00] forged title\n"
+        );
     }
 
     #[test]
@@ -1105,8 +1124,6 @@ mod tests {
         let (fallback, _) = recording_fallback();
         let logger = diagnostics(files, fallback);
         let title = "Budget forecast - private document";
-        let process_name = "confidential-process.exe";
-        let application_name = "Acme Private App";
         let skip_identity = "Hidden title=Budget forecast process=confidential-process.exe";
 
         logger.started();
@@ -1114,12 +1131,10 @@ mod tests {
         logger.trigger_succeeded(outcome());
         logger.trigger_skipped(Some(42), "ineligible window=42: Hidden");
         logger.trigger_skipped(Some(43), skip_identity);
-        logger.window_system_warning(title);
-        logger.control_error(process_name);
-        logger.tray_error(application_name);
-        logger.window_system_error("move failed");
+        logger.window_system_warning("work-area fallback");
         logger.control_error("pipe unavailable");
         logger.tray_error("shell unavailable");
+        logger.window_system_error("move failed");
         logger.autostart_error("registry denied");
         logger.stopped();
 
@@ -1145,22 +1160,64 @@ mod tests {
             "work_area=2",
             "rect=(0, 0, 1280, 1000)",
             "trigger skipped window=42: Hidden",
-            "Windows error",
-            "control error",
-            "tray error",
-            "autostart error",
+            "Windows warning: work-area fallback",
+            "Windows error: move failed",
+            "control error: ",
+            "tray error: ",
+            "autostart error: registry denied",
             "wcenter stopped",
         ] {
             assert!(text.contains(required), "missing {required}");
         }
-        for forbidden in [
-            title,
-            process_name,
-            application_name,
-            skip_identity,
-            "keystroke",
-        ] {
+        for forbidden in [skip_identity, "keystroke", title] {
             assert!(!text.contains(forbidden), "privacy leak: {forbidden}");
         }
+    }
+
+    #[test]
+    fn required_error_classes_keep_bounded_safe_details() {
+        let files = MemoryFiles::default();
+        let (fallback, _) = recording_fallback();
+        let logger = diagnostics(files, fallback);
+        let details = "x".repeat(1_024);
+
+        logger.trigger_registration_failed("access denied");
+        logger.window_system_warning("work-area fallback");
+        logger.window_system_error("move failed");
+        logger.control_error("pipe unavailable");
+        logger.tray_error("shell unavailable");
+        logger.autostart_error("registry denied");
+        logger.autostart_error(&details);
+
+        let path = PathBuf::from(r"C:\Users\Test\AppData\Local\wcenter\logs\wcenter.log");
+        let text = String::from_utf8(
+            logger
+                .files
+                .files
+                .lock()
+                .expect("file mutex")
+                .get(&path)
+                .expect("diagnostics")
+                .clone(),
+        )
+        .expect("UTF-8 diagnostics");
+        for expected in [
+            "trigger Ctrl+Alt+C registration failed: access denied",
+            "Windows warning: work-area fallback",
+            "Windows error: move failed",
+            "control error: pipe unavailable",
+            "tray error: shell unavailable",
+            "autostart error: registry denied",
+            "autostart error: ",
+            "...",
+        ] {
+            assert!(text.contains(expected), "missing {expected}");
+        }
+        assert!(
+            text.lines()
+                .filter(|line| line.contains("autostart error: "))
+                .all(|line| line.len() < 700),
+            "error details must be bounded"
+        );
     }
 }

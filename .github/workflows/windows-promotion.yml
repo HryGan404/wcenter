@@ -77,6 +77,10 @@ jobs:
           if [[ "$TAG_OBJECT" == "$RELEASE_COMMIT" ]]; then
             echo "warning: release tag is lightweight; annotated tag recommended" >&2
           fi
+      - name: Require public support wording before Windows promotion
+        run: |
+          python3 ./scripts/windows-release.py validate-support-wording \
+            --promoted physical-acceptance
       - name: Enforce accepted record path on main
         env:
           RECORD_PATH: ${{ steps.release.outputs.record_path }}

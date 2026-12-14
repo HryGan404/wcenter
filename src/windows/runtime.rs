@@ -133,9 +133,13 @@ where
             }
             RuntimeEvent::Control(request) => {
                 let quit_accepted = matches!(request, Request::Quit);
-                let _ = self.service.request(request);
+                let service_result = self.service.request(request);
+                if let Err(error) = &service_result {
+                    self.service.diagnostics().control_error(&error.to_string());
+                }
                 self.refresh_tray_state();
-                self.accepted_quit |= quit_accepted && self.service.shutdown().requested();
+                self.accepted_quit |=
+                    quit_accepted && service_result.is_ok() && self.service.shutdown().requested();
                 #[cfg(target_os = "windows")]
                 if self.accepted_quit {
                     if let Some(message_window) = &self.message_window {
@@ -172,8 +176,11 @@ where
         if self.tray_state.is_none() {
             return;
         }
-        if let Ok(model) = crate::windows::tray::MenuModel::from_service(&self.service) {
-            self.tray_state = Some(model);
+        match crate::windows::tray::MenuModel::from_service(&self.service) {
+            Ok(model) => self.tray_state = Some(model),
+            Err(error) => self.service.diagnostics().tray_error(&format!(
+                "failed to refresh tray state; keeping the last usable menu: {error}"
+            )),
         }
     }
 
@@ -517,21 +524,7 @@ mod tests {
     use super::RuntimeDriver;
     use super::{MessageLoop, RuntimeEvent, dispatch_trigger};
 
-    struct DisabledAutostart;
-
-    impl Autostart for DisabledAutostart {
-        fn status(&self) -> Result<bool, AutostartError> {
-            Ok(false)
-        }
-
-        fn enable(&self) -> Result<(), AutostartError> {
-            Ok(())
-        }
-
-        fn disable(&self) -> Result<(), AutostartError> {
-            Ok(())
-        }
-    }
+    use crate::windows::test_support::DisabledAutostart;
 
     #[derive(Default)]
     struct StatefulAutostart(Mutex<bool>);
@@ -564,6 +557,32 @@ mod tests {
         }
 
         fn disable(&self) -> Result<(), AutostartError> {
+            Ok(())
+        }
+    }
+
+    #[derive(Default)]
+    struct FlakyAutostart {
+        fail_status: std::sync::atomic::AtomicBool,
+        enabled: std::sync::atomic::AtomicBool,
+    }
+
+    impl Autostart for FlakyAutostart {
+        fn status(&self) -> Result<bool, AutostartError> {
+            if self.fail_status.load(Ordering::SeqCst) {
+                Err(AutostartError::Environment("status refresh failed".into()))
+            } else {
+                Ok(self.enabled.load(Ordering::SeqCst))
+            }
+        }
+
+        fn enable(&self) -> Result<(), AutostartError> {
+            self.enabled.store(true, Ordering::SeqCst);
+            Ok(())
+        }
+
+        fn disable(&self) -> Result<(), AutostartError> {
+            self.enabled.store(false, Ordering::SeqCst);
             Ok(())
         }
     }
@@ -648,44 +667,21 @@ mod tests {
 
     struct CountingNative {
         foreground_calls: Arc<AtomicUsize>,
-        window_requests: Arc<Mutex<Vec<WindowRequest>>>,
+        placed_positions: Arc<Mutex<Vec<NativeWindowPosition>>>,
     }
 
     impl CountingNative {
         fn new(foreground_calls: Arc<AtomicUsize>) -> Self {
             Self {
                 foreground_calls,
-                window_requests: Arc::default(),
+                placed_positions: Arc::default(),
             }
         }
-
-        fn with_requests(
-            foreground_calls: Arc<AtomicUsize>,
-            window_requests: Arc<Mutex<Vec<WindowRequest>>>,
-        ) -> Self {
-            Self {
-                foreground_calls,
-                window_requests,
-            }
-        }
-    }
-
-    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-    enum WindowRequest {
-        Foreground,
-        FrameBounds,
-        WindowRect,
-        WorkAreas,
-        Place,
     }
 
     impl WindowsNative for CountingNative {
         fn foreground_window(&self) -> Result<Option<NativeForegroundWindow>, NativeError> {
             self.foreground_calls.fetch_add(1, Ordering::SeqCst);
-            self.window_requests
-                .lock()
-                .expect("window request mutex")
-                .push(WindowRequest::Foreground);
             Ok(Some(NativeForegroundWindow {
                 handle: 7,
                 identity: NativeWindowHandle(7),
@@ -694,10 +690,6 @@ mod tests {
         }
 
         fn extended_frame_bounds(&self, _window: NativeWindowHandle) -> Result<Rect, NativeError> {
-            self.window_requests
-                .lock()
-                .expect("window request mutex")
-                .push(WindowRequest::FrameBounds);
             Ok(Rect {
                 x: 0,
                 y: 0,
@@ -707,10 +699,6 @@ mod tests {
         }
 
         fn window_rect(&self, _window: NativeWindowHandle) -> Result<Rect, NativeError> {
-            self.window_requests
-                .lock()
-                .expect("window request mutex")
-                .push(WindowRequest::WindowRect);
             Ok(Rect {
                 x: -8,
                 y: -31,
@@ -720,10 +708,6 @@ mod tests {
         }
 
         fn work_areas(&self) -> Result<Vec<NativeWorkArea>, NativeError> {
-            self.window_requests
-                .lock()
-                .expect("window request mutex")
-                .push(WindowRequest::WorkAreas);
             Ok(vec![NativeWorkArea {
                 display_id: 0x1001,
                 rect: Rect {
@@ -739,12 +723,12 @@ mod tests {
         fn place_window(
             &self,
             _window: NativeWindowHandle,
-            _target: NativeWindowPosition,
+            target: NativeWindowPosition,
         ) -> Result<(), NativeError> {
-            self.window_requests
+            self.placed_positions
                 .lock()
-                .expect("window request mutex")
-                .push(WindowRequest::Place);
+                .expect("placement mutex")
+                .push(target);
             Ok(())
         }
     }
@@ -780,13 +764,10 @@ mod tests {
     }
 
     #[test]
-    fn a_control_message_reaches_the_service_only_through_the_shared_message_loop() {
+    fn paused_trigger_is_ignored_and_resume_centers_once() {
         let foreground_calls = Arc::new(AtomicUsize::new(0));
-        let window_requests = Arc::new(Mutex::new(Vec::new()));
-        let native = CountingNative::with_requests(
-            Arc::clone(&foreground_calls),
-            Arc::clone(&window_requests),
-        );
+        let native = CountingNative::new(Arc::clone(&foreground_calls));
+        let placed_positions = Arc::clone(&native.placed_positions);
         let service = crate::application::ApplicationService::new(
             WindowsWindowSystem::new(native),
             DisabledAutostart,
@@ -795,30 +776,17 @@ mod tests {
         let registration = crate::windows::hotkey::HotkeyRegistration::synthetic(true);
 
         assert!(message_loop.dispatch(RuntimeEvent::Control(Request::Pause)));
-        assert!(
-            window_requests
-                .lock()
-                .expect("window request mutex")
-                .is_empty()
-        );
         assert!(registration.is_registered());
 
         assert!(message_loop.dispatch(RuntimeEvent::Hotkey));
-        assert_eq!(*window_requests.lock().expect("window request mutex"), []);
+        assert!(placed_positions.lock().expect("placement mutex").is_empty());
         assert!(registration.is_registered());
 
         assert!(message_loop.dispatch(RuntimeEvent::Control(Request::Resume)));
         assert!(message_loop.dispatch(RuntimeEvent::Hotkey));
-        assert_eq!(
-            *window_requests.lock().expect("window request mutex"),
-            [
-                WindowRequest::Foreground,
-                WindowRequest::FrameBounds,
-                WindowRequest::WindowRect,
-                WindowRequest::WorkAreas,
-                WindowRequest::Place
-            ]
-        );
+        let positions = placed_positions.lock().expect("placement mutex");
+        assert_eq!(positions.len(), 1);
+        assert_eq!((positions[0].x, positions[0].y), (442, 319));
         assert!(registration.is_registered());
     }
 
@@ -939,6 +907,105 @@ mod tests {
             b"ERR\n"
         );
         assert!(!message_loop.tray_state().expect("tray state").items[1].checked);
+    }
+
+    #[test]
+    fn failed_tray_refresh_is_logged_and_later_cli_refresh_recovers() {
+        use std::sync::mpsc;
+
+        let diagnostics = CapturedDiagnostics::default();
+        let autostart = Arc::new(FlakyAutostart::default());
+        autostart.fail_status.store(true, Ordering::SeqCst);
+        let service = crate::application::ApplicationService::with_diagnostics(
+            WindowsWindowSystem::new(CountingNative::new(Arc::default())),
+            Arc::clone(&autostart),
+            diagnostics.clone(),
+        );
+        let initial = crate::windows::tray::MenuModel::new(service.state(), false);
+        let mut message_loop = MessageLoop::new(service).with_tray_state(initial.clone());
+        let (reply, response) = mpsc::channel();
+
+        assert!(message_loop.dispatch(RuntimeEvent::ControlBytes {
+            bytes: b"status\n".to_vec(),
+            reply,
+        }));
+        assert_eq!(response.recv().expect("status response").response, b"ERR\n");
+        assert_eq!(
+            message_loop.tray_state(),
+            Some(&initial),
+            "a failed refresh must retain the last usable menu"
+        );
+        assert!(
+            diagnostics
+                .messages()
+                .iter()
+                .any(|message| message.contains("failed to refresh tray state")),
+            "tray refresh failure must be observable"
+        );
+
+        autostart.fail_status.store(false, Ordering::SeqCst);
+        let (reply, response) = mpsc::channel();
+        assert!(message_loop.dispatch(RuntimeEvent::ControlBytes {
+            bytes: b"status\n".to_vec(),
+            reply,
+        }));
+        assert_eq!(
+            response.recv().expect("recovered status response").response,
+            b"OK\nrunning (active)\ntrigger: Ctrl+Alt+C\nautostart: off\n"
+        );
+        assert_eq!(
+            message_loop.tray_state(),
+            Some(&crate::windows::tray::MenuModel::new(
+                RunState::Active,
+                false
+            ))
+        );
+    }
+
+    #[test]
+    fn failed_tray_refresh_does_not_block_pause_resume_or_trigger() {
+        let diagnostics = CapturedDiagnostics::default();
+        let autostart = Arc::new(FlakyAutostart::default());
+        autostart.fail_status.store(true, Ordering::SeqCst);
+        let service = crate::application::ApplicationService::with_diagnostics(
+            WindowsWindowSystem::new(CountingNative::new(Arc::default())),
+            autostart,
+            diagnostics,
+        );
+        let initial = crate::windows::tray::MenuModel::new(service.state(), false);
+        let mut message_loop = MessageLoop::new(service).with_tray_state(initial);
+
+        assert!(message_loop.dispatch(RuntimeEvent::Control(Request::Pause)));
+        assert_eq!(message_loop.service().state(), RunState::Paused);
+        assert!(message_loop.dispatch(RuntimeEvent::Control(Request::Resume)));
+        assert_eq!(message_loop.service().state(), RunState::Active);
+        assert!(message_loop.dispatch(RuntimeEvent::Hotkey));
+    }
+
+    #[test]
+    fn failed_direct_service_transition_is_logged_and_core_stays_serviceable() {
+        let diagnostics = CapturedDiagnostics::default();
+        let service = crate::application::ApplicationService::with_diagnostics(
+            WindowsWindowSystem::new(CountingNative::new(Arc::default())),
+            FailingAutostart,
+            diagnostics.clone(),
+        );
+        let mut message_loop = MessageLoop::new(service);
+
+        assert!(
+            message_loop.dispatch(RuntimeEvent::Control(Request::Autostart(
+                crate::application::AutostartRequest::On
+            )))
+        );
+        assert!(
+            diagnostics
+                .messages()
+                .iter()
+                .any(|message| message.contains("autostart operation failed")),
+            "direct service transition error must be observable"
+        );
+        assert!(message_loop.dispatch(RuntimeEvent::Control(Request::Pause)));
+        assert_eq!(message_loop.service().state(), RunState::Paused);
     }
 
     #[cfg(target_os = "windows")]
@@ -1356,7 +1423,7 @@ mod tests {
                 diagnostics.control_error(&format!("{step}: {error}"))
             });
         assert_eq!(attempted.len(), 3);
-        assert_eq!(ipc.events(), ["ipc"]);
+        assert!(ipc.closed());
         assert_eq!(
             diagnostics.messages(),
             ["release hotkey: hotkey release failed"]

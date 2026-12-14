@@ -62,6 +62,7 @@ SMARTSCREEN = (
 COMMANDS = (
     "blocked-notes",
     "promote-section",
+    "validate-support-wording",
     "validate-record",
     "verify-release-assets",
     "verify-artifact-manifest",
@@ -301,6 +302,39 @@ def append_promoted_section(
     )
 
 
+def validate_support_wording(root: Path, *, promoted: bool) -> None:
+    english = (root / "README.md").read_text(encoding="utf-8")
+    chinese = (root / "README.zh-CN.md").read_text(encoding="utf-8")
+    english_supported = re.search(
+        r"(?i)\bWindows\b[^.\n]{0,100}\b(?:is|are)\b[^.\n]{0,50}"
+        r"\b(?:supported|a \*\*Supported platform\*\*)\b",
+        english,
+    )
+    chinese_supported = "支持 Windows" in chinese
+    if promoted:
+        if english_supported is None or not chinese_supported:
+            raise ReleaseGateError(
+                "physical promotion requires both READMEs to claim Windows 11 x64 support"
+            )
+        return
+    has_english_disclaimer = (
+        re.search(r"(?i)\bWindows\b[^.\n]{0,100}\bnot supported\b", english)
+        is not None
+    )
+    if (english_supported is not None and not has_english_disclaimer) or chinese_supported:
+        raise ReleaseGateError(
+            "README support wording claims Windows support before physical acceptance"
+        )
+    if not has_english_disclaimer:
+        raise ReleaseGateError(
+            "English README must retain Windows as unsupported before physical acceptance"
+        )
+    if "Windows" not in chinese or "不在支持范围内" not in chinese:
+        raise ReleaseGateError(
+            "Chinese README must retain Windows as unsupported before physical acceptance"
+        )
+
+
 def validate_record_binding(
     path: Path,
     *,
@@ -508,6 +542,10 @@ def main() -> None:
     block_parser.add_argument("--record", required=True)
     block_parser.add_argument("--record-commit", required=True)
     block_parser.add_argument("--release-tag", required=True)
+    support_parser = subcommands.add_parser("validate-support-wording")
+    support_parser.add_argument(
+        "--promoted", choices=("internal", "physical-acceptance"), required=True
+    )
     validate_parser = subcommands.add_parser("validate-record")
     validate_parser.add_argument("--record", required=True, type=Path)
     validate_parser.add_argument("--release-tag", required=True)
@@ -543,6 +581,14 @@ def main() -> None:
             )
         except ReleaseGateError as error:
             raise SystemExit(f"Windows promotion record failed: {error}") from error
+    elif arguments.command == "validate-support-wording":
+        try:
+            validate_support_wording(
+                Path(__file__).resolve().parent.parent,
+                promoted=arguments.promoted == "physical-acceptance",
+            )
+        except ReleaseGateError as error:
+            raise SystemExit(f"Windows support wording check failed: {error}") from error
     elif arguments.command == "verify-release-assets":
         try:
             state = verify_release_assets(

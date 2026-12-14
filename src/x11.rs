@@ -1682,6 +1682,14 @@ mod tests {
 
         set_cardinal(&connection, root, atoms.current_desktop, &[1]);
         set_cardinal(&connection, root, atoms.number_of_desktops, &[2]);
+        connection
+            .delete_property(
+                root,
+                intern(&connection, "_GTK_WORKAREAS_D1").expect("intern GTK desktop 1"),
+            )
+            .expect("delete GTK desktop work area")
+            .check()
+            .expect("GTK desktop work area deleted");
         let system = X11WindowSystem {
             connection,
             root,
@@ -2015,6 +2023,26 @@ mod tests {
     fn isolated_x11_test_lock() -> std::sync::MutexGuard<'static, ()> {
         static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
         LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn subscribe_to_root_move_messages(
+        connection: &RustConnection,
+        root: Window,
+        window_manager_owns_redirect: bool,
+    ) {
+        let mask = if window_manager_owns_redirect {
+            EventMask::SUBSTRUCTURE_NOTIFY
+        } else {
+            EventMask::SUBSTRUCTURE_REDIRECT
+        };
+        connection
+            .change_window_attributes(
+                root,
+                &x11rb::protocol::xproto::ChangeWindowAttributesAux::new().event_mask(mask),
+            )
+            .expect("subscribe to root move messages")
+            .check()
+            .expect("root event subscription accepted");
     }
 
     fn set_minimal_ewmh_root(connection: &RustConnection, root: Window, atoms: &Atoms) {
@@ -2385,15 +2413,7 @@ mod tests {
         let atoms = Atoms::intern(&client).expect("intern EWMH atoms");
         set_minimal_ewmh_root(&client, root, &atoms);
         let window = make_managed_normal_window(&client, root, &atoms, 20, 30, 700, 1_200);
-        client
-            .change_window_attributes(
-                root,
-                &x11rb::protocol::xproto::ChangeWindowAttributesAux::new()
-                    .event_mask(EventMask::SUBSTRUCTURE_REDIRECT),
-            )
-            .expect("subscribe to root move messages")
-            .check()
-            .expect("root event subscription accepted");
+        subscribe_to_root_move_messages(&client, root, true);
         set_property32(
             &client,
             root,
@@ -2517,15 +2537,7 @@ mod tests {
             intern(&client, "_GTK_WORKAREAS_D0").expect("intern GTK desktop 0"),
             &[70, 27, 1_210, 997],
         );
-        client
-            .change_window_attributes(
-                root,
-                &x11rb::protocol::xproto::ChangeWindowAttributesAux::new()
-                    .event_mask(EventMask::SUBSTRUCTURE_REDIRECT),
-            )
-            .expect("subscribe to root move messages")
-            .check()
-            .expect("root event subscription accepted");
+        subscribe_to_root_move_messages(&client, root, true);
         client.sync().expect("publish Weixin fixture");
         let system = X11WindowSystem {
             connection,
@@ -2996,15 +3008,7 @@ mod tests {
         let atoms = Atoms::intern(&connection).expect("intern EWMH atoms");
         set_minimal_ewmh_root(&client, root, &atoms);
         let window = make_managed_normal_window(&client, root, &atoms, 50, 60, 500, 300);
-        client
-            .change_window_attributes(
-                root,
-                &x11rb::protocol::xproto::ChangeWindowAttributesAux::new()
-                    .event_mask(EventMask::SUBSTRUCTURE_REDIRECT),
-            )
-            .expect("subscribe to root move messages")
-            .check()
-            .expect("root event subscription accepted");
+        subscribe_to_root_move_messages(&client, root, true);
         set_property32(
             &client,
             root,
@@ -3086,15 +3090,7 @@ mod tests {
         let atoms = Atoms::intern(&client).expect("intern EWMH atoms");
         set_minimal_ewmh_root(&client, root, &atoms);
 
-        client
-            .change_window_attributes(
-                root,
-                &x11rb::protocol::xproto::ChangeWindowAttributesAux::new()
-                    .event_mask(EventMask::SUBSTRUCTURE_REDIRECT),
-            )
-            .expect("subscribe to root move messages")
-            .check()
-            .expect("root event subscription accepted");
+        subscribe_to_root_move_messages(&client, root, true);
 
         let normal = make_managed_normal_window(&client, root, &atoms, 100, 120, 400, 300);
         set_property32(

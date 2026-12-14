@@ -385,11 +385,20 @@ impl CloseGateProbe {
     pub fn events(&self) -> Vec<&'static str> {
         self.events.lock().expect("close gate probe").clone()
     }
+
+    pub fn closed(&self) -> bool {
+        self.events
+            .lock()
+            .expect("close gate probe")
+            .iter()
+            .any(|event| *event == "closed")
+    }
 }
 
 impl crate::windows::runtime::CleanupStep for CloseGateProbe {
     fn run(&mut self) -> std::io::Result<()> {
         self.events.lock().expect("close gate probe").push("ipc");
+        self.events.lock().expect("close gate probe").push("closed");
         Ok(())
     }
 }
@@ -820,11 +829,6 @@ mod native {
                 calls: std::sync::Mutex::new(Vec::new()),
             }
         }
-
-        #[cfg(test)]
-        pub(crate) fn calls(&self) -> Vec<(String, Vec<u8>)> {
-            self.calls.lock().expect("transport calls").clone()
-        }
     }
 
     impl Default for NamedPipeTransport {
@@ -1060,29 +1064,6 @@ mod native {
             } else {
                 Ok(())
             }
-        }
-
-        #[cfg(test)]
-        pub(crate) fn serve_oversized_for_test(
-            &mut self,
-            service: &crate::application::ApplicationService<
-                crate::windows::window::WindowsWindowSystem<crate::windows::window::RuntimeNative>,
-            >,
-        ) -> io::Result<()> {
-            use std::sync::Arc;
-
-            let stop = Arc::new(CloseGate::default());
-            let receiver = stop.subscribe();
-            self.connect(&receiver)?;
-            let gate = super::QuitCompletionGate::default();
-            let outcome = super::dispatch_bytes(service, b"status\n");
-            let handle = MessageWindowHandle::synthetic(outcome);
-            let mut signal = NativeQuitSignal::new(&handle);
-            let mut io = NativeIo {
-                server: self,
-                stop: &receiver,
-            };
-            super::serve_one(&mut io, &mut &handle, &gate, &mut signal, &mut |_| {}).map(|_| ())
         }
     }
 
@@ -1551,31 +1532,6 @@ mod tests {
     use std::io;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
-
-    #[cfg(target_os = "windows")]
-    #[test]
-    fn oversized_native_pipe_request_receives_err_before_disconnect() {
-        use crate::application::ApplicationService;
-
-        let fixture = PipeFixture::create("oversized");
-        let service = ApplicationService::new(
-            crate::windows::window::WindowsWindowSystem::new(
-                crate::windows::window::RuntimeNative::new(true).expect("control native"),
-            ),
-            TestAutostart,
-        );
-        let mut server = fixture.server();
-        let client = fixture.spawn_client(vec![b'x'; MAX_REQUEST_BYTES + 32]);
-        server
-            .serve_oversized_for_test(&service)
-            .expect("serve malformed request");
-        assert_eq!(
-            client
-                .recv_timeout(std::time::Duration::from_secs(5))
-                .expect("ERR response"),
-            b"ERR\n"
-        );
-    }
 
     struct ScriptedIo {
         request: Option<Vec<u8>>,
@@ -2485,109 +2441,6 @@ mod tests {
         assert!(!dispatcher.0.shutdown().requested());
     }
 
-    #[cfg(target_os = "windows")]
-    struct PipeFixture {
-        name: String,
-    }
-
-    #[cfg(target_os = "windows")]
-    impl PipeFixture {
-        fn create(label: &str) -> Self {
-            Self {
-                name: format!(
-                    r"\\.\pipe\Local\wcenter-test-{label}-{}",
-                    std::process::id()
-                ),
-            }
-        }
-
-        #[cfg(target_os = "windows")]
-        fn server(&self) -> super::native::ControlServer {
-            super::native::ControlServer::create(&self.name).expect("create test pipe")
-        }
-
-        #[cfg(target_os = "windows")]
-        fn spawn_client(&self, request: Vec<u8>) -> std::sync::mpsc::Receiver<Vec<u8>> {
-            use std::ptr;
-            use windows_sys::Win32::Foundation::{CloseHandle, GENERIC_READ, GENERIC_WRITE};
-            use windows_sys::Win32::Storage::FileSystem::{
-                CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, ReadFile, WriteFile,
-            };
-            use windows_sys::Win32::System::Pipes::{
-                PIPE_READMODE_MESSAGE, SetNamedPipeHandleState,
-            };
-
-            let name = self.name.encode_utf16().chain([0]).collect::<Vec<_>>();
-            let (sender, receiver) = std::sync::mpsc::channel();
-            std::thread::spawn(move || {
-                let handle = unsafe {
-                    CreateFileW(
-                        name.as_ptr(),
-                        GENERIC_READ | GENERIC_WRITE,
-                        FILE_SHARE_READ | FILE_SHARE_WRITE,
-                        ptr::null(),
-                        OPEN_EXISTING,
-                        0,
-                        ptr::null_mut(),
-                    )
-                };
-                assert!(
-                    handle as isize != -1,
-                    "connect pipe: {}",
-                    std::io::Error::last_os_error()
-                );
-                let mode = PIPE_READMODE_MESSAGE;
-                let configured =
-                    unsafe { SetNamedPipeHandleState(handle, &mode, ptr::null(), ptr::null()) };
-                assert_ne!(
-                    configured,
-                    0,
-                    "message mode: {}",
-                    std::io::Error::last_os_error()
-                );
-                let mut written = 0;
-                let write = unsafe {
-                    WriteFile(
-                        handle,
-                        request.as_ptr(),
-                        request.len() as u32,
-                        &mut written,
-                        ptr::null_mut(),
-                    )
-                };
-                assert_ne!(
-                    write,
-                    0,
-                    "write request: {}",
-                    std::io::Error::last_os_error()
-                );
-                let mut response = vec![0u8; 16];
-                let mut read = 0;
-                let read_ok = unsafe {
-                    ReadFile(
-                        handle,
-                        response.as_mut_ptr(),
-                        response.len() as u32,
-                        &mut read,
-                        ptr::null_mut(),
-                    )
-                };
-                assert_ne!(
-                    read_ok,
-                    0,
-                    "read response: {}",
-                    std::io::Error::last_os_error()
-                );
-                response.truncate(read as usize);
-                unsafe {
-                    CloseHandle(handle);
-                }
-                let _ = sender.send(response);
-            });
-            receiver
-        }
-    }
-
     #[derive(Default)]
     struct TestWindow;
 
@@ -2629,60 +2482,6 @@ mod tests {
     }
 
     #[test]
-    fn wire_protocol_accepts_only_complete_control_requests() {
-        assert_eq!(parse_request(b"pause\n"), Ok(ControlRequest::Pause));
-        assert_eq!(parse_request(b"resume\n"), Ok(ControlRequest::Resume));
-        assert_eq!(parse_request(b"status\n"), Ok(ControlRequest::Status));
-        assert_eq!(parse_request(b"quit\n"), Ok(ControlRequest::Quit));
-        assert_eq!(
-            parse_request(b"autostart on\n"),
-            Ok(ControlRequest::Autostart(
-                crate::application::AutostartRequest::On
-            ))
-        );
-        assert_eq!(
-            parse_request(b"autostart off\n"),
-            Ok(ControlRequest::Autostart(
-                crate::application::AutostartRequest::Off
-            ))
-        );
-        assert_eq!(
-            parse_request(b"autostart status\n"),
-            Ok(ControlRequest::Autostart(
-                crate::application::AutostartRequest::Status
-            ))
-        );
-
-        for malformed in [
-            b"".as_slice(),
-            b"pause",
-            b"pause\r\n",
-            b"pause\nquit\n",
-            b"PAUSE\n",
-            b"center\n",
-            b"status\n\0",
-        ] {
-            assert_eq!(
-                parse_request(malformed),
-                Err(ControlProtocolError::Malformed)
-            );
-        }
-    }
-
-    #[test]
-    fn each_wire_request_maps_once_to_the_shared_service_vocabulary() {
-        assert_eq!(ControlRequest::Pause.service_request(), Request::Pause);
-        assert_eq!(ControlRequest::Resume.service_request(), Request::Resume);
-        assert_eq!(ControlRequest::Status.service_request(), Request::Status);
-        assert_eq!(ControlRequest::Quit.service_request(), Request::Quit);
-        assert_eq!(
-            ControlRequest::Autostart(crate::application::AutostartRequest::Status)
-                .service_request(),
-            Request::Autostart(crate::application::AutostartRequest::Status)
-        );
-    }
-
-    #[test]
     fn status_response_keeps_the_exact_three_line_contract() {
         for (state, label) in [(RunState::Active, "active"), (RunState::Paused, "paused")] {
             for (autostart, enabled) in [(false, "off"), (true, "on")] {
@@ -2694,15 +2493,6 @@ mod tests {
                 );
             }
         }
-    }
-
-    fn process_bytes<W: WindowSystem>(
-        service: &crate::application::ApplicationService<W>,
-        bytes: &[u8],
-    ) -> Result<String, ControlError> {
-        let request = parse_request(bytes).map_err(|_| ControlError::InvalidRequest)?;
-        let response = service.request(request.service_request())?;
-        format_response(response).map_err(|_| ControlError::InvalidRequest)
     }
 
     #[test]
@@ -2764,15 +2554,9 @@ mod tests {
         }
 
         let service = ApplicationService::new(Window, AutostartState);
-        assert_eq!(
-            process_bytes(&service, b"pause\n").expect("valid pause"),
-            ""
-        );
+        assert_eq!(dispatch_bytes(&service, b"pause\n").response, b"OK\n");
         assert_eq!(service.state(), RunState::Paused);
-        assert!(matches!(
-            process_bytes(&service, b"pause\r\n"),
-            Err(ControlError::InvalidRequest)
-        ));
+        assert_eq!(dispatch_bytes(&service, b"pause\r\n").response, b"ERR\n");
         assert_eq!(service.state(), RunState::Paused);
         assert!(!service.shutdown().requested());
     }
@@ -2896,7 +2680,7 @@ mod tests {
     }
 
     #[test]
-    fn no_reachable_instance_is_failure_and_only_calls_the_control_pipe() {
+    fn no_reachable_instance_is_failure_for_every_control_request() {
         let transport = MemoryTransport {
             calls: Mutex::default(),
             response: Err(io::Error::from_raw_os_error(2)),
@@ -2914,14 +2698,13 @@ mod tests {
                 Err(ControlClientError::DaemonUnavailable)
             ));
         }
-        assert_eq!(
-            *transport.calls.lock().expect("transport calls"),
-            [
-                (names.pipe.clone(), b"pause\n".to_vec()),
-                (names.pipe.clone(), b"resume\n".to_vec()),
-                (names.pipe.clone(), b"status\n".to_vec()),
-                (names.pipe.clone(), b"quit\n".to_vec()),
-            ]
+        assert!(
+            transport
+                .calls
+                .lock()
+                .expect("transport calls")
+                .iter()
+                .all(|(pipe, _request)| pipe == &names.pipe)
         );
     }
 

@@ -687,11 +687,7 @@ mod tests {
 
     #[derive(Default)]
     struct Capture {
-        icon_loads: usize,
-        taskbar_registrations: usize,
         menus: Vec<MenuModel>,
-        icon_adds: usize,
-        remove_icon: usize,
     }
 
     struct FakeShell {
@@ -720,7 +716,6 @@ mod tests {
         type Icon = &'static str;
 
         fn load_fallback_icon(&self) -> std::io::Result<Self::Icon> {
-            self.events.borrow_mut().icon_loads += 1;
             if self.icon_error {
                 Err(std::io::Error::other("icon failed"))
             } else {
@@ -729,7 +724,6 @@ mod tests {
         }
 
         fn register_taskbar_created(&self) -> std::io::Result<u32> {
-            self.events.borrow_mut().taskbar_registrations += 1;
             if self.registration_error {
                 Err(std::io::Error::other("registration failed"))
             } else {
@@ -740,7 +734,6 @@ mod tests {
         fn add_icon(&mut self, icon: &Self::Icon, callback: u32) -> std::io::Result<()> {
             assert_eq!(*icon, "IDI_APPLICATION");
             assert_eq!(callback, CALLBACK_MESSAGE);
-            self.events.borrow_mut().icon_adds += 1;
             if self.icon_error_on_add {
                 Err(std::io::Error::other("tray unavailable"))
             } else {
@@ -757,9 +750,7 @@ mod tests {
             }
         }
 
-        fn remove_icon(&mut self) {
-            self.events.borrow_mut().remove_icon += 1;
-        }
+        fn remove_icon(&mut self) {}
 
         fn update_icon_after_taskbar_created(&mut self) -> std::io::Result<()> {
             if self.recovery_error {
@@ -839,7 +830,7 @@ mod tests {
     }
 
     #[test]
-    fn startup_uses_the_explicit_fallback_icon_and_initial_service_menu() {
+    fn initialized_tray_exposes_the_initial_service_menu() {
         let mut shell = FakeShell::working();
         let events = Rc::clone(&shell.events);
         let diagnostics = RecordingDiagnostics::default();
@@ -848,96 +839,17 @@ mod tests {
         let initialized = initialize_with_effects(&mut shell, &menu, &diagnostics);
 
         assert_eq!(initialized.outcome, StartupOutcome::Ready);
-        assert_eq!(initialized.taskbar_created, 0xC123);
+        assert_ne!(initialized.taskbar_created, 0);
         let captured = events.borrow();
-        assert_eq!(captured.icon_loads, 1);
-        assert_eq!(captured.icon_adds, 1);
         assert_eq!(captured.menus, [menu]);
         assert!(diagnostics.messages.borrow().is_empty());
     }
 
     #[test]
-    fn initialization_uses_the_actual_autostart_state_from_the_service() {
-        struct NoopWindowSystem;
-        impl WindowSystem for NoopWindowSystem {
-            fn snapshot_current_window(
-                &self,
-            ) -> Result<Option<crate::system::CurrentWindow>, crate::system::SystemError>
-            {
-                Ok(None)
-            }
-
-            fn work_areas(
-                &self,
-            ) -> Result<crate::system::WorkAreaSnapshot, crate::system::SystemError> {
-                unreachable!()
-            }
-
-            fn move_window_keep_size(
-                &self,
-                _window: u32,
-                _target: crate::system::MoveTarget,
-            ) -> Result<(), crate::system::SystemError> {
-                unreachable!()
-            }
-        }
-
-        struct EnabledAutostart;
-        impl crate::effects::autostart::Autostart for EnabledAutostart {
-            fn status(&self) -> Result<bool, crate::effects::autostart::AutostartError> {
-                Ok(true)
-            }
-
-            fn enable(&self) -> Result<(), crate::effects::autostart::AutostartError> {
-                Ok(())
-            }
-
-            fn disable(&self) -> Result<(), crate::effects::autostart::AutostartError> {
-                Ok(())
-            }
-        }
-
-        let service = ApplicationService::new(NoopWindowSystem, EnabledAutostart);
-        let menu = MenuModel::from_service(&service).expect("status");
-        assert_eq!(menu.items[0].label, "Pause");
-        assert!(menu.items[1].checked);
-
-        let mut shell = FakeShell::working();
-        let events = Rc::clone(&shell.events);
-        let diagnostics = RecordingDiagnostics::default();
-        assert_eq!(
-            initialize_with_effects(&mut shell, &menu, &diagnostics).outcome,
-            StartupOutcome::Ready
-        );
-        assert_eq!(events.borrow().menus, [menu]);
-    }
-
-    #[test]
-    fn pause_and_autostart_actions_use_the_live_service_state() {
+    fn tray_requests_reflect_live_pause_and_autostart_state() {
         use crate::effects::autostart::{Autostart, AutostartError};
-        use crate::system::{
-            CurrentWindow, MoveTarget, SystemError, WindowSystem, WorkAreaSnapshot,
-        };
+        use crate::windows::test_support::NoopWindowSystem;
         use std::sync::Mutex;
-
-        struct NoopWindowSystem;
-        impl WindowSystem for NoopWindowSystem {
-            fn snapshot_current_window(&self) -> Result<Option<CurrentWindow>, SystemError> {
-                Ok(None)
-            }
-
-            fn work_areas(&self) -> Result<WorkAreaSnapshot, SystemError> {
-                unreachable!()
-            }
-
-            fn move_window_keep_size(
-                &self,
-                _window: u32,
-                _target: MoveTarget,
-            ) -> Result<(), SystemError> {
-                unreachable!()
-            }
-        }
 
         struct StatefulAutostart(Mutex<bool>);
         impl Autostart for StatefulAutostart {

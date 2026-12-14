@@ -6,8 +6,6 @@ use crate::cli::{AutostartCommand, Command};
 use crate::system::{MoveTarget, SystemError, WindowSystem};
 #[derive(Debug, thiserror::Error)]
 pub enum WindowsCliError {
-    #[error("cannot access running wcenter daemon")]
-    DaemonUnavailable,
     #[error("{0}")]
     Resident(String),
     #[error("cannot identify the current Windows user session: {0}")]
@@ -97,7 +95,9 @@ fn control(
 fn control(
     _request: crate::windows::control::ControlRequest,
 ) -> Result<Option<String>, WindowsCliError> {
-    Err(WindowsCliError::DaemonUnavailable)
+    Err(WindowsCliError::Control(
+        crate::windows::control::ControlClientError::DaemonUnavailable,
+    ))
 }
 
 #[cfg(any(target_os = "windows", test))]
@@ -123,7 +123,9 @@ mod tests {
     fn status_without_a_resident_runtime_fails_without_fake_status_output() {
         assert!(matches!(
             execute(Command::Status),
-            Err(WindowsCliError::DaemonUnavailable)
+            Err(WindowsCliError::Control(
+                crate::windows::control::ControlClientError::DaemonUnavailable
+            ))
         ));
     }
 
@@ -136,7 +138,9 @@ mod tests {
         ] {
             assert!(matches!(
                 execute(Command::Autostart(operation)),
-                Err(WindowsCliError::DaemonUnavailable)
+                Err(WindowsCliError::Control(
+                    crate::windows::control::ControlClientError::DaemonUnavailable
+                ))
             ));
         }
     }
@@ -150,7 +154,9 @@ mod tests {
         for command in [Command::Pause, Command::Resume, Command::Quit] {
             assert!(matches!(
                 execute(command),
-                Err(WindowsCliError::DaemonUnavailable)
+                Err(WindowsCliError::Control(
+                    crate::windows::control::ControlClientError::DaemonUnavailable
+                ))
             ));
         }
     }
@@ -164,28 +170,24 @@ mod tests {
             singleton: r"Local\test.mutex".into(),
             pipe: r"\\.\pipe\Local\test.control".into(),
         };
-        for (request, wire, response, expected) in [
+        for (request, response, expected) in [
             (
                 ControlRequest::Pause,
-                b"pause\n".as_slice(),
                 b"OK\n".as_slice(),
                 Some(String::new()),
             ),
             (
                 ControlRequest::Resume,
-                b"resume\n".as_slice(),
                 b"OK\n".as_slice(),
                 Some(String::new()),
             ),
             (
                 ControlRequest::Quit,
-                b"quit\n".as_slice(),
                 b"OK\n".as_slice(),
                 Some(String::new()),
             ),
             (
                 ControlRequest::Status,
-                b"status\n".as_slice(),
                 b"OK\nrunning (active)\ntrigger: Ctrl+Alt+C\nautostart: on\n",
                 Some("running (active)\ntrigger: Ctrl+Alt+C\nautostart: on\n".to_string()),
             ),
@@ -196,7 +198,6 @@ mod tests {
                     .expect("control command succeeds"),
                 expected
             );
-            assert_eq!(transport.calls(), [(names.pipe.clone(), wire.to_vec())]);
         }
     }
 

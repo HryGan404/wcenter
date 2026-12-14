@@ -97,6 +97,7 @@ jobs:
         id: windows-acceptance
         run: |
           python3 ./scripts/windows-release.py blocked-notes dist/release-notes.md
+          python3 ./scripts/windows-release.py validate-support-wording --promoted internal
           platform_notes=dist/release-notes.md
           printf 'platform_notes=%s\n' "$platform_notes" >> "$GITHUB_OUTPUT"
       - run: cargo fmt --check

@@ -10,3 +10,47 @@ pub mod path;
 pub mod runtime;
 pub mod tray;
 pub mod window;
+
+#[cfg(test)]
+pub(crate) mod test_support {
+    use crate::effects::autostart::{Autostart, AutostartError};
+    use crate::system::{MoveTarget, SystemError, WindowSystem, WorkAreaSnapshot};
+
+    pub(crate) struct NoopWindowSystem;
+
+    impl WindowSystem for NoopWindowSystem {
+        fn snapshot_current_window(
+            &self,
+        ) -> Result<Option<crate::system::CurrentWindow>, SystemError> {
+            Ok(None)
+        }
+
+        fn work_areas(&self) -> Result<WorkAreaSnapshot, SystemError> {
+            unreachable!("a no-current-window trigger must not read Work areas")
+        }
+
+        fn move_window_keep_size(
+            &self,
+            _window: u32,
+            _target: MoveTarget,
+        ) -> Result<(), SystemError> {
+            unreachable!("a no-current-window trigger must not place a window")
+        }
+    }
+
+    pub(crate) struct DisabledAutostart;
+
+    impl Autostart for DisabledAutostart {
+        fn status(&self) -> Result<bool, AutostartError> {
+            Ok(false)
+        }
+
+        fn enable(&self) -> Result<(), AutostartError> {
+            Ok(())
+        }
+
+        fn disable(&self) -> Result<(), AutostartError> {
+            Ok(())
+        }
+    }
+}

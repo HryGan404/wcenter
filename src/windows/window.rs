@@ -814,7 +814,6 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use crate::application::{ApplicationService, Response, TriggerOutcome};
-    use crate::effects::autostart::{Autostart, AutostartError};
     use crate::system::{Eligibility, IntegrityRelation, SkipReason, WindowShell, WorkAreaSource};
 
     use super::*;
@@ -1460,21 +1459,7 @@ mod tests {
         }
     }
 
-    struct DisabledAutostart;
-
-    impl Autostart for DisabledAutostart {
-        fn status(&self) -> Result<bool, AutostartError> {
-            Ok(false)
-        }
-
-        fn enable(&self) -> Result<(), AutostartError> {
-            Ok(())
-        }
-
-        fn disable(&self) -> Result<(), AutostartError> {
-            Ok(())
-        }
-    }
+    use crate::windows::test_support::DisabledAutostart;
 
     struct FakeNative {
         foreground: Option<NativeForegroundWindow>,
@@ -1900,7 +1885,7 @@ mod tests {
     }
 
     #[test]
-    fn invisible_resize_borders_are_subtracted_before_set_window_pos() {
+    fn visible_frame_coordinates_apply_invisible_resize_border_translation() {
         let window_rect = Rect {
             x: 92,
             y: 61,
@@ -1935,7 +1920,7 @@ mod tests {
     }
 
     #[test]
-    fn translated_window_rects_keep_the_visible_frame_within_two_pixels_of_work_area_center() {
+    fn coordinate_translation_keeps_the_visible_frame_within_two_pixels_of_work_area_center() {
         struct Case {
             name: &'static str,
             outer: Rect,
@@ -2167,7 +2152,7 @@ mod tests {
     }
 
     #[test]
-    fn window_rect_translation_rejects_coordinates_outside_set_window_pos_range() {
+    fn visible_frame_translation_rejects_values_outside_the_target_coordinate_range() {
         let error = windows_window_rect_target(
             MoveTarget {
                 outer_x: 0,
