@@ -27,6 +27,41 @@ pub enum Eligibility {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct NativeWindowFacts {
+    pub current_process: bool,
+    pub visible: bool,
+    pub top_level: bool,
+    pub minimized: bool,
+    pub maximized: bool,
+    pub owned: bool,
+    pub tool_window: bool,
+    pub no_activate: bool,
+    pub dialog: bool,
+}
+
+pub fn classify_application(facts: &NativeWindowFacts) -> Eligibility {
+    if facts.current_process {
+        Eligibility::Ineligible(SkipReason::SelfWindow)
+    } else if !facts.visible {
+        Eligibility::Ineligible(SkipReason::Hidden)
+    } else if !facts.top_level {
+        Eligibility::Ineligible(SkipReason::NonNormalType)
+    } else if facts.minimized {
+        Eligibility::Ineligible(SkipReason::Hidden)
+    } else if facts.maximized {
+        Eligibility::Ineligible(SkipReason::Maximized)
+    } else if facts.owned {
+        Eligibility::Ineligible(SkipReason::NonNormalType)
+    } else if facts.tool_window || facts.no_activate {
+        Eligibility::Ineligible(SkipReason::Utility)
+    } else if facts.dialog {
+        Eligibility::Ineligible(SkipReason::Dialog)
+    } else {
+        Eligibility::Eligible
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SkipReason {
     SelfWindow,
     NotInClientList,
@@ -61,6 +96,7 @@ pub struct WorkAreaCandidate {
 pub enum WorkAreaSource {
     GtkPerDesktop,
     NetCurrentDesktop,
+    WindowsMonitor,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

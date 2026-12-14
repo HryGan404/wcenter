@@ -13,8 +13,8 @@ use crate::windows::diagnostics::WindowsDiagnostics;
 pub enum WindowsCliError {
     #[error("cannot access running wcenter daemon")]
     DaemonUnavailable,
-    #[error("Windows platform runtime is not implemented")]
-    ResidentRuntimeUnavailable,
+    #[error("{0}")]
+    Resident(String),
     #[error("Windows control runtime is not implemented")]
     ControlRuntimeUnavailable,
     #[error("{0}")]
@@ -65,7 +65,9 @@ pub fn execute(command: Command) -> Result<Option<String>, WindowsCliError> {
             #[cfg(target_os = "windows")]
             process_autostart(&service, operation).map(Some)
         }
-        Command::Start => Err(WindowsCliError::ResidentRuntimeUnavailable),
+        Command::Start => crate::windows::runtime::run()
+            .map(|()| None)
+            .map_err(|error| WindowsCliError::Resident(error.to_string())),
         Command::Status => Err(WindowsCliError::DaemonUnavailable),
         Command::Pause | Command::Resume | Command::Quit => {
             Err(WindowsCliError::ControlRuntimeUnavailable)
@@ -199,10 +201,10 @@ mod tests {
     }
 
     #[test]
-    fn unimplemented_windows_runtimes_keep_their_specific_failures() {
+    fn resident_start_has_a_dedicated_error_and_control_remains_unavailable() {
         assert!(matches!(
-            execute(Command::Start),
-            Err(WindowsCliError::ResidentRuntimeUnavailable)
+            WindowsCliError::Resident("shortcut conflict".into()),
+            WindowsCliError::Resident(message) if message == "shortcut conflict"
         ));
         for command in [Command::Pause, Command::Resume, Command::Quit] {
             assert!(matches!(

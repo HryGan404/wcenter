@@ -1,3 +1,5 @@
+#![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
+
 use std::process::ExitCode;
 
 #[cfg(target_os = "linux")]
@@ -11,6 +13,9 @@ use wcenter::daemon::{self, Startup};
 use wcenter::platform;
 
 fn main() -> ExitCode {
+    #[cfg(target_os = "windows")]
+    attach_parent_console();
+
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(ExitCodeValue::InvalidArguments) => ExitCode::from(2),
@@ -22,6 +27,50 @@ fn main() -> ExitCode {
                 report_diagnostic(&message);
             }
             ExitCode::from(1)
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn attach_parent_console() {
+    use std::ptr;
+
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    };
+    use windows_sys::Win32::System::Console::{
+        ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE,
+        STD_OUTPUT_HANDLE, SetStdHandle,
+    };
+
+    // SAFETY: this only attaches to an existing terminal. Explorer/Autostart
+    // launches fail harmlessly and retain the hidden GUI subsystem.
+    unsafe {
+        AttachConsole(ATTACH_PARENT_PROCESS);
+        for handle in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+            if GetStdHandle(handle).is_null() {
+                let name = match handle {
+                    STD_INPUT_HANDLE => "CONIN$\0".encode_utf16().collect::<Vec<_>>(),
+                    _ => "CONOUT$\0".encode_utf16().collect::<Vec<_>>(),
+                };
+                let device = CreateFileW(
+                    name.as_ptr(),
+                    if handle == STD_INPUT_HANDLE {
+                        0x8000_0000
+                    } else {
+                        0x4000_0000
+                    },
+                    FILE_SHARE_READ | FILE_SHARE_WRITE,
+                    ptr::null(),
+                    OPEN_EXISTING,
+                    0,
+                    ptr::null_mut(),
+                );
+                if device != INVALID_HANDLE_VALUE {
+                    SetStdHandle(handle, device);
+                }
+            }
         }
     }
 }

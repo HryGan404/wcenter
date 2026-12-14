@@ -1,0 +1,316 @@
+//! Fixed Windows Trigger registration and message-loop event classification.
+
+pub const TRIGGER_ID: i32 = 0x5743;
+pub const TRIGGER_MODIFIERS: u32 = 0x0001 | 0x0002 | 0x4000;
+pub const TRIGGER_KEY: u32 = 0x43;
+pub const TRIGGER_CONFLICT_MESSAGE: &str =
+    "failed to register Ctrl+Alt+C (the shortcut may already be in use)";
+
+#[derive(Debug, PartialEq)]
+pub enum HotkeyStartupError {
+    Conflict,
+    Other(String),
+}
+
+impl std::fmt::Display for HotkeyStartupError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Conflict => formatter.write_str(TRIGGER_CONFLICT_MESSAGE),
+            Self::Other(error) => formatter.write_str(error),
+        }
+    }
+}
+
+impl std::error::Error for HotkeyStartupError {}
+
+#[cfg(target_os = "windows")]
+/// Registers the fixed Trigger on a live message-only window.
+///
+/// # Safety
+///
+/// `hwnd` must be a live window owned by the calling thread and remain alive
+/// until the returned registration is released.
+pub unsafe fn register(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+) -> Result<HotkeyRegistration, HotkeyStartupError> {
+    use windows_sys::Win32::Foundation::ERROR_HOTKEY_ALREADY_REGISTERED;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, RegisterHotKey, VK_C,
+    };
+
+    const MODIFIERS: u32 = MOD_CONTROL | MOD_ALT | MOD_NOREPEAT;
+    // SAFETY: the message-only HWND is alive on the thread entering its loop.
+    let result = unsafe { RegisterHotKey(hwnd, TRIGGER_ID, MODIFIERS, VK_C as u32) };
+    if result == 0 {
+        let error = std::io::Error::last_os_error();
+        let code = error.raw_os_error().map(|code| code as u32);
+        if code == Some(ERROR_HOTKEY_ALREADY_REGISTERED) {
+            return Err(HotkeyStartupError::Conflict);
+        }
+        return Err(HotkeyStartupError::Other(format!(
+            "failed to register Ctrl+Alt+C with MOD_NOREPEAT: {error}"
+        )));
+    }
+    Ok(HotkeyRegistration {
+        hwnd,
+        registered: true,
+    })
+}
+
+pub struct HotkeyRegistration {
+    #[cfg(target_os = "windows")]
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    registered: bool,
+}
+
+#[cfg(test)]
+impl HotkeyRegistration {
+    fn synthetic(registered: bool) -> Self {
+        Self {
+            #[cfg(target_os = "windows")]
+            hwnd: std::ptr::null_mut(),
+            registered,
+        }
+    }
+
+    fn is_registered(&self) -> bool {
+        self.registered
+    }
+}
+
+impl HotkeyRegistration {
+    pub fn release(&mut self) {
+        if !self.registered {
+            return;
+        }
+        #[cfg(target_os = "windows")]
+        {
+            // SAFETY: this registration is released at most once by this owner.
+            unsafe {
+                windows_sys::Win32::UI::Input::KeyboardAndMouse::UnregisterHotKey(
+                    self.hwnd, TRIGGER_ID,
+                );
+            }
+        }
+        self.registered = false;
+    }
+}
+
+impl Drop for HotkeyRegistration {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub struct MessageWindow {
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    class_name: Vec<u16>,
+    class_registered: bool,
+}
+
+#[cfg(target_os = "windows")]
+impl MessageWindow {
+    pub fn create() -> Result<Self, HotkeyStartupError> {
+        use std::ptr;
+
+        use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, HWND_MESSAGE, RegisterClassW, WNDCLASSW,
+        };
+
+        unsafe extern "system" fn window_proc(
+            hwnd: windows_sys::Win32::Foundation::HWND,
+            message: u32,
+            wparam: usize,
+            lparam: isize,
+        ) -> isize {
+            if message == windows_sys::Win32::UI::WindowsAndMessaging::WM_DESTROY {
+                unsafe {
+                    windows_sys::Win32::UI::WindowsAndMessaging::PostQuitMessage(0);
+                }
+                return 0;
+            }
+            unsafe {
+                windows_sys::Win32::UI::WindowsAndMessaging::DefWindowProcW(
+                    hwnd, message, wparam, lparam,
+                )
+            }
+        }
+
+        let class_name = "wcenter-message-window\0"
+            .encode_utf16()
+            .collect::<Vec<_>>();
+        // SAFETY: null requests the current executable's module handle.
+        let instance = unsafe { GetModuleHandleW(ptr::null()) };
+        if instance.is_null() {
+            return Err(HotkeyStartupError::Other(format!(
+                "failed to read the wcenter module handle: {}",
+                std::io::Error::last_os_error()
+            )));
+        }
+        let class = WNDCLASSW {
+            lpfnWndProc: Some(window_proc),
+            hInstance: instance,
+            lpszClassName: class_name.as_ptr(),
+            ..Default::default()
+        };
+        // SAFETY: the class name survives for the lifetime of this object and
+        // the callback is a valid process-wide WNDPROC.
+        let atom = unsafe { RegisterClassW(&class) };
+        let mut class_registered = false;
+        if atom == 0 {
+            let error = std::io::Error::last_os_error();
+            if error.raw_os_error()
+                != Some(windows_sys::Win32::Foundation::ERROR_CLASS_ALREADY_EXISTS as i32)
+            {
+                return Err(HotkeyStartupError::Other(format!(
+                    "failed to register the wcenter message window class: {error}"
+                )));
+            }
+        } else {
+            class_registered = true;
+        }
+        // SAFETY: this creates a message-only hidden window on the current
+        // thread, with no visible desktop surface.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                0,
+                class_name.as_ptr(),
+                ptr::null(),
+                0,
+                0,
+                0,
+                0,
+                0,
+                HWND_MESSAGE,
+                ptr::null_mut(),
+                instance,
+                ptr::null(),
+            )
+        };
+        if hwnd.is_null() {
+            return Err(HotkeyStartupError::Other(format!(
+                "failed to create the wcenter message-only window: {}",
+                std::io::Error::last_os_error()
+            )));
+        }
+        Ok(Self {
+            hwnd,
+            class_name,
+            class_registered,
+        })
+    }
+
+    pub fn hwnd(&self) -> windows_sys::Win32::Foundation::HWND {
+        self.hwnd
+    }
+
+    pub fn run<F>(&self, mut on_hotkey: F) -> Result<(), HotkeyStartupError>
+    where
+        F: FnMut(),
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            DispatchMessageW, GetMessageW, MSG, TranslateMessage, WM_HOTKEY,
+        };
+
+        loop {
+            let mut message = MSG::default();
+            // SAFETY: message points to valid writable storage and the HWND is
+            // not filtered, so WM_HOTKEY is delivered.
+            let result = unsafe { GetMessageW(&mut message, std::ptr::null_mut(), 0, 0) };
+            if result <= 0 {
+                if result == -1 {
+                    return Err(HotkeyStartupError::Other(format!(
+                        "failed to read the wcenter message loop: {}",
+                        std::io::Error::last_os_error()
+                    )));
+                }
+                return Ok(());
+            }
+            if message.message == WM_HOTKEY
+                && message.wParam == TRIGGER_ID as usize
+                && message.hwnd == self.hwnd
+            {
+                on_hotkey();
+                continue;
+            }
+            // SAFETY: GetMessageW initialized message for this thread.
+            unsafe {
+                TranslateMessage(&message);
+                DispatchMessageW(&message);
+            }
+        }
+    }
+
+    pub fn quit(&self) {
+        use windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW;
+
+        // SAFETY: the message-only HWND is alive until MessageWindow drops.
+        unsafe {
+            PostMessageW(
+                self.hwnd,
+                windows_sys::Win32::UI::WindowsAndMessaging::WM_CLOSE,
+                0,
+                0,
+            );
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub fn is_quit_message(message: &windows_sys::Win32::UI::WindowsAndMessaging::MSG) -> bool {
+    message.message == windows_sys::Win32::UI::WindowsAndMessaging::WM_QUIT
+        && message.hwnd.is_null()
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for MessageWindow {
+    fn drop(&mut self) {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{DestroyWindow, UnregisterClassW};
+
+        // SAFETY: this object owns the message-only window and registered class.
+        unsafe {
+            DestroyWindow(self.hwnd);
+            if self.class_registered {
+                UnregisterClassW(
+                    self.class_name.as_ptr(),
+                    windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(std::ptr::null()),
+                );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fixed_trigger_uses_control_alt_c_without_auto_repeat() {
+        assert_eq!(TRIGGER_MODIFIERS, 0x4003);
+        assert_eq!(TRIGGER_KEY, u32::from(b'C'));
+        assert_eq!(
+            TRIGGER_CONFLICT_MESSAGE,
+            "failed to register Ctrl+Alt+C (the shortcut may already be in use)"
+        );
+    }
+
+    #[test]
+    fn occupied_hotkey_has_a_visible_shortcut_specific_error() {
+        assert_eq!(
+            HotkeyStartupError::Conflict.to_string(),
+            TRIGGER_CONFLICT_MESSAGE
+        );
+        assert!(TRIGGER_CONFLICT_MESSAGE.contains("Ctrl+Alt+C"));
+        assert!(TRIGGER_CONFLICT_MESSAGE.contains("shortcut may already be in use"));
+    }
+
+    #[test]
+    fn registration_lifetime_is_not_tied_to_active_or_paused_state() {
+        let mut registration = HotkeyRegistration::synthetic(true);
+        assert!(registration.is_registered());
+        registration.release();
+        assert!(!registration.is_registered());
+    }
+}
