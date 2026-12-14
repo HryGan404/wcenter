@@ -21,8 +21,10 @@ pub enum WindowsCliError {
     Service(#[from] ServiceError),
     #[error("autostart request returned an unexpected response")]
     UnexpectedResponse,
-    #[error("autostart operation did not reach the requested state")]
-    RequestedStateNotReached,
+    #[error("autostart state remains off after enable")]
+    EnableDidNotApply,
+    #[error("autostart state remains on after disable")]
+    DisableDidNotApply,
 }
 
 pub struct UnavailableWindowSystem;
@@ -87,7 +89,11 @@ where
         return Err(WindowsCliError::UnexpectedResponse);
     };
     if expected_value.is_some_and(|expected| expected != autostart) {
-        return Err(WindowsCliError::RequestedStateNotReached);
+        return Err(match expected_value {
+            Some(true) => WindowsCliError::EnableDidNotApply,
+            Some(false) => WindowsCliError::DisableDidNotApply,
+            None => unreachable!("status has no expected applied state"),
+        });
     }
     Ok(crate::cli::format_autostart(autostart))
 }
@@ -101,13 +107,14 @@ mod tests {
 
     use crate::application::ApplicationService;
     use crate::cli::{AutostartCommand, Command};
+    use crate::effects::autostart::AutostartError;
     use crate::effects::diagnostics::NoopDiagnostics;
     use crate::windows::autostart::{RegistryEffect, VALUE_NAME, WindowsAutostart};
 
     use super::{UnavailableWindowSystem, WindowsCliError, execute, process_autostart};
 
     struct MemoryRegistry {
-        value: Mutex<Option<String>>,
+        value: Mutex<Option<Vec<u16>>>,
     }
 
     impl Default for MemoryRegistry {
@@ -119,30 +126,30 @@ mod tests {
     }
 
     impl RegistryEffect for MemoryRegistry {
-        fn read(&self, value_name: &str) -> io::Result<Option<String>> {
+        fn read(&self, value_name: &str) -> io::Result<Option<Vec<u16>>> {
             assert_eq!(value_name, VALUE_NAME);
             Ok(self.value.lock().expect("registry mutex").clone())
         }
 
-        fn compare_and_write(
+        fn recheck_and_write(
             &self,
             value_name: &str,
-            expected: Option<&str>,
-            replacement: &str,
+            expected: Option<&[u16]>,
+            replacement: &[u16],
         ) -> io::Result<Result<(), ()>> {
             assert_eq!(value_name, VALUE_NAME);
             let mut value = self.value.lock().expect("registry mutex");
             if value.as_deref() != expected {
                 return Ok(Err(()));
             }
-            *value = Some(replacement.into());
+            *value = Some(replacement.to_vec());
             Ok(Ok(()))
         }
 
-        fn compare_and_delete(
+        fn recheck_and_delete(
             &self,
             value_name: &str,
-            expected: Option<&str>,
+            expected: Option<&[u16]>,
         ) -> io::Result<Result<(), ()>> {
             assert_eq!(value_name, VALUE_NAME);
             let mut value = self.value.lock().expect("registry mutex");
@@ -238,5 +245,78 @@ mod tests {
                 .expect("disabled autostart status"),
             "autostart: off\n"
         );
+    }
+
+    #[test]
+    fn enable_reports_a_visible_conflict_when_another_writer_wins() {
+        struct ConcurrentRegistry;
+
+        impl RegistryEffect for ConcurrentRegistry {
+            fn read(&self, _value_name: &str) -> io::Result<Option<Vec<u16>>> {
+                Ok(None)
+            }
+
+            fn recheck_and_write(
+                &self,
+                _value_name: &str,
+                _expected: Option<&[u16]>,
+                _replacement: &[u16],
+            ) -> io::Result<Result<(), ()>> {
+                Ok(Err(()))
+            }
+
+            fn recheck_and_delete(
+                &self,
+                _value_name: &str,
+                _expected: Option<&[u16]>,
+            ) -> io::Result<Result<(), ()>> {
+                Ok(Err(()))
+            }
+        }
+
+        let temp = TemporaryDirectory::new("conflict");
+        let service = ApplicationService::with_diagnostics(
+            UnavailableWindowSystem,
+            WindowsAutostart::new(ConcurrentRegistry, temp.executable()),
+            NoopDiagnostics,
+        );
+
+        assert!(matches!(
+            process_autostart(&service, AutostartCommand::On),
+            Err(WindowsCliError::Service(
+                crate::application::ServiceError::Autostart(
+                    AutostartError::RegistryConflict(value)
+                )
+            )) if value == VALUE_NAME
+        ));
+    }
+
+    #[test]
+    fn enable_and_disable_failures_use_the_applied_state_outcome() {
+        struct StateOnlyAutostart;
+
+        impl crate::effects::autostart::Autostart for StateOnlyAutostart {
+            fn status(&self) -> Result<bool, AutostartError> {
+                Ok(true)
+            }
+
+            fn enable(&self) -> Result<(), AutostartError> {
+                Ok(())
+            }
+
+            fn disable(&self) -> Result<(), AutostartError> {
+                Ok(())
+            }
+        }
+
+        let service = ApplicationService::with_diagnostics(
+            UnavailableWindowSystem,
+            StateOnlyAutostart,
+            NoopDiagnostics,
+        );
+        assert!(matches!(
+            process_autostart(&service, AutostartCommand::Off),
+            Err(WindowsCliError::DisableDidNotApply)
+        ));
     }
 }

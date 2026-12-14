@@ -4,25 +4,26 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::effects::autostart::{Autostart, AutostartError, WINDOWS_MANAGED_MARKER};
+use crate::windows::path;
 
 pub trait RegistryEffect: Send + Sync {
-    fn read(&self, value_name: &str) -> io::Result<Option<String>>;
+    fn read(&self, value_name: &str) -> io::Result<Option<Vec<u16>>>;
 
-    /// Compare `value_name` with `expected` while holding the adapter's
-    /// cross-process lock and, when equal, write `replacement`.
-    fn compare_and_write(
+    /// Re-read and compare `value_name` with `expected` while holding the
+    /// adapter's cross-process lock and, when equal, write `replacement`.
+    fn recheck_and_write(
         &self,
         value_name: &str,
-        expected: Option<&str>,
-        replacement: &str,
+        expected: Option<&[u16]>,
+        replacement: &[u16],
     ) -> io::Result<Result<(), ()>>;
 
-    /// Compare `value_name` with `expected` under the adapter's cross-process
-    /// lock and, when equal, delete it.
-    fn compare_and_delete(
+    /// Re-read and compare `value_name` with `expected` under the adapter's
+    /// cross-process lock and, when equal, delete it.
+    fn recheck_and_delete(
         &self,
         value_name: &str,
-        expected: Option<&str>,
+        expected: Option<&[u16]>,
     ) -> io::Result<Result<(), ()>>;
 }
 
@@ -128,7 +129,7 @@ impl<R> WindowsAutostart<R> {
 impl WindowsAutostart<CurrentUserRun> {
     pub fn from_environment() -> Self {
         let current_executable = std::env::current_exe().and_then(|path| {
-            if is_absolute_windows_path(&path) {
+            if path::is_absolute(&path) {
                 Ok(path)
             } else {
                 Err(io::Error::new(
@@ -143,7 +144,43 @@ impl WindowsAutostart<CurrentUserRun> {
 
 #[cfg(target_os = "windows")]
 impl RegistryEffect for CurrentUserRun {
-    fn read(&self, value_name: &str) -> io::Result<Option<String>> {
+    fn read(&self, value_name: &str) -> io::Result<Option<Vec<u16>>> {
+        let _lock = RegistryLock::acquire()?;
+        self.read_locked(value_name)
+    }
+
+    fn recheck_and_write(
+        &self,
+        value_name: &str,
+        expected: Option<&[u16]>,
+        replacement: &[u16],
+    ) -> io::Result<Result<(), ()>> {
+        let _lock = RegistryLock::acquire()?;
+        if self.read_locked(value_name)?.as_deref() != expected {
+            return Ok(Err(()));
+        }
+        self.write_locked(value_name, replacement)
+    }
+
+    fn recheck_and_delete(
+        &self,
+        value_name: &str,
+        expected: Option<&[u16]>,
+    ) -> io::Result<Result<(), ()>> {
+        let _lock = RegistryLock::acquire()?;
+        if self.read_locked(value_name)?.as_deref() != expected {
+            return Ok(Err(()));
+        }
+        if expected.is_none() {
+            return Ok(Ok(()));
+        }
+        self.delete_locked(value_name)
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl CurrentUserRun {
+    fn read_locked(&self, value_name: &str) -> io::Result<Option<Vec<u16>>> {
         use std::ptr;
 
         use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
@@ -187,16 +224,7 @@ impl RegistryEffect for CurrentUserRun {
         })
     }
 
-    fn compare_and_write(
-        &self,
-        value_name: &str,
-        expected: Option<&str>,
-        replacement: &str,
-    ) -> io::Result<Result<(), ()>> {
-        let _lock = RegistryLock::acquire()?;
-        if self.read(value_name)?.as_deref() != expected {
-            return Ok(Err(()));
-        }
+    fn write_locked(&self, value_name: &str, replacement: &[u16]) -> io::Result<Result<(), ()>> {
         use windows_sys::Win32::Foundation::ERROR_SUCCESS;
         use windows_sys::Win32::System::Registry::{
             HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_SZ, RegCreateKeyExW, RegSetValueExW,
@@ -223,7 +251,8 @@ impl RegistryEffect for CurrentUserRun {
             return Err(io::Error::from_raw_os_error(result as i32));
         }
         let key = RegistryKey(key);
-        let data = encode_utf16(replacement);
+        let mut data = replacement.to_vec();
+        data.push(0);
         // SAFETY: the key is open and the data slice covers `cbdata` bytes.
         let result = unsafe {
             RegSetValueExW(
@@ -243,18 +272,7 @@ impl RegistryEffect for CurrentUserRun {
         }
     }
 
-    fn compare_and_delete(
-        &self,
-        value_name: &str,
-        expected: Option<&str>,
-    ) -> io::Result<Result<(), ()>> {
-        let _lock = RegistryLock::acquire()?;
-        if self.read(value_name)?.as_deref() != expected {
-            return Ok(Err(()));
-        }
-        if expected.is_none() {
-            return Ok(Ok(()));
-        }
+    fn delete_locked(&self, value_name: &str) -> io::Result<Result<(), ()>> {
         use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
         use windows_sys::Win32::System::Registry::{
             HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, RegDeleteValueW, RegOpenKeyExW,
@@ -292,10 +310,10 @@ impl RegistryEffect for CurrentUserRun {
 
 impl<R: RegistryEffect> Autostart for WindowsAutostart<R> {
     fn status(&self) -> Result<bool, AutostartError> {
-        let Some(command) = self.read_value()? else {
+        let Some(command) = self.read_registry_value()? else {
             return Ok(false);
         };
-        let Some(path) = parse_managed_command(&command) else {
+        let Some(path) = decode_managed_command(&command) else {
             return Err(AutostartError::UnmanagedValue(VALUE_NAME.into()));
         };
         Ok(path.exists())
@@ -305,57 +323,57 @@ impl<R: RegistryEffect> Autostart for WindowsAutostart<R> {
         let current_executable = self.current_executable.as_ref().map_err(|error| {
             AutostartError::CurrentExecutable(io::Error::new(error.kind(), error.to_string()))
         })?;
-        if !is_absolute_windows_path(current_executable) {
+        if !path::is_absolute(current_executable) {
             return Err(AutostartError::ExecutableNotAbsolute(
                 current_executable.clone(),
             ));
         }
-        let previous = self.read_value()?;
-        if let Some(command) = &previous {
-            if parse_managed_command(command).is_none() {
-                return Err(AutostartError::UnmanagedValue(VALUE_NAME.into()));
-            }
+        let previous_utf16 = self.read_registry_value()?;
+        let previous = previous_utf16.as_deref().and_then(decode_managed_command);
+        if previous_utf16.is_some() && previous.is_none() {
+            return Err(AutostartError::UnmanagedValue(VALUE_NAME.into()));
         }
-        let replacement = managed_command(current_executable);
-        if replacement.chars().count() > RUN_VALUE_LIMIT {
+        let replacement = encode_managed_command(current_executable);
+        if replacement.len() > RUN_VALUE_LIMIT {
             return Err(AutostartError::CommandTooLong);
         }
         let changed = self
             .registry
-            .compare_and_write(VALUE_NAME, previous.as_deref(), &replacement)
+            .recheck_and_write(VALUE_NAME, previous_utf16.as_deref(), &replacement)
             .map_err(|source| AutostartError::Registry {
                 operation: "write",
                 source,
             })?;
         if changed.is_err() {
-            return Err(AutostartError::ConcurrentModification(VALUE_NAME.into()));
+            return Err(AutostartError::RegistryConflict(VALUE_NAME.into()));
         }
         Ok(())
     }
 
     fn disable(&self) -> Result<(), AutostartError> {
-        let previous = self.read_value()?;
-        if let Some(command) = &previous {
-            if parse_managed_command(command).is_none() {
-                return Err(AutostartError::UnmanagedValue(VALUE_NAME.into()));
-            }
+        let previous = self.read_registry_value()?;
+        if previous
+            .as_deref()
+            .is_some_and(|command| decode_managed_command(command).is_none())
+        {
+            return Err(AutostartError::UnmanagedValue(VALUE_NAME.into()));
         }
         let changed = self
             .registry
-            .compare_and_delete(VALUE_NAME, previous.as_deref())
+            .recheck_and_delete(VALUE_NAME, previous.as_deref())
             .map_err(|source| AutostartError::Registry {
                 operation: "delete",
                 source,
             })?;
         if changed.is_err() {
-            return Err(AutostartError::ConcurrentModification(VALUE_NAME.into()));
+            return Err(AutostartError::RegistryConflict(VALUE_NAME.into()));
         }
         Ok(())
     }
 }
 
 impl<R: RegistryEffect> WindowsAutostart<R> {
-    fn read_value(&self) -> Result<Option<String>, AutostartError> {
+    fn read_registry_value(&self) -> Result<Option<Vec<u16>>, AutostartError> {
         self.registry
             .read(VALUE_NAME)
             .map_err(|source| AutostartError::Registry {
@@ -366,7 +384,7 @@ impl<R: RegistryEffect> WindowsAutostart<R> {
 }
 
 #[cfg(any(target_os = "windows", test))]
-fn read_registry_value<F>(mut query: F) -> io::Result<Option<String>>
+fn read_registry_value<F>(mut query: F) -> io::Result<Option<Vec<u16>>>
 where
     F: FnMut(Option<&mut [u8]>, &mut u32, &mut u32) -> u32,
 {
@@ -413,28 +431,45 @@ where
     }
 }
 
-fn managed_command(current_executable: &Path) -> String {
-    let executable = current_executable.to_string_lossy().replace('"', "\"\"");
-    format!("\"{executable}\" {WINDOWS_MANAGED_MARKER}")
-}
-
-fn parse_managed_command(command: &str) -> Option<PathBuf> {
-    let rest = command.strip_prefix('"')?;
-    let suffix = format!("\" {WINDOWS_MANAGED_MARKER}");
-    let executable = rest.strip_suffix(&suffix)?.replace("\"\"", "\"");
-    let path = PathBuf::from(executable);
-    is_absolute_windows_path(&path).then_some(path)
-}
-
-fn is_absolute_windows_path(path: &Path) -> bool {
-    if path.is_absolute() {
-        return true;
+fn encode_managed_command(current_executable: &Path) -> Vec<u16> {
+    let mut command = Vec::new();
+    command.push(u16::from(b'"'));
+    for unit in path::path_units(current_executable) {
+        if unit == u16::from(b'"') {
+            command.push(unit);
+        }
+        command.push(unit);
     }
-    let value = path.to_string_lossy();
-    let bytes = value.as_bytes();
-    bytes.first().is_some_and(u8::is_ascii_alphabetic)
-        && bytes.get(1) == Some(&b':')
-        && matches!(bytes.get(2), Some(b'/' | b'\\'))
+    command.push(u16::from(b'"'));
+    command.push(u16::from(b' '));
+    command.extend(WINDOWS_MANAGED_MARKER.encode_utf16());
+    command
+}
+
+fn decode_managed_command(units: &[u16]) -> Option<PathBuf> {
+    let rest = units.strip_prefix(&[u16::from(b'"')])?;
+    let suffix = format!("\" {WINDOWS_MANAGED_MARKER}");
+    let suffix = suffix.encode_utf16().collect::<Vec<_>>();
+    if !rest.ends_with(&suffix) {
+        return None;
+    }
+    let executable = &rest[..rest.len() - suffix.len()];
+    let mut decoded = Vec::with_capacity(executable.len());
+    let mut index = 0;
+    while index < executable.len() {
+        let unit = executable[index];
+        if unit == u16::from(b'"') {
+            let next = executable.get(index + 1).copied();
+            if next != Some(unit) {
+                return None;
+            }
+            index += 1;
+        }
+        decoded.push(unit);
+        index += 1;
+    }
+    let path = PathBuf::from(path::from_wide(&decoded));
+    path::is_absolute(&path).then_some(path)
 }
 
 #[cfg(target_os = "windows")]
@@ -442,13 +477,8 @@ fn wide(value: &str) -> Vec<u16> {
     value.encode_utf16().chain([0]).collect()
 }
 
-#[cfg(target_os = "windows")]
-fn encode_utf16(value: &str) -> Vec<u16> {
-    value.encode_utf16().chain([0]).collect()
-}
-
 #[cfg(any(target_os = "windows", test))]
-fn decode_utf16(bytes: &[u8]) -> io::Result<String> {
+fn decode_utf16(bytes: &[u8]) -> io::Result<Vec<u16>> {
     if bytes.len() % 2 != 0 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -459,13 +489,10 @@ fn decode_utf16(bytes: &[u8]) -> io::Result<String> {
         .chunks_exact(2)
         .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
         .collect::<Vec<_>>();
-    let value = String::from_utf16(&units).map_err(|_| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            "registry REG_SZ value is not valid UTF-16",
-        )
-    })?;
-    Ok(value.strip_suffix('\0').unwrap_or(&value).to_owned())
+    Ok(units
+        .strip_suffix(&[0])
+        .unwrap_or(units.as_slice())
+        .to_vec())
 }
 
 #[cfg(target_os = "windows")]
@@ -492,7 +519,7 @@ mod tests {
 
     #[derive(Default)]
     struct MemoryRegistry {
-        value: Mutex<Option<String>>,
+        value: Mutex<Option<Vec<u16>>>,
     }
 
     struct TemporaryDirectory(PathBuf);
@@ -525,30 +552,30 @@ mod tests {
     }
 
     impl RegistryEffect for MemoryRegistry {
-        fn read(&self, value_name: &str) -> io::Result<Option<String>> {
+        fn read(&self, value_name: &str) -> io::Result<Option<Vec<u16>>> {
             assert_eq!(value_name, VALUE_NAME);
             Ok(self.value.lock().expect("registry mutex").clone())
         }
 
-        fn compare_and_write(
+        fn recheck_and_write(
             &self,
             value_name: &str,
-            expected: Option<&str>,
-            replacement: &str,
+            expected: Option<&[u16]>,
+            replacement: &[u16],
         ) -> io::Result<Result<(), ()>> {
             assert_eq!(value_name, VALUE_NAME);
             let mut value = self.value.lock().expect("registry mutex");
             if value.as_deref() != expected {
                 return Ok(Err(()));
             }
-            *value = Some(replacement.into());
+            *value = Some(replacement.to_vec());
             Ok(Ok(()))
         }
 
-        fn compare_and_delete(
+        fn recheck_and_delete(
             &self,
             value_name: &str,
-            expected: Option<&str>,
+            expected: Option<&[u16]>,
         ) -> io::Result<Result<(), ()>> {
             assert_eq!(value_name, VALUE_NAME);
             let mut value = self.value.lock().expect("registry mutex");
@@ -572,10 +599,7 @@ mod tests {
         let command = RegistryEffect::read(registry, VALUE_NAME)
             .expect("read registry")
             .expect("managed value");
-        assert_eq!(
-            command,
-            format!("\"{}\" {WINDOWS_MANAGED_MARKER}", executable.display())
-        );
+        assert_eq!(decode_managed_command(&command), Some(executable.clone()));
         assert!(autostart.status().expect("autostart is enabled"));
         assert_eq!(
             RegistryEffect::read(registry, VALUE_NAME).expect("read registry"),
@@ -609,7 +633,7 @@ mod tests {
                 .lock()
                 .expect("registry mutex")
                 .as_deref(),
-            Some(path_command(&executable).as_str())
+            Some(path_command(&executable).as_slice())
         );
     }
 
@@ -619,7 +643,7 @@ mod tests {
         let executable = temp.executable();
         let original = "\"C:\\unrelated.exe\" --flag";
         let registry = MemoryRegistry {
-            value: Mutex::new(Some(original.into())),
+            value: Mutex::new(Some(original.encode_utf16().collect())),
         };
         let autostart = WindowsAutostart::new(registry, executable);
 
@@ -638,7 +662,7 @@ mod tests {
                 .lock()
                 .expect("registry mutex")
                 .as_deref(),
-            Some(original)
+            Some(original.encode_utf16().collect::<Vec<_>>().as_slice())
         );
         assert!(matches!(
             autostart.disable(),
@@ -651,7 +675,7 @@ mod tests {
                 .lock()
                 .expect("registry mutex")
                 .as_deref(),
-            Some(original)
+            Some(original.encode_utf16().collect::<Vec<_>>().as_slice())
         );
     }
 
@@ -697,7 +721,11 @@ mod tests {
     #[test]
     fn managed_command_rejects_a_drive_relative_path() {
         assert_eq!(
-            parse_managed_command("\"C:relative\\wcenter.exe\" --wcenter-managed-autostart"),
+            decode_managed_command(
+                &"\"C:relative\\wcenter.exe\" --wcenter-managed-autostart"
+                    .encode_utf16()
+                    .collect::<Vec<_>>()
+            ),
             None
         );
     }
@@ -720,23 +748,42 @@ mod tests {
     #[test]
     fn enable_accepts_a_run_command_at_the_windows_limit() {
         let executable = path_with_command_len(RUN_VALUE_LIMIT);
-        assert_eq!(
-            managed_command(&executable).chars().count(),
-            RUN_VALUE_LIMIT
-        );
+        assert_eq!(encode_managed_command(&executable).len(), RUN_VALUE_LIMIT);
         let autostart = WindowsAutostart::new(MemoryRegistry::default(), executable);
 
         autostart.enable().expect("write a command at the limit");
     }
 
+    #[test]
+    fn run_value_limit_counts_utf16_code_units_instead_of_scalars() {
+        let executable = path_with_utf16_command_len(RUN_VALUE_LIMIT + 1);
+        let command = encode_managed_command(&executable);
+        assert_eq!(command.len(), RUN_VALUE_LIMIT + 1);
+        assert!(decode_managed_command(&command).is_some());
+        assert!(
+            executable.to_string_lossy().chars().count() < RUN_VALUE_LIMIT,
+            "a scalar count would incorrectly accept the command"
+        );
+        let autostart = WindowsAutostart::new(MemoryRegistry::default(), executable);
+
+        assert!(matches!(
+            autostart.enable(),
+            Err(AutostartError::CommandTooLong)
+        ));
+        assert_eq!(
+            RegistryEffect::read(&autostart.registry, VALUE_NAME).expect("read registry"),
+            None
+        );
+    }
+
     #[derive(Default)]
     struct ChangingRegistry {
-        value: std::sync::Mutex<Option<String>>,
-        initial: Option<String>,
+        value: std::sync::Mutex<Option<Vec<u16>>>,
+        initial: Option<Vec<u16>>,
     }
 
     impl ChangingRegistry {
-        fn with_initial(initial: Option<String>) -> Self {
+        fn with_initial(initial: Option<Vec<u16>>) -> Self {
             Self {
                 value: std::sync::Mutex::new(initial.clone()),
                 initial,
@@ -745,24 +792,25 @@ mod tests {
     }
 
     impl RegistryEffect for ChangingRegistry {
-        fn read(&self, _value_name: &str) -> io::Result<Option<String>> {
+        fn read(&self, _value_name: &str) -> io::Result<Option<Vec<u16>>> {
             Ok(self.initial.clone())
         }
 
-        fn compare_and_write(
+        fn recheck_and_write(
             &self,
             _value_name: &str,
-            _expected: Option<&str>,
-            _replacement: &str,
+            _expected: Option<&[u16]>,
+            _replacement: &[u16],
         ) -> io::Result<Result<(), ()>> {
-            *self.value.lock().expect("registry mutex") = Some("\"C:\\other.exe\" --flag".into());
+            *self.value.lock().expect("registry mutex") =
+                Some("\"C:\\other.exe\" --flag".encode_utf16().collect());
             Ok(Err(()))
         }
 
-        fn compare_and_delete(
+        fn recheck_and_delete(
             &self,
             _value_name: &str,
-            _expected: Option<&str>,
+            _expected: Option<&[u16]>,
         ) -> io::Result<Result<(), ()>> {
             Ok(Err(()))
         }
@@ -776,7 +824,7 @@ mod tests {
 
         assert!(matches!(
             autostart.enable(),
-            Err(AutostartError::ConcurrentModification(value)) if value == VALUE_NAME
+            Err(AutostartError::RegistryConflict(value)) if value == VALUE_NAME
         ));
         assert_eq!(
             autostart
@@ -785,7 +833,12 @@ mod tests {
                 .lock()
                 .expect("registry mutex")
                 .as_deref(),
-            Some("\"C:\\other.exe\" --flag")
+            Some(
+                "\"C:\\other.exe\" --flag"
+                    .encode_utf16()
+                    .collect::<Vec<_>>()
+                    .as_slice()
+            )
         );
     }
 
@@ -800,7 +853,7 @@ mod tests {
 
         assert!(matches!(
             autostart.disable(),
-            Err(AutostartError::ConcurrentModification(value)) if value == VALUE_NAME
+            Err(AutostartError::RegistryConflict(value)) if value == VALUE_NAME
         ));
         assert!(
             autostart
@@ -814,14 +867,18 @@ mod tests {
 
     #[test]
     fn registry_utf16_ignores_the_terminating_nul() {
-        let command = managed_command(Path::new(r"C:\Program Files\wcenter.exe"));
+        let command = encode_managed_command(Path::new(r"C:\Program Files\wcenter.exe"));
         let bytes = command
-            .encode_utf16()
+            .iter()
+            .copied()
             .chain([0])
             .flat_map(u16::to_le_bytes)
             .collect::<Vec<_>>();
 
-        assert_eq!(decode_utf16(&bytes).expect("decode REG_SZ"), command);
+        assert_eq!(
+            decode_managed_command(&decode_utf16(&bytes).expect("decode REG_SZ")),
+            decode_managed_command(&command)
+        );
         assert!(
             decode_utf16(&bytes[..bytes.len() - 1]).is_err(),
             "odd byte lengths are invalid"
@@ -830,9 +887,10 @@ mod tests {
 
     #[test]
     fn registry_size_query_success_still_performs_the_data_query() {
-        let command = managed_command(Path::new(r"C:\Program Files\wcenter.exe"));
+        let command = encode_managed_command(Path::new(r"C:\Program Files\wcenter.exe"));
         let encoded = command
-            .encode_utf16()
+            .iter()
+            .copied()
             .chain([0])
             .flat_map(u16::to_le_bytes)
             .collect::<Vec<_>>();
@@ -859,15 +917,16 @@ mod tests {
         })
         .expect("read registry value");
 
-        assert_eq!(read.as_deref(), Some(command.as_str()));
+        assert_eq!(read.as_deref(), Some(command.as_slice()));
         assert_eq!(queries, 2);
     }
 
     #[test]
     fn registry_growing_value_is_retried_after_more_data() {
-        let command = managed_command(Path::new(r"C:\Program Files\wcenter.exe"));
+        let command = encode_managed_command(Path::new(r"C:\Program Files\wcenter.exe"));
         let encoded = command
-            .encode_utf16()
+            .iter()
+            .copied()
             .chain([0])
             .flat_map(u16::to_le_bytes)
             .collect::<Vec<_>>();
@@ -898,7 +957,7 @@ mod tests {
         })
         .expect("read registry value");
 
-        assert_eq!(read.as_deref(), Some(command.as_str()));
+        assert_eq!(read.as_deref(), Some(command.as_slice()));
         assert_eq!(queries, 3);
     }
 
@@ -920,22 +979,65 @@ mod tests {
     #[test]
     fn managed_command_round_trips_spaces_and_quotes() {
         let current = std::env::temp_dir().join("a\"b\\wcenter.exe");
-        let command = managed_command(&current);
-        assert_eq!(parse_managed_command(&command), Some(current));
+        let command = encode_managed_command(&current);
+        assert_eq!(decode_managed_command(&command), Some(current));
         assert_eq!(
-            parse_managed_command("\"relative.exe\" --wcenter-managed-autostart"),
+            decode_managed_command(
+                &"\"relative.exe\" --wcenter-managed-autostart"
+                    .encode_utf16()
+                    .collect::<Vec<_>>()
+            ),
             None
         );
-        assert_eq!(parse_managed_command("\"C:\\wcenter.exe\" --other"), None);
+        assert_eq!(
+            decode_managed_command(
+                &"\"C:\\wcenter.exe\" --other"
+                    .encode_utf16()
+                    .collect::<Vec<_>>()
+            ),
+            None
+        );
     }
 
-    fn path_command(path: &Path) -> String {
-        managed_command(path)
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn managed_command_round_trips_a_non_unicode_executable_path() {
+        use std::os::windows::ffi::OsStringExt;
+
+        let mut units = r"C:\Program Files\".encode_utf16().collect::<Vec<_>>();
+        units.extend([0xD800, b'w' as u16]);
+        units.extend(r"\wcenter.exe".encode_utf16());
+        let current = PathBuf::from(std::ffi::OsString::from_wide(&units));
+        let command = encode_managed_command(&current);
+        let stored = command
+            .iter()
+            .copied()
+            .chain([0])
+            .flat_map(u16::to_le_bytes)
+            .collect::<Vec<_>>();
+        let decoded = decode_utf16(&stored).expect("decode REG_SZ");
+
+        assert_eq!(decoded, command);
+        assert_eq!(decode_managed_command(&decoded), Some(current));
+    }
+
+    fn path_command(path: &Path) -> Vec<u16> {
+        encode_managed_command(path)
     }
 
     fn path_with_command_len(command_len: usize) -> PathBuf {
-        let fixed = 3 + WINDOWS_MANAGED_MARKER.chars().count();
+        let fixed = 3 + WINDOWS_MANAGED_MARKER.encode_utf16().count();
         let path_len = command_len - fixed;
         PathBuf::from(format!(r"C:\{}", "x".repeat(path_len - 3)))
+    }
+
+    fn path_with_utf16_command_len(command_len: usize) -> PathBuf {
+        let fixed = 3 + WINDOWS_MANAGED_MARKER.encode_utf16().count();
+        let mut path = String::from(r"C:\");
+        path.push('\u{1F600}');
+        let path_len = command_len - fixed;
+        assert!(path_len > 3);
+        path.push_str(&"x".repeat(path_len - path.encode_utf16().count()));
+        PathBuf::from(path)
     }
 }
