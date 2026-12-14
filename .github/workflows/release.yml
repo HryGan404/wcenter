@@ -105,6 +105,31 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y dbus-x11 desktop-file-utils libayatana-appindicator3-dev libgtk-3-dev libx11-dev x11-utils xdotool xvfb
       - name: Validate release version and notes
         run: ./scripts/check-release-version.sh
+      - name: Resolve the annotated release tag target
+        id: release-tag-target
+        env:
+          RELEASE_REF: ${{ github.ref }}
+          RELEASE_EVENT: ${{ github.event_name }}
+          RELEASE_REF_TYPE: ${{ github.ref_type }}
+        run: |
+          if [[ "$RELEASE_EVENT" == "workflow_dispatch" && ( "$RELEASE_REF_TYPE" != "tag" || "$RELEASE_REF" != refs/tags/* ) ]]; then
+            echo "Windows acceptance dispatch must run from a tag ref" >&2
+            exit 1
+          fi
+          if [[ "$RELEASE_EVENT" == "workflow_dispatch" ]]; then
+            tag=${RELEASE_REF#refs/tags/}
+            commit=$(git rev-parse "refs/tags/${tag}^{commit}") || {
+              echo "cannot dereference release tag $tag" >&2
+              exit 1
+            }
+            if [[ "$commit" != "${{ github.sha }}" ]]; then
+              echo "release tag target does not equal github.sha" >&2
+              exit 1
+            fi
+            printf 'commit=%s\n' "$commit" >> "$GITHUB_OUTPUT"
+          else
+            printf 'commit=\n' >> "$GITHUB_OUTPUT"
+          fi
       - name: Resolve Windows physical acceptance gate
         id: windows-acceptance
         env:
@@ -112,7 +137,15 @@ jobs:
           WCENTER_WINDOWS_ACCEPTANCE_RECORD: ${{ inputs.windows_11_acceptance_record }}
           GITHUB_EVENT_NAME: ${{ github.event_name }}
           GITHUB_SHA: ${{ github.sha }}
+          GITHUB_REF: ${{ github.ref }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+          GITHUB_REF_TYPE: ${{ github.ref_type }}
+          WCENTER_TAG_TARGET: ${{ steps.release-tag-target.outputs.commit }}
         run: |
+          if [[ "$GITHUB_EVENT_NAME" == "workflow_dispatch" && "$WCENTER_TAG_TARGET" != "$GITHUB_SHA" ]]; then
+            echo "release tag target does not equal github.sha" >&2
+            exit 1
+          fi
           python3 ./scripts/windows-release.py gate --github-output
           if [[ "${{ inputs.windows_11_physical_acceptance_passed || 'false' }}" == "true" ]]; then
             notes_tmp=$(mktemp dist/linux-release-notes.XXXXXX)

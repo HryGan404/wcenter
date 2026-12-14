@@ -18,6 +18,114 @@ class ArtifactError(RuntimeError):
     pass
 
 
+CFB_FREE = 0xFFFFFFFF
+CFB_END = 0xFFFFFFFE
+MAX_CFB_SECTORS = 1_000_000
+MAX_DIRECTORY_ENTRIES = 250_000
+MAX_DIRECTORY_TREE_NODES = 250_000
+MAX_CFB_BYTES = 512 * 1024 * 1024
+
+
+def cfb_sector(data: bytes, index: int, sector_size: int, header_size: int) -> bytes:
+    start = header_size + index * sector_size
+    end = start + sector_size
+    if index < 0 or start < header_size or end > len(data):
+        raise ArtifactError(f"compound-file sector {index} is out of bounds")
+    return data[start:end]
+
+
+def cfb_chain(
+    fat: list[int],
+    start: int,
+    name: str,
+) -> list[int]:
+    chain: list[int] = []
+    seen: set[int] = set()
+    current = start
+    while current != CFB_END:
+        if current in seen:
+            raise ArtifactError(f"compound-file {name} chain contains a cycle")
+        if current >= len(fat) or current >= 0xFFFFFFFA:
+            raise ArtifactError(f"compound-file {name} chain is out of bounds")
+        seen.add(current)
+        chain.append(current)
+        if len(chain) > MAX_CFB_SECTORS:
+            raise ArtifactError(f"compound-file {name} chain is too long")
+        current = fat[current]
+    return chain
+
+
+def cfb_directory_names(
+    data: bytes,
+    fat: list[int],
+    first_directory_sector: int,
+    sector_size: int,
+    header_size: int,
+    expected_directory_sectors: int | None = None,
+) -> list[str]:
+    directory_sectors = cfb_chain(fat, first_directory_sector, "directory")
+    if (
+        expected_directory_sectors is not None
+        and len(directory_sectors) != expected_directory_sectors
+    ):
+        raise ArtifactError(
+            "compound-file directory sector count does not match its FAT chain"
+        )
+    directory = b"".join(
+        cfb_sector(data, sector, sector_size, header_size)
+        for sector in directory_sectors
+    )
+    entries = len(directory) // 128
+    if entries > MAX_DIRECTORY_ENTRIES:
+        raise ArtifactError("compound-file directory has too many entries")
+
+    def entry_name(index: int) -> tuple[str, int, int, int, int]:
+        if index >= entries:
+            raise ArtifactError("compound-file directory index is out of bounds")
+        offset = index * 128
+        name_bytes = struct.unpack_from("<H", directory, offset + 64)[0]
+        entry_type = directory[offset + 66]
+        if name_bytes == 0:
+            return "", entry_type, CFB_FREE, CFB_FREE, CFB_FREE
+        if name_bytes > 64 or name_bytes % 2:
+            raise ArtifactError("compound-file directory name is invalid")
+        name_length = name_bytes - 2
+        if offset + 66 + name_length > offset + 128:
+            raise ArtifactError("compound-file directory name is too long")
+        name = (
+            directory[offset : offset + name_length]
+            .decode("utf-16le", errors="strict")
+            .rstrip("\x00")
+        )
+        left, right, child = struct.unpack_from("<III", directory, offset + 68)
+        return name, entry_type, left, right, child
+
+    root = entry_name(0)
+    if root[1] != 5:
+        raise ArtifactError("compound-file root entry is missing")
+    if root[2] != CFB_FREE or root[3] != CFB_FREE:
+        raise ArtifactError("compound-file root entry is not a root node")
+    names: list[str] = []
+    visited: set[int] = set()
+    pending = [root[4]]
+    while pending:
+        index = pending.pop()
+        if index == CFB_FREE:
+            continue
+        if index >= entries:
+            raise ArtifactError("compound-file directory index is out of bounds")
+        if index in visited:
+            raise ArtifactError("compound-file directory tree contains a cycle")
+        visited.add(index)
+        if len(visited) > MAX_DIRECTORY_TREE_NODES:
+            raise ArtifactError("compound-file directory tree is too large")
+        name, entry_type, left, right, child = entry_name(index)
+        if entry_type in {1, 2, 5} and name:
+            names.append(name)
+        pending.extend((left, right, child))
+    return names
+
+
 def sha256(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as file:
@@ -49,48 +157,93 @@ def inspect_pe(path: Path) -> tuple[int, int, int]:
 
 
 def inspect_msi(path: Path) -> None:
-    data = path.read_bytes()
+    file_size = path.stat().st_size
+    if file_size > MAX_CFB_BYTES:
+        raise ArtifactError(f"{path.name} exceeds the compound-file size budget")
+    with path.open("rb") as file:
+        data = file.read()
     if data[:8] != bytes.fromhex("D0CF11E0A1B11AE1"):
         raise ArtifactError(f"{path.name} is not a compound-file MSI")
     if len(data) < 512:
         raise ArtifactError(f"{path.name} has a truncated compound-file header")
     if any(data[8:24]):
         raise ArtifactError(f"{path.name} has a non-canonical compound-file header")
-    major, minor = struct.unpack_from("<HH", data, 0x1A)
-    if (major, minor) != (3, 0x3E):
-        raise ArtifactError(f"{path.name} is not a version 3 MSI compound file")
-    if struct.unpack_from("<H", data, 0x20)[0] != 6:
+    minor, major = struct.unpack_from("<HH", data, 0x18)
+    if (major, minor) not in {(3, 0x3E), (4, 0x3E)}:
+        raise ArtifactError(f"{path.name} has an unsupported compound-file version")
+    mini_sector_shift = struct.unpack_from("<H", data, 0x20)[0]
+    if mini_sector_shift != 6:
         raise ArtifactError(f"{path.name} has an invalid mini-sector size")
-    if struct.unpack_from("<I", data, 0x38)[0] != 4096:
+    mini_stream_cutoff = struct.unpack_from("<I", data, 0x38)[0]
+    if mini_stream_cutoff != 4096:
         raise ArtifactError(f"{path.name} has an invalid mini-stream cutoff")
     sector_shift = struct.unpack_from("<H", data, 0x1E)[0]
-    if sector_shift not in {9, 12}:
+    if (
+        sector_shift not in {9, 12}
+        or (major == 3 and sector_shift != 9)
+        or (major == 4 and sector_shift != 12)
+    ):
         raise ArtifactError(f"{path.name} has an invalid MSI sector size")
+    if len(data) < (1 << sector_shift):
+        raise ArtifactError(f"{path.name} has a truncated MSI header sector")
     sector_size = 1 << sector_shift
+    directory_sector_count = struct.unpack_from("<I", data, 0x28)[0]
+    if major == 4 and directory_sector_count == 0:
+        raise ArtifactError(f"{path.name} has no CFB v4 directory sectors")
+    if major == 3 and directory_sector_count != 0:
+        raise ArtifactError(f"{path.name} has a non-zero major-3 directory sector count")
+    if directory_sector_count > MAX_DIRECTORY_ENTRIES:
+        raise ArtifactError(f"{path.name} has too many CFB v4 directory sectors")
+    num_fat_sectors = struct.unpack_from("<I", data, 0x2C)[0]
+    if num_fat_sectors == 0 or num_fat_sectors > MAX_CFB_SECTORS:
+        raise ArtifactError(f"{path.name} has an invalid FAT sector count")
+    entries_per_sector = sector_size // 4
+    difat_entries = [
+        struct.unpack_from("<I", data, 0x4C + index * 4)[0]
+        for index in range(109)
+    ]
+    difat_sector = struct.unpack_from("<I", data, 0x44)[0]
+    difat_count = struct.unpack_from("<I", data, 0x48)[0]
+    if difat_sector != CFB_END:
+        if difat_count > MAX_CFB_SECTORS:
+            raise ArtifactError(f"{path.name} has an excessive DIFAT sector count")
+        seen_difat: set[int] = set()
+        current_difat = difat_sector
+        for _ in range(difat_count):
+            if current_difat in seen_difat:
+                raise ArtifactError(f"{path.name} has a cyclic DIFAT chain")
+            seen_difat.add(current_difat)
+            sector = cfb_sector(data, current_difat, sector_size, sector_size)
+            difat_entries.extend(
+                struct.unpack_from(f"<{entries_per_sector - 1}I", sector)
+            )
+            current_difat = struct.unpack_from("<I", sector, sector_size - 4)[0]
+    fat_sectors = [
+        sector for sector in difat_entries if sector != CFB_FREE
+    ]
+    if len(fat_sectors) < num_fat_sectors:
+        raise ArtifactError(f"{path.name} has a truncated DIFAT")
+    fat = []
+    for sector_index in fat_sectors[:num_fat_sectors]:
+        fat.extend(
+            struct.unpack_from(
+                f"<{entries_per_sector}I",
+                cfb_sector(data, sector_index, sector_size, sector_size),
+            )
+        )
+    if len(fat) > MAX_CFB_SECTORS:
+        fat = fat[:MAX_CFB_SECTORS]
     first_directory_sector = struct.unpack_from("<I", data, 0x30)[0]
     if first_directory_sector >= 0xFFFFFFFA:
         raise ArtifactError(f"{path.name} has no MSI directory stream")
-    directory_offset = (first_directory_sector + 1) * sector_size
-    if directory_offset + 64 > len(data):
-        raise ArtifactError(f"{path.name} has a truncated MSI directory stream")
-    names = []
-    for index in range(4):
-        entry_offset = directory_offset + index * 128
-        if entry_offset + 128 > len(data):
-            raise ArtifactError(f"{path.name} has a truncated MSI directory stream")
-        name_bytes = struct.unpack_from("<H", data, entry_offset + 64)[0]
-        if name_bytes == 0:
-            continue
-        if name_bytes > 64 or name_bytes % 2:
-            raise ArtifactError(f"{path.name} has an invalid MSI directory entry")
-        name_length = name_bytes - 2
-        if entry_offset + 66 + name_length > len(data):
-            raise ArtifactError(f"{path.name} has a truncated MSI directory name")
-        names.append(
-            data[entry_offset : entry_offset + name_length]
-            .decode("utf-16le", errors="strict")
-            .rstrip("\x00")
-        )
+    names = cfb_directory_names(
+        data,
+        fat,
+        first_directory_sector,
+        sector_size,
+        sector_size,
+        directory_sector_count if major == 4 else None,
+    )
     if "Win" not in names:
         raise ArtifactError(f"{path.name} has no Windows Installer database stream")
 

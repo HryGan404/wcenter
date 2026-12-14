@@ -309,6 +309,9 @@ def main() -> None:
         "windows_11_acceptance_record",
         "python3 ./scripts/windows-release.py gate --github-output",
         "GITHUB_SHA: ${{ github.sha }}",
+        "GITHUB_REF_TYPE: ${{ github.ref_type }}",
+        "WCENTER_TAG_TARGET: ${{ steps.release-tag-target.outputs.commit }}",
+        "\"$WCENTER_TAG_TARGET\" != \"$GITHUB_SHA\"",
         "record_at_release=$(git rev-parse \"${exact_sha}:$record_path\"",
         "needs.build.outputs.windows_acceptance_passed == 'true'",
         "blocked-notes dist/release-notes.md",
@@ -317,6 +320,12 @@ def main() -> None:
     ):
         if expected not in release_workflow:
             fail(f"Release workflow is missing Windows gate fragment: {expected}")
+    if "refs/tags/${tag}^{commit}" not in release_workflow:
+        fail("Release workflow must dereference the annotated release tag")
+    if '"$commit" != "${{ github.sha }}"' not in release_workflow:
+        fail("Release workflow must compare the dereferenced tag target to github.sha")
+    if '"$RELEASE_REF_TYPE" != "tag"' not in release_workflow:
+        fail("Release workflow must reject branch dispatch refs")
     if "runs-on: windows-latest" not in release_workflow:
         fail("Release workflow must run the Windows build on windows-latest")
     if "scripts/install-wix.ps1" not in release_workflow:

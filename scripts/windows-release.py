@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
@@ -56,10 +57,33 @@ def valid_record_reference(record: str) -> bool:
     )
 
 
+def validate_release_tag_target(
+    *,
+    ref: str,
+    ref_type: str,
+    tag_target: str,
+    release_sha: str,
+) -> str:
+    if ref_type != "tag" or not ref.startswith("refs/tags/"):
+        raise ReleaseGateError("Windows acceptance dispatch requires a tag ref")
+    if not re.fullmatch(r"[0-9a-f]{40}", tag_target):
+        raise ReleaseGateError("release tag target must be a full lowercase commit SHA")
+    if tag_target != release_sha:
+        raise ReleaseGateError(
+            "release tag target must equal GITHUB_SHA after dereferencing"
+        )
+    return tag_target
+
+
 def acceptance_gate(
     value: str,
     record: str,
     event_name: str = "workflow_dispatch",
+    *,
+    ref: str = "",
+    ref_name: str = "",
+    ref_type: str = "",
+    tag_target: str | None = None,
     release_sha: str | None = None,
 ) -> AcceptanceGate:
     normalized = value.strip().lower()
@@ -72,6 +96,19 @@ def acceptance_gate(
             "the Windows physical acceptance gate may only be passed by an "
             "explicit workflow_dispatch"
         )
+    expected_ref = f"refs/tags/{ref_name}"
+    if not ref_name or ref != expected_ref:
+        raise ReleaseGateError("Windows acceptance dispatch requires a tag ref")
+    if not tag_target or not release_sha:
+        raise ReleaseGateError(
+            "Windows acceptance dispatch requires the exact release SHA"
+        )
+    validate_release_tag_target(
+        ref=ref,
+        ref_type=ref_type,
+        tag_target=tag_target,
+        release_sha=release_sha,
+    )
     record = record.strip()
     if not record:
         raise ReleaseGateError(
@@ -152,7 +189,11 @@ def main() -> None:
         os.environ.get("WCENTER_WINDOWS_PHYSICAL_ACCEPTANCE_PASSED", "false"),
         os.environ.get("WCENTER_WINDOWS_ACCEPTANCE_RECORD", ""),
         os.environ.get("GITHUB_EVENT_NAME", "workflow_dispatch"),
-        os.environ.get("GITHUB_SHA"),
+        ref=os.environ.get("GITHUB_REF", ""),
+        ref_name=os.environ.get("GITHUB_REF_NAME", ""),
+        ref_type=os.environ.get("GITHUB_REF_TYPE", ""),
+        tag_target=os.environ.get("WCENTER_TAG_TARGET"),
+        release_sha=os.environ.get("GITHUB_SHA"),
     )
     if arguments.command == "gate":
         if arguments.github_output:

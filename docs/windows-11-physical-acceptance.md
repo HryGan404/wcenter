@@ -25,8 +25,10 @@ created by CI. Do not set it merely because Windows CI passed.
 
 The record is read from the exact release commit checked out by the workflow.
 Its `release_sha` must equal `GITHUB_SHA`; an older equivalent blob is not
-accepted. A tag push has no gate inputs, so a tag alone can never mark Windows
-as Supported.
+accepted. A dispatch from a branch ref is rejected even if a branch has the same
+name as the release tag. For a tag dispatch, `refs/tags/<tag>^{commit}` must
+resolve to `GITHUB_SHA`, covering annotated tags. A tag push has no gate inputs,
+so a tag alone can never mark Windows as Supported.
 
 ## Record schema
 

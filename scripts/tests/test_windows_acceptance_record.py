@@ -89,6 +89,7 @@ class AcceptanceRecordTest(unittest.TestCase):
         self.assertIn("  - id: application-classic-win32\n", text)
         self.assertIn("linux_regression:\n  - id: linux-x11-acceptance\n", text)
         self.assertNotIn("linux_regression: []", text)
+        self.assertIn("refs/tags/<tag>^{commit}", text)
 
     def test_template_cannot_be_renamed_into_a_passed_record(self) -> None:
         module = load_module()

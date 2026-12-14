@@ -31,12 +31,24 @@ class WindowsReleaseGateTest(unittest.TestCase):
     def test_passed_gate_requires_an_explicit_human_record(self) -> None:
         module = load_module()
         with self.assertRaisesRegex(module.ReleaseGateError, "record"):
-            module.acceptance_gate("true", "")
+            module.acceptance_gate(
+                "true",
+                "",
+                ref="refs/tags/v0.1.0",
+                ref_name="v0.1.0",
+                ref_type="tag",
+                tag_target="a" * 40,
+                release_sha="a" * 40,
+            )
 
         gate = module.acceptance_gate(
             "true",
             "docs/windows-11-physical-acceptance.md",
-            release_sha="abc123",
+            ref="refs/tags/v0.1.0",
+            ref_name="v0.1.0",
+            ref_type="tag",
+            tag_target="a" * 40,
+            release_sha="a" * 40,
         )
         self.assertTrue(gate.passed)
         self.assertEqual(
@@ -51,7 +63,7 @@ class WindowsReleaseGateTest(unittest.TestCase):
                 "true",
                 "docs/windows-11-physical-acceptance.md",
                 event_name="push",
-                release_sha="abc123",
+                release_sha="a" * 40,
             )
 
     def test_notes_keep_default_block_and_smartscreen_warning(self) -> None:
@@ -74,7 +86,11 @@ class WindowsReleaseGateTest(unittest.TestCase):
             gate = module.acceptance_gate(
                 "true",
                 "docs/windows-11-physical-acceptance.md",
-                release_sha="abc123",
+                ref="refs/tags/v0.1.0",
+                ref_name="v0.1.0",
+                ref_type="tag",
+                tag_target="a" * 40,
+                release_sha="a" * 40,
             )
             module.append_release_block(notes, gate)
             text = notes.read_text(encoding="utf-8")
@@ -142,6 +158,10 @@ class WindowsReleaseGateTest(unittest.TestCase):
         gate = module.acceptance_gate(
             "true",
             "docs/acceptance.md",
+            ref="refs/tags/v0.1.0",
+            ref_name="v0.1.0",
+            ref_type="tag",
+            tag_target="a" * 40,
             release_sha="a" * 40,
         )
         self.assertTrue(gate.passed)
@@ -150,6 +170,10 @@ class WindowsReleaseGateTest(unittest.TestCase):
             module.acceptance_gate(
                 "true",
                 "docs/acceptance.md",
+                ref="refs/tags/v0.1.0",
+                ref_name="v0.1.0",
+                ref_type="tag",
+                tag_target="a" * 40,
                 release_sha=None,
             )
 
@@ -159,6 +183,94 @@ class WindowsReleaseGateTest(unittest.TestCase):
             module.acceptance_gate(
                 "true",
                 f"docs/acceptance.md@{'b' * 40}",
+                ref="refs/tags/v0.1.0",
+                ref_name="v0.1.0",
+                ref_type="tag",
+                tag_target="a" * 40,
+                release_sha="a" * 40,
+            )
+
+    def test_dispatch_requires_tag_ref_and_matching_tag_target(self) -> None:
+        module = load_module()
+        gate = module.acceptance_gate(
+            "true",
+            "docs/acceptance.md",
+            event_name="workflow_dispatch",
+            ref="refs/tags/v0.1.0",
+            ref_name="v0.1.0",
+            ref_type="tag",
+            tag_target="a" * 40,
+            release_sha="a" * 40,
+        )
+        self.assertTrue(gate.passed)
+        cases = (
+            {"ref": "refs/heads/v0.1.0", "ref_type": "branch"},
+            {"ref": "refs/tags/v0.1.0", "ref_type": "branch"},
+            {"ref": "refs/tags/v0.1.0", "tag_target": "b" * 40},
+            {"ref": "", "ref_type": "tag"},
+        )
+        for override in cases:
+            with self.subTest(override=override):
+                arguments = {
+                    "event_name": "workflow_dispatch",
+                    "ref": "refs/tags/v0.1.0",
+                    "ref_name": "v0.1.0",
+                    "ref_type": "tag",
+                    "tag_target": "a" * 40,
+                    "release_sha": "a" * 40,
+                }
+                arguments.update(override)
+                with self.assertRaisesRegex(
+                    module.ReleaseGateError, "tag|release SHA"
+                ):
+                    module.acceptance_gate(
+                        "true",
+                        "docs/acceptance.md",
+                        **arguments,
+                    )
+
+    def test_annotated_tag_target_is_dereferenced(self) -> None:
+        module = load_module()
+        tag_object = "a" * 40
+        commit = "b" * 40
+        self.assertEqual(
+            module.validate_release_tag_target(
+                ref="refs/tags/v0.1.0",
+                ref_type="tag",
+                tag_target=commit,
+                release_sha=commit,
+            ),
+            commit,
+        )
+        with self.assertRaisesRegex(module.ReleaseGateError, "tag target"):
+            module.validate_release_tag_target(
+                ref="refs/tags/v0.1.0",
+                ref_type="tag",
+                tag_target=tag_object,
+                release_sha=commit,
+            )
+
+    def test_branch_with_same_name_as_tag_is_rejected(self) -> None:
+        module = load_module()
+        with self.assertRaisesRegex(module.ReleaseGateError, "tag"):
+            module.validate_release_tag_target(
+                ref="refs/heads/v0.1.0",
+                ref_type="branch",
+                tag_target="a" * 40,
+                release_sha="a" * 40,
+            )
+
+    def test_gate_requires_annotated_target_dereference(self) -> None:
+        module = load_module()
+        with self.assertRaisesRegex(module.ReleaseGateError, "tag target"):
+            module.acceptance_gate(
+                "true",
+                "docs/acceptance.md",
+                event_name="workflow_dispatch",
+                ref="refs/tags/v0.1.0",
+                ref_name="v0.1.0",
+                ref_type="tag",
+                tag_target="b" * 40,
                 release_sha="a" * 40,
             )
 
