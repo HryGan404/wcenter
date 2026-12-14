@@ -3,7 +3,10 @@
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
 
 use dbus::ffidisp::{Connection as FfiConnection, RequestNameReply};
 use wcenter::application::{ApplicationService, Rect};
@@ -15,6 +18,8 @@ use wcenter::system::{
 };
 
 struct NoopWindowSystem;
+
+static NEXT_TEST_ID: AtomicU64 = AtomicU64::new(0);
 
 impl WindowSystem for NoopWindowSystem {
     fn snapshot_current_window(&self) -> Result<Option<CurrentWindow>, SystemError> {
@@ -46,16 +51,20 @@ impl WindowSystem for NoopWindowSystem {
 
 struct TestContext {
     directory: PathBuf,
+    state_home: PathBuf,
     bus_address: String,
     bus: Child,
 }
 
 impl TestContext {
     fn start() -> Self {
+        let test_id = NEXT_TEST_ID.fetch_add(1, Ordering::Relaxed);
         let directory =
-            std::env::temp_dir().join(format!("wcenter-cli-test-{}", std::process::id()));
+            std::env::temp_dir().join(format!("wcenter-cli-test-{}-{test_id}", std::process::id()));
         let _ = std::fs::remove_dir_all(&directory);
         std::fs::create_dir_all(&directory).expect("create test directory");
+        let state_home = directory.join("state");
+        std::fs::create_dir_all(&state_home).expect("create test state directory");
 
         let mut bus = Command::new("dbus-daemon")
             .args(["--session", "--nofork", "--print-address=1"])
@@ -71,6 +80,7 @@ impl TestContext {
             .expect("dbus-daemon address is UTF-8");
         Self {
             directory,
+            state_home,
             bus_address,
             bus,
         }
@@ -84,11 +94,23 @@ impl TestContext {
         self.directory.join("wcenter-current")
     }
 
-    fn run(&self, arguments: &[&str]) -> std::process::Output {
-        Command::new(env!("CARGO_BIN_EXE_wcenter"))
-            .args(arguments)
+    fn log_path(&self) -> PathBuf {
+        self.state_home.join("wcenter/wcenter.log")
+    }
+
+    fn command(&self) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_wcenter"));
+        command
             .env("DBUS_SESSION_BUS_ADDRESS", &self.bus_address)
             .env("XDG_CONFIG_HOME", &self.directory)
+            .env("XDG_STATE_HOME", &self.state_home)
+            .env("HOME", self.directory.join("home"));
+        command
+    }
+
+    fn run(&self, arguments: &[&str]) -> std::process::Output {
+        self.command()
+            .args(arguments)
             .output()
             .expect("run wcenter control command")
     }
@@ -229,6 +251,53 @@ fn autostart_cli_controls_actual_managed_file_state() {
     assert!(disable.status.success());
     assert_eq!(String::from_utf8_lossy(&disable.stdout), "autostart: off\n");
     assert!(!context.entry().exists(), "managed entry is removed");
+
+    let quit = context.run(&["quit"]);
+    assert!(quit.status.success());
+    server.join().expect("server exits after quit");
+}
+
+#[test]
+fn failed_control_request_logs_only_inside_isolated_state_home() {
+    let context = TestContext::start();
+    let server = start_service(&context);
+    let caller_home = context.directory.join("caller-home");
+    std::fs::create_dir_all(&caller_home).expect("create simulated caller home");
+    let unrelated = "[Desktop Entry]\nType=Application\nExec=/usr/bin/unrelated\n";
+    std::fs::create_dir_all(
+        context
+            .entry()
+            .parent()
+            .expect("autostart entry has parent"),
+    )
+    .expect("create autostart directory");
+    std::fs::write(context.entry(), unrelated).expect("write unrelated entry");
+
+    let refused = context
+        .command()
+        .env("HOME", &caller_home)
+        .args(["autostart", "off"])
+        .output()
+        .expect("run failing control command");
+
+    assert_eq!(refused.status.code(), Some(1));
+    assert!(
+        !caller_home
+            .join(".local/state/wcenter/wcenter.log")
+            .exists(),
+        "test diagnostics must not use the caller's HOME"
+    );
+    let diagnostics = std::fs::read_to_string(context.log_path())
+        .expect("failing control request writes isolated diagnostics");
+    assert!(diagnostics.contains("autostart entry already exists and is not managed by wcenter"));
+    assert!(
+        diagnostics.contains(
+            context
+                .entry()
+                .to_str()
+                .expect("test autostart path is UTF-8")
+        )
+    );
 
     let quit = context.run(&["quit"]);
     assert!(quit.status.success());
