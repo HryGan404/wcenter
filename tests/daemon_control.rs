@@ -1,3 +1,5 @@
+#![cfg(target_os = "linux")]
+
 //! Real-binary checks for the session-owned control surface.
 
 use std::io::{BufRead, BufReader};

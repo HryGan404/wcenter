@@ -1,3 +1,5 @@
+#![cfg(target_os = "linux")]
+
 //! Process-level checks for the public Autostart control surface.
 
 use std::io::{BufRead, BufReader};

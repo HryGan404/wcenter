@@ -2,6 +2,15 @@
 set -eu
 
 repo_root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+
+if rustup target list --installed | rg --quiet '^x86_64-pc-windows-gnu$'; then
+    cargo check \
+        --manifest-path "$repo_root/Cargo.toml" \
+        --target x86_64-pc-windows-gnu \
+        --all-targets \
+        --locked
+fi
+
 probe_dir=$(mktemp -d "${TMPDIR:-/tmp}/wcenter-windows-shared.XXXXXX")
 trap 'rm -rf "$probe_dir"' EXIT HUP INT TERM
 
@@ -50,6 +59,7 @@ ln -s "$repo_root/src/system.rs" "$probe_dir/src/system.rs"
 cargo check \
     --manifest-path "$probe_dir/Cargo.toml" \
     --target-dir "$repo_root/target/windows-shared-probe" \
+    --offline \
     --lib
 
 for shared_source in \

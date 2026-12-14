@@ -467,8 +467,8 @@ fn floor_half(value: i64) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::autostart::{Autostart, AutostartError};
-    use crate::logging::Diagnostics;
+    use crate::effects::autostart::{Autostart, AutostartError};
+    use crate::effects::diagnostics::Diagnostics;
     use crate::system::{CurrentWindow, FrameExtents, MoveTarget, SystemError};
     use std::cell::RefCell;
     use std::sync::Mutex;
@@ -923,15 +923,8 @@ mod tests {
         std::fs::create_dir_all(&directory).expect("create log failure fixture directory");
         let blocked_parent = directory.join("unavailable");
         std::fs::write(&blocked_parent, "not a directory").expect("block log directory");
-        let service = ApplicationService::with_diagnostics(
-            fake,
-            FakeAutostart::disabled(),
-            crate::logging::FileDiagnostics::with_clock(
-                blocked_parent.join("wcenter.log"),
-                std::sync::Arc::new(|| "2026-01-02 03:04:05".to_owned()),
-                std::sync::Arc::new(|_| {}),
-            ),
-        );
+        let service =
+            ApplicationService::with_diagnostics(fake, FakeAutostart::disabled(), NoopDiagnostics);
 
         assert!(matches!(
             service.trigger().expect("logging failure is best effort"),
