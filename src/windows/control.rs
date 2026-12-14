@@ -667,7 +667,10 @@ mod native {
                 )
             } == 0
             {
-                return Err(last_error());
+                let error = last_error();
+                if error.raw_os_error() != Some(ERROR_MORE_DATA as i32) {
+                    return Err(error);
+                }
             }
             response.truncate(read as usize);
             Ok(response)
@@ -797,6 +800,24 @@ mod native {
             }
             Ok(())
         }
+
+        #[cfg(test)]
+        pub(crate) fn serve_oversized_for_test(
+            &mut self,
+            service: &crate::application::ApplicationService<
+                crate::windows::window::WindowsWindowSystem<crate::windows::window::RuntimeNative>,
+            >,
+        ) -> io::Result<()> {
+            use std::sync::Arc;
+
+            let stop = Arc::new(CloseGate::default());
+            let receiver = stop.subscribe();
+            self.connect(&receiver)?;
+            serve_one_with(self, &receiver, |bytes| {
+                super::dispatch_bytes(service, &bytes)
+            })
+            .map(|_| ())
+        }
     }
 
     pub struct IpcThread {
@@ -884,6 +905,35 @@ mod native {
         handle: &MessageWindowHandle,
         stop: &mpsc::Receiver<()>,
     ) -> io::Result<()> {
+        let outcome = serve_one_with(server, stop, |bytes| {
+            let (reply, response) = mpsc::channel();
+            if handle.post_bytes(bytes, reply).is_ok() {
+                response.recv_timeout(CONTROL_TIMEOUT).unwrap_or_else(|_| {
+                    super::encode_response(Err(super::ControlError::InvalidRequest))
+                })
+            } else {
+                super::encode_response(Err(super::ControlError::InvalidRequest))
+            }
+        })?;
+        if outcome.quit {
+            let _ = handle.post_ipc_write_complete();
+        }
+        Ok(())
+    }
+
+    #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+    struct ServeOutcome {
+        quit: bool,
+    }
+
+    fn serve_one_with<F>(
+        server: &mut ControlServer,
+        stop: &mpsc::Receiver<()>,
+        respond: F,
+    ) -> io::Result<ServeOutcome>
+    where
+        F: FnOnce(Vec<u8>) -> Vec<u8>,
+    {
         match server.connect(stop) {
             Ok(connected) if connected => {}
             Ok(_) => return Err(io::Error::new(io::ErrorKind::TimedOut, "pipe stopped")),
@@ -909,70 +959,58 @@ mod native {
             },
             &mut read,
         ) {
-            let _ = server.discard_current_instance();
             if error.raw_os_error() == Some(ERROR_MORE_DATA as i32) {
                 let response = super::encode_response(Err(super::ControlError::InvalidRequest));
-                let mut written = 0;
-                let _ = overlapped_io(
-                    server.handle.0,
-                    Some(stop),
-                    |overlapped| server.cancel_pending(overlapped),
-                    |event, bytes_written| {
-                        // SAFETY: the server handle and response bytes are valid.
-                        unsafe {
-                            WriteFile(
-                                server.handle.0,
-                                response.as_ptr(),
-                                response.len() as u32,
-                                bytes_written,
-                                event,
-                            )
-                        }
-                    },
-                    &mut written,
-                );
-                return server.discard_current_instance();
+                let write_error = write_response(server, stop, &response).err();
+                let flush_error = flush_response(server).err();
+                let disconnect_error = server.discard_current_instance().err();
+                return write_error
+                    .or(flush_error)
+                    .or(disconnect_error)
+                    .map_or(Ok(ServeOutcome::default()), Err);
             }
             if error.raw_os_error() == Some(ERROR_BROKEN_PIPE as i32) {
-                return Ok(());
+                return Ok(ServeOutcome::default());
             }
+            let _ = server.discard_current_instance();
             return Err(error);
         }
         bytes.truncate(read as usize);
         if read as usize > MAX_REQUEST_BYTES {
             let response = super::encode_response(Err(super::ControlError::InvalidRequest));
-            let mut written = 0;
-            let _ = overlapped_io(
-                server.handle.0,
-                None,
-                |_| Ok(()),
-                |event, bytes_written| {
-                    // SAFETY: the server handle and response bytes are valid.
-                    unsafe {
-                        WriteFile(
-                            server.handle.0,
-                            response.as_ptr(),
-                            response.len() as u32,
-                            bytes_written,
-                            event,
-                        )
-                    }
-                },
-                &mut written,
-            );
-            return server.discard_current_instance();
+            let write_error = write_response(server, stop, &response).err();
+            let flush_error = flush_response(server).err();
+            let disconnect_error = server.discard_current_instance().err();
+            return write_error
+                .or(flush_error)
+                .or(disconnect_error)
+                .map_or(Ok(ServeOutcome::default()), Err);
         }
-        let (reply, response) = mpsc::channel();
         let is_quit = super::parse_request(&bytes) == Ok(super::ControlRequest::Quit);
-        let response = if handle.post_bytes(bytes, reply).is_ok() {
-            response.recv_timeout(CONTROL_TIMEOUT).unwrap_or_else(|_| {
-                super::encode_response(Err(super::ControlError::InvalidRequest))
-            })
-        } else {
-            super::encode_response(Err(super::ControlError::InvalidRequest))
-        };
+        let response = respond(bytes);
+        let write_error = write_response(server, stop, &response).err();
+        let flush_error = flush_response(server).err();
+        if write_error.as_ref().is_some_and(|error| {
+            error.raw_os_error() == Some(ERROR_BROKEN_PIPE as i32)
+                || error.kind() == io::ErrorKind::BrokenPipe
+        }) {
+            let _ = server.discard_current_instance();
+            return Ok(ServeOutcome { quit: is_quit });
+        }
+        let disconnect_error = server.discard_current_instance().err();
+        write_error
+            .or(flush_error)
+            .or(disconnect_error)
+            .map_or(Ok(ServeOutcome { quit: is_quit }), Err)
+    }
+
+    fn write_response(
+        server: &ControlServer,
+        stop: &mpsc::Receiver<()>,
+        response: &[u8],
+    ) -> io::Result<()> {
         let mut written = 0;
-        let write_error = overlapped_io(
+        overlapped_io(
             server.handle.0,
             Some(stop),
             |overlapped| server.cancel_pending(overlapped),
@@ -990,19 +1028,17 @@ mod native {
             },
             &mut written,
         )
-        .err();
-        if is_quit {
-            let _ = handle.post_ipc_write_complete();
+    }
+
+    fn flush_response(server: &ControlServer) -> io::Result<()> {
+        // SAFETY: the server still owns the connected pipe instance.
+        if unsafe { windows_sys::Win32::Storage::FileSystem::FlushFileBuffers(server.handle.0) }
+            == 0
+        {
+            Err(last_error())
+        } else {
+            Ok(())
         }
-        if write_error.as_ref().is_some_and(|error| {
-            error.raw_os_error() == Some(ERROR_BROKEN_PIPE as i32)
-                || error.kind() == io::ErrorKind::BrokenPipe
-        }) {
-            let _ = server.discard_current_instance();
-            return Ok(());
-        }
-        let disconnect_error = server.discard_current_instance().err();
-        write_error.or(disconnect_error).map_or(Ok(()), Err)
     }
 
     fn overlapped_io<F, C>(
@@ -1092,12 +1128,137 @@ pub fn request<T: ControlTransport>(
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use crate::system::WindowSystem;
     use std::io;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
-    use super::*;
-    use crate::system::WindowSystem;
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn oversized_native_pipe_request_receives_err_before_disconnect() {
+        use crate::application::ApplicationService;
+
+        let fixture = PipeFixture::create("oversized");
+        let service = ApplicationService::new(
+            crate::windows::window::WindowsWindowSystem::new(
+                crate::windows::window::RuntimeNative::new(true).expect("control native"),
+            ),
+            TestAutostart,
+        );
+        let mut server = fixture.server();
+        let client = fixture.spawn_client(vec![b'x'; MAX_REQUEST_BYTES + 32]);
+        server
+            .serve_oversized_for_test(&service)
+            .expect("serve malformed request");
+        assert_eq!(
+            client
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("ERR response"),
+            b"ERR\n"
+        );
+    }
+
+    #[cfg(target_os = "windows")]
+    struct PipeFixture {
+        name: String,
+    }
+
+    #[cfg(target_os = "windows")]
+    impl PipeFixture {
+        fn create(label: &str) -> Self {
+            Self {
+                name: format!(
+                    r"\\.\pipe\Local\wcenter-test-{label}-{}",
+                    std::process::id()
+                ),
+            }
+        }
+
+        fn server(&self) -> super::native::ControlServer {
+            super::native::ControlServer::create(&self.name).expect("create test pipe")
+        }
+
+        fn spawn_client(&self, request: Vec<u8>) -> std::sync::mpsc::Receiver<Vec<u8>> {
+            use std::ptr;
+            use windows_sys::Win32::Foundation::{CloseHandle, GENERIC_READ, GENERIC_WRITE};
+            use windows_sys::Win32::Storage::FileSystem::{
+                CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, ReadFile, WriteFile,
+            };
+            use windows_sys::Win32::System::Pipes::{
+                PIPE_READMODE_MESSAGE, SetNamedPipeHandleState,
+            };
+
+            let name = self.name.encode_utf16().chain([0]).collect::<Vec<_>>();
+            let (sender, receiver) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let handle = unsafe {
+                    CreateFileW(
+                        name.as_ptr(),
+                        GENERIC_READ | GENERIC_WRITE,
+                        FILE_SHARE_READ | FILE_SHARE_WRITE,
+                        ptr::null(),
+                        OPEN_EXISTING,
+                        0,
+                        ptr::null_mut(),
+                    )
+                };
+                assert!(
+                    handle as isize != -1,
+                    "connect pipe: {}",
+                    std::io::Error::last_os_error()
+                );
+                let mode = PIPE_READMODE_MESSAGE;
+                let configured =
+                    unsafe { SetNamedPipeHandleState(handle, &mode, ptr::null(), ptr::null()) };
+                assert_ne!(
+                    configured,
+                    0,
+                    "message mode: {}",
+                    std::io::Error::last_os_error()
+                );
+                let mut written = 0;
+                let write = unsafe {
+                    WriteFile(
+                        handle,
+                        request.as_ptr(),
+                        request.len() as u32,
+                        &mut written,
+                        ptr::null_mut(),
+                    )
+                };
+                assert_ne!(
+                    write,
+                    0,
+                    "write request: {}",
+                    std::io::Error::last_os_error()
+                );
+                let mut response = vec![0u8; 16];
+                let mut read = 0;
+                let read_ok = unsafe {
+                    ReadFile(
+                        handle,
+                        response.as_mut_ptr(),
+                        response.len() as u32,
+                        &mut read,
+                        ptr::null_mut(),
+                    )
+                };
+                assert_ne!(
+                    read_ok,
+                    0,
+                    "read response: {}",
+                    std::io::Error::last_os_error()
+                );
+                response.truncate(read as usize);
+                unsafe {
+                    CloseHandle(handle);
+                }
+                let _ = sender.send(response);
+            });
+            receiver
+        }
+    }
 
     #[derive(Default)]
     struct TestWindow;
