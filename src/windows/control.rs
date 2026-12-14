@@ -690,6 +690,14 @@ mod native {
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))
     }
 
+    pub fn installer_instance_names() -> io::Result<InstanceNames> {
+        native_instance_names_with_suffix(
+            std::env::var(crate::windows::runtime::CONTROL_STATE_ENV)
+                .ok()
+                .as_deref(),
+        )
+    }
+
     fn current_user_sid() -> io::Result<String> {
         let mut token: HANDLE = ptr::null_mut();
         // SAFETY: this is the current-process pseudohandle and `token` is output.
@@ -1499,8 +1507,8 @@ mod native {
 
 #[cfg(target_os = "windows")]
 pub use native::{
-    IpcStopError, IpcThread, NamedPipeTransport, NativeSingleton, native_instance_names,
-    native_instance_names_with_suffix,
+    IpcStopError, IpcThread, NamedPipeTransport, NativeSingleton, installer_instance_names,
+    native_instance_names, native_instance_names_with_suffix,
 };
 
 pub fn request<T: ControlTransport>(

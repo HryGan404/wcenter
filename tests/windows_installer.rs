@@ -1,0 +1,101 @@
+#![cfg(target_os = "windows")]
+
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+fn run_for(arguments: &[&str], instance: &str) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_wcenter"))
+        .env("WCENTER_WINDOWS_CONTROL_ONLY", "1")
+        .env("WCENTER_WINDOWS_CONTROL_STATE", instance)
+        .args(arguments)
+        .output()
+        .expect("run Windows wcenter command")
+}
+
+fn spawn_resident(instance: &str) -> Child {
+    Command::new(env!("CARGO_BIN_EXE_wcenter"))
+        .env("WCENTER_WINDOWS_CONTROL_ONLY", "1")
+        .env("WCENTER_WINDOWS_CONTROL_STATE", instance)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn control-only wcenter")
+}
+
+fn wait_until_control_ready(child: &mut Child, instance: &str) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if run_for(&["status"], instance).status.success() {
+            return;
+        }
+        assert!(
+            child.try_wait().expect("query resident").is_none(),
+            "resident exited before control became ready"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    panic!("control channel did not become ready");
+}
+
+fn wait_with_deadline(child: &mut Child, context: &str) -> std::process::ExitStatus {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if let Some(status) = child.try_wait().expect("query child") {
+            return status;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let _ = child.kill();
+    let status = child.wait().expect("reap timed-out child");
+    panic!("{context} did not complete before the deadline: {status}");
+}
+
+fn test_instance_id() -> String {
+    format!(
+        "{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos()
+    )
+}
+
+#[test]
+fn installer_stop_action_quits_the_running_daemon_and_then_returns_success() {
+    let instance = test_instance_id();
+    let mut resident = spawn_resident(&instance);
+    wait_until_control_ready(&mut resident, &instance);
+
+    let helper = Command::new(env!("CARGO_BIN_EXE_wcenter"))
+        .env(
+            "WCENTER_INSTALLER_ACTION",
+            wcenter::windows::installer::HELPER_STOP,
+        )
+        .env("WCENTER_WINDOWS_CONTROL_STATE", &instance)
+        .status()
+        .expect("run installer stop helper");
+
+    assert_eq!(helper.code(), Some(0));
+    assert_eq!(
+        wait_with_deadline(&mut resident, "installer helper stop").code(),
+        Some(0)
+    );
+    assert_eq!(run_for(&["status"], &instance).status.code(), Some(1));
+}
+
+#[test]
+fn installer_stop_action_accepts_an_already_stopped_daemon() {
+    let instance = test_instance_id();
+    let helper = Command::new(env!("CARGO_BIN_EXE_wcenter"))
+        .env(
+            "WCENTER_INSTALLER_ACTION",
+            wcenter::windows::installer::HELPER_STOP,
+        )
+        .env("WCENTER_WINDOWS_CONTROL_STATE", &instance)
+        .status()
+        .expect("run installer stop helper");
+
+    assert_eq!(helper.code(), Some(0));
+}

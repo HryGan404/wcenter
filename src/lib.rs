@@ -3,6 +3,7 @@ pub mod cli;
 pub mod effects;
 pub mod platform;
 pub mod system;
+#[cfg(any(target_os = "windows", test))]
 pub mod windows;
 
 #[cfg(target_os = "linux")]

@@ -381,6 +381,51 @@ impl<R: RegistryEffect> WindowsAutostart<R> {
                 source,
             })
     }
+
+    /// Removes only a Run value carrying the wcenter managed marker. This is
+    /// the uninstall path, so an unrelated same-name value is deliberately
+    /// preserved as a successful no-op instead of making MSI removal unsafe.
+    pub fn remove_managed_value(&self) -> Result<ManagedCleanup, AutostartError> {
+        let Some(previous) = self.read_registry_value()? else {
+            return Ok(ManagedCleanup::NoManagedValue);
+        };
+        let Some(managed_path) = decode_managed_command(&previous) else {
+            return Ok(ManagedCleanup::PreservedUnmanaged);
+        };
+        if managed_path != self.current_executable_path()? {
+            return Ok(ManagedCleanup::PreservedOtherManagedPath);
+        }
+        let deleted = self
+            .registry
+            .recheck_and_delete(VALUE_NAME, Some(&previous))
+            .map_err(|source| AutostartError::Registry {
+                operation: "delete",
+                source,
+            })?;
+        if deleted.is_err() {
+            return Ok(ManagedCleanup::PreservedBecauseChanged);
+        }
+        Ok(ManagedCleanup::Removed)
+    }
+
+    fn current_executable_path(&self) -> Result<PathBuf, AutostartError> {
+        match &self.current_executable {
+            Ok(path) => Ok(path.clone()),
+            Err(error) => Err(AutostartError::CurrentExecutable(io::Error::new(
+                error.kind(),
+                error.to_string(),
+            ))),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ManagedCleanup {
+    NoManagedValue,
+    Removed,
+    PreservedUnmanaged,
+    PreservedOtherManagedPath,
+    PreservedBecauseChanged,
 }
 
 #[cfg(any(target_os = "windows", test))]
@@ -780,6 +825,7 @@ mod tests {
     struct ChangingRegistry {
         value: std::sync::Mutex<Option<Vec<u16>>>,
         initial: Option<Vec<u16>>,
+        read_count: std::sync::atomic::AtomicUsize,
     }
 
     impl ChangingRegistry {
@@ -787,13 +833,22 @@ mod tests {
             Self {
                 value: std::sync::Mutex::new(initial.clone()),
                 initial,
+                read_count: std::sync::atomic::AtomicUsize::new(0),
             }
         }
     }
 
     impl RegistryEffect for ChangingRegistry {
         fn read(&self, _value_name: &str) -> io::Result<Option<Vec<u16>>> {
-            Ok(self.initial.clone())
+            if self
+                .read_count
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                == 0
+            {
+                Ok(self.initial.clone())
+            } else {
+                Ok(self.value.lock().expect("registry mutex").clone())
+            }
         }
 
         fn recheck_and_write(
@@ -812,6 +867,8 @@ mod tests {
             _value_name: &str,
             _expected: Option<&[u16]>,
         ) -> io::Result<Result<(), ()>> {
+            *self.value.lock().expect("registry mutex") =
+                Some("\"C:\\other.exe\" --flag".encode_utf16().collect());
             Ok(Err(()))
         }
     }
@@ -974,6 +1031,116 @@ mod tests {
             None
         );
         autostart.disable().expect("disable is idempotent");
+    }
+
+    #[test]
+    fn uninstall_cleanup_removes_only_a_managed_value() {
+        let temp = TemporaryDirectory::new("uninstall-managed");
+        let executable = temp.executable();
+        let autostart = WindowsAutostart::new(MemoryRegistry::default(), executable);
+        autostart.enable().expect("enable autostart");
+
+        assert_eq!(
+            autostart
+                .remove_managed_value()
+                .expect("remove managed value"),
+            ManagedCleanup::Removed
+        );
+        assert_eq!(
+            RegistryEffect::read(&autostart.registry, VALUE_NAME).expect("read registry"),
+            None
+        );
+        assert_eq!(
+            autostart
+                .remove_managed_value()
+                .expect("cleanup is idempotent"),
+            ManagedCleanup::NoManagedValue
+        );
+    }
+
+    #[test]
+    fn uninstall_cleanup_preserves_an_unmanaged_same_name_value() {
+        let temp = TemporaryDirectory::new("uninstall-unmanaged");
+        let executable = temp.executable();
+        let original = "\"C:\\unrelated.exe\" --flag";
+        let registry = MemoryRegistry {
+            value: Mutex::new(Some(original.encode_utf16().collect())),
+        };
+        let autostart = WindowsAutostart::new(registry, executable);
+
+        assert_eq!(
+            autostart
+                .remove_managed_value()
+                .expect("preserve unrelated startup value"),
+            ManagedCleanup::PreservedUnmanaged
+        );
+        assert_eq!(
+            autostart
+                .registry
+                .value
+                .lock()
+                .expect("registry mutex")
+                .as_deref(),
+            Some(original.encode_utf16().collect::<Vec<_>>().as_slice())
+        );
+    }
+
+    #[test]
+    fn uninstall_cleanup_preserves_another_users_managed_path() {
+        let temp = TemporaryDirectory::new("uninstall-other-user");
+        let executable = temp.executable();
+        let other_user = temp.0.join("OtherUser").join("wcenter.exe");
+        let registry = MemoryRegistry {
+            value: Mutex::new(Some(path_command(&other_user))),
+        };
+        let autostart = WindowsAutostart::new(registry, executable);
+
+        assert_eq!(
+            autostart
+                .remove_managed_value()
+                .expect("preserve another user's managed value"),
+            ManagedCleanup::PreservedOtherManagedPath
+        );
+        assert_eq!(
+            autostart
+                .registry
+                .value
+                .lock()
+                .expect("registry mutex")
+                .as_deref(),
+            Some(path_command(&other_user).as_slice())
+        );
+    }
+
+    #[test]
+    fn uninstall_cleanup_does_not_delete_a_value_changed_after_inspection() {
+        let temp = TemporaryDirectory::new("uninstall-race");
+        let executable = temp.executable();
+        let autostart = WindowsAutostart::new(
+            ChangingRegistry::with_initial(Some(path_command(&executable))),
+            executable,
+        );
+
+        assert_eq!(
+            autostart
+                .remove_managed_value()
+                .expect("preserve raced value"),
+            ManagedCleanup::PreservedBecauseChanged
+        );
+        assert_eq!(
+            autostart
+                .registry
+                .value
+                .lock()
+                .expect("registry mutex")
+                .as_deref(),
+            Some(
+                "\"C:\\other.exe\" --flag"
+                    .encode_utf16()
+                    .collect::<Vec<_>>()
+                    .as_slice()
+            )
+        );
     }
 
     #[test]
