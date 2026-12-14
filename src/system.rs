@@ -36,8 +36,8 @@ pub struct NativeWindowFacts {
     pub frameless: bool,
     pub minimized: bool,
     pub maximized: bool,
-    pub fullscreen: bool,
-    pub snapped: bool,
+    pub outer_frame: Option<Rect>,
+    pub monitor: Option<Rect>,
     pub owned: bool,
     pub tool_window: bool,
     pub no_activate: bool,
@@ -57,8 +57,8 @@ impl NativeWindowFacts {
         frameless: false,
         minimized: false,
         maximized: false,
-        fullscreen: false,
-        snapped: false,
+        outer_frame: None,
+        monitor: None,
         owned: false,
         tool_window: false,
         no_activate: false,
@@ -102,7 +102,7 @@ pub fn classify_application(facts: &NativeWindowFacts) -> Eligibility {
         Eligibility::Ineligible(SkipReason::Minimized)
     } else if facts.maximized {
         Eligibility::Ineligible(SkipReason::Maximized)
-    } else if facts.fullscreen {
+    } else if fullscreen_frame(facts.outer_frame, facts.monitor) {
         Eligibility::Ineligible(SkipReason::Fullscreen)
     } else if facts.shell == WindowShell::SystemUi {
         Eligibility::Ineligible(SkipReason::ShellSurface)
@@ -124,6 +124,31 @@ pub fn classify_application(facts: &NativeWindowFacts) -> Eligibility {
     } else {
         Eligibility::Eligible
     }
+}
+
+const FULLSCREEN_TOLERANCE: i64 = 1;
+
+/// A window is fullscreen only when all four DWM visible-frame edges are
+/// within one pixel of one Display's `rcMonitor`.
+///
+/// This deliberately does not consult `rcWork` or the window style: an
+/// auto-hidden taskbar must not hide a real fullscreen window, and frameless
+/// normal windows must remain eligible. A window larger than or spanning a
+/// Display exceeds the near-exact tolerance and is therefore not classified
+/// as fullscreen.
+fn fullscreen_frame(window: Option<Rect>, monitor: Option<Rect>) -> bool {
+    let (Some(window), Some(monitor)) = (window, monitor) else {
+        return false;
+    };
+    let left = i64::from(window.x) - i64::from(monitor.x);
+    let top = i64::from(window.y) - i64::from(monitor.y);
+    let right = (i64::from(window.x) + i64::from(window.width))
+        - (i64::from(monitor.x) + i64::from(monitor.width));
+    let bottom = (i64::from(window.y) + i64::from(window.height))
+        - (i64::from(monitor.y) + i64::from(monitor.height));
+    [left, top, right, bottom]
+        .into_iter()
+        .all(|offset| offset.abs() <= FULLSCREEN_TOLERANCE)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

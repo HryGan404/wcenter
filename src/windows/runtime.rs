@@ -437,7 +437,7 @@ mod tests {
                 .expect("window request mutex")
                 .push(WindowRequest::WorkAreas);
             Ok(vec![NativeWorkArea {
-                index: 0,
+                display_id: 0x1001,
                 rect: Rect {
                     x: 0,
                     y: 0,
@@ -743,7 +743,7 @@ mod tests {
 
         fn work_areas(&self) -> Result<Vec<NativeWorkArea>, NativeError> {
             Ok(vec![NativeWorkArea {
-                index: 0,
+                display_id: 0x1001,
                 rect: Rect {
                     x: 0,
                     y: 0,
