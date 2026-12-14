@@ -38,6 +38,7 @@ where
         .collect();
     match args.as_slice() {
         [flag] if flag == "--version" => Ok(Command::Version),
+        [flag] if is_windows_managed_marker(flag) => Ok(Command::Start),
         [] => Ok(Command::Start),
         [command] => match command.as_str() {
             "pause" => Ok(Command::Pause),
@@ -53,6 +54,18 @@ where
             _ => Err(ParseError::InvalidArguments),
         },
         _ => Err(ParseError::InvalidArguments),
+    }
+}
+
+fn is_windows_managed_marker(argument: &str) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        return argument == crate::effects::autostart::WINDOWS_MANAGED_MARKER;
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = argument;
+        false
     }
 }
 
