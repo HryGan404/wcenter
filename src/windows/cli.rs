@@ -13,6 +13,10 @@ use crate::windows::diagnostics::WindowsDiagnostics;
 pub enum WindowsCliError {
     #[error("cannot access running wcenter daemon")]
     DaemonUnavailable,
+    #[error("Windows platform runtime is not implemented")]
+    ResidentRuntimeUnavailable,
+    #[error("Windows control runtime is not implemented")]
+    ControlRuntimeUnavailable,
     #[error("{0}")]
     Service(#[from] ServiceError),
     #[error("autostart request returned an unexpected response")]
@@ -59,8 +63,10 @@ pub fn execute(command: Command) -> Result<Option<String>, WindowsCliError> {
             #[cfg(target_os = "windows")]
             process_autostart(&service, operation).map(Some)
         }
-        Command::Start | Command::Pause | Command::Resume | Command::Status | Command::Quit => {
-            Err(WindowsCliError::DaemonUnavailable)
+        Command::Start => Err(WindowsCliError::ResidentRuntimeUnavailable),
+        Command::Status => Err(WindowsCliError::DaemonUnavailable),
+        Command::Pause | Command::Resume | Command::Quit => {
+            Err(WindowsCliError::ControlRuntimeUnavailable)
         }
     }
 }
@@ -183,6 +189,20 @@ mod tests {
             execute(Command::Status),
             Err(WindowsCliError::DaemonUnavailable)
         ));
+    }
+
+    #[test]
+    fn unimplemented_windows_runtimes_keep_their_specific_failures() {
+        assert!(matches!(
+            execute(Command::Start),
+            Err(WindowsCliError::ResidentRuntimeUnavailable)
+        ));
+        for command in [Command::Pause, Command::Resume, Command::Quit] {
+            assert!(matches!(
+                execute(command),
+                Err(WindowsCliError::ControlRuntimeUnavailable)
+            ));
+        }
     }
 
     #[test]
