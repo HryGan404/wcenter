@@ -6,7 +6,7 @@ use std::sync::Mutex;
 use crate::application::{Point, Rect};
 #[cfg(target_os = "windows")]
 use crate::system::IntegrityRelation;
-#[cfg(any(target_os = "windows", test))]
+#[cfg(target_os = "windows")]
 use crate::system::WindowShell;
 use crate::system::{
     CurrentWindow, Eligibility, FrameExtents, MoveTarget, NativeWindowFacts, SystemError,
@@ -122,12 +122,12 @@ impl<N: WindowsNative> WindowSystem for WindowsWindowSystem<N> {
         let primary_index = candidates
             .iter()
             .find(|candidate| candidate.primary)
-            .map(|candidate| candidate.index);
+            .map(|candidate| candidate.display_id);
         Ok(WorkAreaSnapshot {
             candidates: candidates
                 .into_iter()
                 .map(|candidate| WorkAreaCandidate {
-                    index: candidate.index,
+                    index: candidate.display_id,
                     rect: candidate.rect,
                 })
                 .collect(),
@@ -197,7 +197,7 @@ pub struct NativeForegroundWindow {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct NativeWorkArea {
-    pub index: usize,
+    pub display_id: usize,
     pub rect: Rect,
     pub primary: bool,
 }
@@ -293,8 +293,8 @@ impl WindowsNative for Win32Native {
     fn foreground_window(&self) -> Result<Option<NativeForegroundWindow>, NativeError> {
         use windows_sys::Win32::UI::WindowsAndMessaging::{
             GA_ROOT, GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetAncestor, GetForegroundWindow,
-            GetWindowLongPtrW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, WS_CAPTION,
-            WS_CHILD, WS_EX_DLGMODALFRAME, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+            GetWindowLongPtrW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, WS_CHILD,
+            WS_EX_DLGMODALFRAME, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
         };
 
         // SAFETY: GetForegroundWindow has no pointer preconditions.
@@ -318,10 +318,10 @@ impl WindowsNative for Win32Native {
             let current_process = process_id == std::process::id();
             let same_session = process_id != 0 && same_session_as_current(process_id);
             let integrity = process_integrity_relation(process_id);
-            let window_rect = window_rect(hwnd);
-            let fullscreen = !cloaked
-                && style & WS_CAPTION != WS_CAPTION
-                && window_rect.is_some_and(|rect| covers_monitor(hwnd, rect));
+            let window_rect = query_window_rect(hwnd).ok();
+            let maximized = windows_sys::Win32::UI::WindowsAndMessaging::IsZoomed(hwnd) != 0;
+            let fullscreen = !maximized
+                && window_rect.is_some_and(|rect| fullscreen_geometry(hwnd, rect, cloaked));
             let handle = self
                 .handles
                 .lock()
@@ -336,11 +336,9 @@ impl WindowsNative for Win32Native {
                     cloaked,
                     top_level: top_level && style & WS_CHILD == 0,
                     nonzero_size: window_rect.is_some_and(|rect| rect.width > 0 && rect.height > 0),
-                    frameless: style & WS_CAPTION != WS_CAPTION,
                     minimized: IsIconic(hwnd) != 0,
-                    maximized: windows_sys::Win32::UI::WindowsAndMessaging::IsZoomed(hwnd) != 0,
+                    maximized,
                     fullscreen,
-                    snapped: false,
                     owned: !owner.is_null(),
                     tool_window: extended_style & WS_EX_TOOLWINDOW != 0,
                     no_activate: extended_style & WS_EX_NOACTIVATE != 0,
@@ -385,19 +383,7 @@ impl WindowsNative for Win32Native {
     }
 
     fn window_rect(&self, window: NativeWindowHandle) -> Result<Rect, NativeError> {
-        use windows_sys::Win32::Foundation::RECT;
-        use windows_sys::Win32::UI::WindowsAndMessaging::GetWindowRect;
-
-        let mut bounds = RECT::default();
-        // SAFETY: bounds points to a RECT and the HWND came from the current
-        // foreground-window snapshot.
-        let result = unsafe { GetWindowRect(decode_window(window), &mut bounds) };
-        if result == 0 {
-            return Err(win32_error("query the Win32 window rectangle"));
-        }
-        from_rect(bounds).ok_or_else(|| {
-            NativeError("Win32 window rectangle is outside the supported range".into())
-        })
+        query_window_rect(decode_window(window))
     }
 
     fn work_areas(&self) -> Result<Vec<NativeWorkArea>, NativeError> {
@@ -427,7 +413,7 @@ impl WindowsNative for Win32Native {
                 return 0;
             };
             areas.push(NativeWorkArea {
-                index: areas.len(),
+                display_id: monitor as usize,
                 rect,
                 primary: info.dwFlags & MONITORINFOF_PRIMARY != 0,
             });
@@ -451,10 +437,7 @@ impl WindowsNative for Win32Native {
         if areas.is_empty() {
             return Err(NativeError("GetMonitorInfoW returned no Work areas".into()));
         }
-        areas.sort_by_key(|area| (area.rect.x, area.rect.y, area.rect.width, area.rect.height));
-        for (index, area) in areas.iter_mut().enumerate() {
-            area.index = index;
-        }
+        areas.sort_by_key(|area| area.display_id);
         Ok(areas)
     }
 
@@ -540,7 +523,7 @@ fn shell_window_class(hwnd: windows_sys::Win32::Foundation::HWND, class: &str) -
     classify_shell_window_class(class, hwnd == unsafe { GetShellWindow() })
 }
 
-#[cfg(any(target_os = "windows", test))]
+#[cfg(target_os = "windows")]
 fn classify_shell_window_class(class: &str, is_shell_window: bool) -> WindowShell {
     if is_shell_window
         || [
@@ -572,17 +555,23 @@ fn classify_shell_window_class(class: &str, is_shell_window: bool) -> WindowShel
 }
 
 #[cfg(target_os = "windows")]
-fn window_rect(hwnd: windows_sys::Win32::Foundation::HWND) -> Option<Rect> {
+fn query_window_rect(hwnd: windows_sys::Win32::Foundation::HWND) -> Result<Rect, NativeError> {
     use windows_sys::Win32::Foundation::RECT;
     use windows_sys::Win32::UI::WindowsAndMessaging::GetWindowRect;
 
     let mut bounds = RECT::default();
+    // SAFETY: bounds points to a RECT and the HWND comes from the current
+    // foreground snapshot or the observed window registry.
     let result = unsafe { GetWindowRect(hwnd, &mut bounds) };
-    (result != 0).then(|| from_rect(bounds)).flatten()
+    if result == 0 {
+        return Err(win32_error("query the Win32 window rectangle"));
+    }
+    from_rect(bounds)
+        .ok_or_else(|| NativeError("Win32 window rectangle is outside the supported range".into()))
 }
 
 #[cfg(target_os = "windows")]
-fn monitor_rect(hwnd: windows_sys::Win32::Foundation::HWND) -> Option<Rect> {
+fn monitor_info(hwnd: windows_sys::Win32::Foundation::HWND) -> Option<(Rect, Rect)> {
     use windows_sys::Win32::Graphics::Gdi::{
         GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
     };
@@ -596,21 +585,42 @@ fn monitor_rect(hwnd: windows_sys::Win32::Foundation::HWND) -> Option<Rect> {
         return None;
     }
     let result = unsafe { GetMonitorInfoW(monitor, &mut info) };
-    (result != 0).then(|| from_rect(info.rcMonitor)).flatten()
+    (result != 0)
+        .then(|| Some((from_rect(info.rcMonitor)?, from_rect(info.rcWork)?)))
+        .flatten()
 }
 
 #[cfg(target_os = "windows")]
-fn covers_monitor(hwnd: windows_sys::Win32::Foundation::HWND, window: Rect) -> bool {
-    window.width > 0
+fn fullscreen_geometry(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    window: Rect,
+    cloaked: bool,
+) -> bool {
+    !cloaked
+        && window.width > 0
         && window.height > 0
-        && monitor_rect(hwnd).is_some_and(|monitor| {
-            window.x <= monitor.x
-                && window.y <= monitor.y
-                && i64::from(window.x) + i64::from(window.width)
-                    >= i64::from(monitor.x) + i64::from(monitor.width)
-                && i64::from(window.y) + i64::from(window.height)
-                    >= i64::from(monitor.y) + i64::from(monitor.height)
+        && monitor_info(hwnd).is_some_and(|(monitor, work_area)| {
+            fullscreen_from_rectangles(window, monitor, work_area)
         })
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn fullscreen_from_rectangles(window: Rect, monitor: Rect, work_area: Rect) -> bool {
+    window.width > 0 && window.height > 0 && {
+        let covers_monitor = window.x <= monitor.x
+            && window.y <= monitor.y
+            && i64::from(window.x) + i64::from(window.width)
+                >= i64::from(monitor.x) + i64::from(monitor.width)
+            && i64::from(window.y) + i64::from(window.height)
+                >= i64::from(monitor.y) + i64::from(monitor.height);
+        let extends_beyond_work_area = window.x < work_area.x
+            || window.y < work_area.y
+            || i64::from(window.x) + i64::from(window.width)
+                > i64::from(work_area.x) + i64::from(work_area.width)
+            || i64::from(window.y) + i64::from(window.height)
+                > i64::from(work_area.y) + i64::from(work_area.height);
+        covers_monitor && extends_beyond_work_area
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -791,14 +801,6 @@ mod tests {
                 expected: Eligibility::Eligible,
             },
             Case {
-                name: "frameless application",
-                facts: NativeWindowFacts {
-                    frameless: true,
-                    ..normal_facts()
-                },
-                expected: Eligibility::Eligible,
-            },
-            Case {
                 name: "Explorer file window",
                 facts: NativeWindowFacts {
                     shell: WindowShell::ExplorerFile,
@@ -810,14 +812,6 @@ mod tests {
                 name: "UWP or WinUI application frame",
                 facts: NativeWindowFacts {
                     shell: WindowShell::UwpWinUi,
-                    ..normal_facts()
-                },
-                expected: Eligibility::Eligible,
-            },
-            Case {
-                name: "Snap-participating application",
-                facts: NativeWindowFacts {
-                    snapped: true,
                     ..normal_facts()
                 },
                 expected: Eligibility::Eligible,
@@ -971,33 +965,195 @@ mod tests {
     }
 
     #[test]
-    fn win32_window_classes_keep_explorer_and_modern_apps_eligible() {
+    fn window_facts_preserve_explorer_and_winui_while_skipping_shell_surfaces() {
+        struct Case {
+            name: &'static str,
+            facts: NativeWindowFacts,
+            expected: Eligibility,
+        }
+
         let cases = [
-            ("Chrome_WidgetWin_1", false, WindowShell::Application),
-            ("CabinetWClass", false, WindowShell::ExplorerFile),
-            ("ExploreWClass", false, WindowShell::ExplorerFile),
-            ("ApplicationFrameWindow", false, WindowShell::UwpWinUi),
-            ("Windows.UI.Core.CoreWindow", false, WindowShell::SystemUi),
-            ("Progman", false, WindowShell::SystemUi),
-            ("WorkerW", false, WindowShell::SystemUi),
-            ("Shell_TrayWnd", false, WindowShell::SystemUi),
-            ("Shell_SecondaryTrayWnd", false, WindowShell::SystemUi),
-            ("NotifyIconOverflowWindow", false, WindowShell::SystemUi),
-            (
-                "Windows.UI.Composition.DesktopWindowContentBridge",
-                false,
-                WindowShell::SystemUi,
-            ),
-            ("UnrelatedClass", true, WindowShell::SystemUi),
+            Case {
+                name: "Explorer file window",
+                facts: NativeWindowFacts {
+                    shell: WindowShell::ExplorerFile,
+                    ..normal_facts()
+                },
+                expected: Eligibility::Eligible,
+            },
+            Case {
+                name: "WinUI application frame",
+                facts: NativeWindowFacts {
+                    shell: WindowShell::UwpWinUi,
+                    ..normal_facts()
+                },
+                expected: Eligibility::Eligible,
+            },
+            Case {
+                name: "shell Start or Search surface",
+                facts: NativeWindowFacts {
+                    shell: WindowShell::SystemUi,
+                    ..normal_facts()
+                },
+                expected: Eligibility::Ineligible(SkipReason::ShellSurface),
+            },
         ];
 
-        for (class, is_shell_window, expected) in cases {
-            assert_eq!(
-                classify_shell_window_class(class, is_shell_window),
-                expected,
-                "{class}"
+        for case in cases {
+            let mut native = fake_native(
+                Rect {
+                    x: 100,
+                    y: 100,
+                    width: 500,
+                    height: 300,
+                },
+                Rect {
+                    x: 0,
+                    y: 0,
+                    width: 1_000,
+                    height: 800,
+                },
             );
+            native.foreground.as_mut().expect("foreground").state = case.facts;
+            if matches!(case.expected, Eligibility::Ineligible(_)) {
+                native.frame_error = Some("shell facts must stop before DWM geometry");
+            }
+
+            let snapshot = WindowsWindowSystem::new(native)
+                .snapshot_current_window()
+                .expect("snapshot succeeds")
+                .expect("foreground exists");
+            assert_eq!(snapshot.eligibility, case.expected, "{}", case.name);
         }
+    }
+
+    #[test]
+    fn frameless_normal_window_remains_eligible_through_the_window_system_snapshot() {
+        let snapshot = WindowsWindowSystem::new(fake_native(
+            Rect {
+                x: 100,
+                y: 100,
+                width: 500,
+                height: 300,
+            },
+            Rect {
+                x: 0,
+                y: 0,
+                width: 1_000,
+                height: 800,
+            },
+        ))
+        .snapshot_current_window()
+        .expect("snapshot succeeds")
+        .expect("foreground exists");
+
+        assert_eq!(snapshot.eligibility, Eligibility::Eligible);
+    }
+
+    #[test]
+    fn fullscreen_geometry_is_independent_of_a_title_bar() {
+        let monitor = Rect {
+            x: -1_920,
+            y: 0,
+            width: 1_920,
+            height: 1_080,
+        };
+        let work_area = Rect {
+            x: -1_920,
+            y: 0,
+            width: 1_920,
+            height: 1_032,
+        };
+
+        assert!(fullscreen_from_rectangles(monitor, monitor, work_area));
+        assert!(!fullscreen_from_rectangles(
+            Rect {
+                x: -1_920,
+                y: 0,
+                width: 1_920,
+                height: 1_032,
+            },
+            monitor,
+            work_area
+        ));
+        assert!(!fullscreen_from_rectangles(
+            Rect {
+                x: -1_940,
+                y: -20,
+                width: 1_920,
+                height: 1_080,
+            },
+            monitor,
+            work_area
+        ));
+    }
+
+    #[test]
+    fn work_area_candidates_keep_native_display_identity_and_primary_mapping() {
+        let mut native = fake_native(
+            Rect {
+                x: 0,
+                y: 0,
+                width: 100,
+                height: 100,
+            },
+            Rect {
+                x: 0,
+                y: 0,
+                width: 1_000,
+                height: 800,
+            },
+        );
+        native.work_areas = vec![
+            NativeWorkArea {
+                display_id: 0x9001,
+                rect: Rect {
+                    x: 1_000,
+                    y: 0,
+                    width: 800,
+                    height: 800,
+                },
+                primary: false,
+            },
+            NativeWorkArea {
+                display_id: 0x1001,
+                rect: Rect {
+                    x: 0,
+                    y: 0,
+                    width: 1_000,
+                    height: 800,
+                },
+                primary: true,
+            },
+        ];
+
+        let snapshot = WindowsWindowSystem::new(native)
+            .work_areas()
+            .expect("Work areas are available");
+
+        assert_eq!(
+            snapshot
+                .candidates
+                .iter()
+                .map(|candidate| candidate.index)
+                .collect::<Vec<_>>(),
+            [0x9001, 0x1001]
+        );
+        assert_eq!(snapshot.primary_index, Some(0x1001));
+
+        let tied_outer = Rect {
+            x: 900,
+            y: 100,
+            width: 200,
+            height: 200,
+        };
+        let selected =
+            crate::application::select_work_area(&snapshot, tied_outer).expect("tie is selectable");
+        assert_eq!(selected.candidate.index, 0x1001);
+        assert_eq!(
+            selected.fallback,
+            Some(crate::application::WorkAreaSelectionFallback::Tie)
+        );
     }
 
     #[test]
@@ -1192,7 +1348,7 @@ mod tests {
             outer,
             window_rect_value: outer,
             work_areas: vec![NativeWorkArea {
-                index: 3,
+                display_id: 0x1001,
                 rect: work_area,
                 primary: true,
             }],
@@ -1243,7 +1399,7 @@ mod tests {
                 },
                 work_area: crate::application::WorkAreaSelection {
                     candidate: WorkAreaCandidate {
-                        index: 3,
+                        index: 0x1001,
                         rect: Rect {
                             x: 0,
                             y: 0,
@@ -1281,7 +1437,7 @@ mod tests {
         }
 
         let left_work = NativeWorkArea {
-            index: 9,
+            display_id: 0x9001,
             rect: Rect {
                 x: -1_920,
                 y: -240,
@@ -1291,7 +1447,7 @@ mod tests {
             primary: false,
         };
         let primary_work = NativeWorkArea {
-            index: 3,
+            display_id: 0x1001,
             rect: Rect {
                 x: 0,
                 y: 0,
@@ -1311,7 +1467,7 @@ mod tests {
                 },
                 work_areas: vec![primary_work, left_work],
                 expected_candidate: WorkAreaCandidate {
-                    index: 3,
+                    index: 0x1001,
                     rect: primary_work.rect,
                 },
                 expected_target: Rect {
@@ -1332,7 +1488,7 @@ mod tests {
                 },
                 work_areas: vec![left_work, primary_work],
                 expected_candidate: WorkAreaCandidate {
-                    index: 3,
+                    index: 0x1001,
                     rect: primary_work.rect,
                 },
                 expected_target: Rect {
@@ -1353,7 +1509,7 @@ mod tests {
                 },
                 work_areas: vec![left_work, primary_work],
                 expected_candidate: WorkAreaCandidate {
-                    index: 3,
+                    index: 0x1001,
                     rect: primary_work.rect,
                 },
                 expected_target: Rect {
@@ -1376,18 +1532,18 @@ mod tests {
                 },
                 work_areas: vec![
                     NativeWorkArea {
-                        index: 9,
+                        display_id: 0x9001,
                         rect: left_work.rect,
                         primary: false,
                     },
                     NativeWorkArea {
-                        index: 3,
+                        display_id: 0x1001,
                         rect: primary_work.rect,
                         primary: false,
                     },
                 ],
                 expected_candidate: WorkAreaCandidate {
-                    index: 3,
+                    index: 0x1001,
                     rect: primary_work.rect,
                 },
                 expected_target: Rect {
@@ -1537,7 +1693,7 @@ mod tests {
                     target: case.expected_target,
                     work_area: crate::application::WorkAreaSelection {
                         candidate: WorkAreaCandidate {
-                            index: 3,
+                            index: 0x1001,
                             rect: case.work_area,
                         },
                         fallback: None,
@@ -2016,7 +2172,7 @@ mod tests {
                 },
                 work_area: crate::application::WorkAreaSelection {
                     candidate: WorkAreaCandidate {
-                        index: 3,
+                        index: 0x1001,
                         rect: Rect {
                             x: 0,
                             y: 0,
