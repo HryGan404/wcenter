@@ -3,12 +3,15 @@
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+#[cfg(not(target_os = "windows"))]
+use std::sync::Mutex;
 use std::time::SystemTime;
 
 use crate::effects::diagnostics::{
     DiagnosticSink, Diagnostics as DiagnosticsEffect, LocalTimeFormatter, TimeSource,
 };
+use crate::windows::path;
 
 pub const LOG_LIMIT: u64 = 1_048_576;
 
@@ -16,49 +19,21 @@ pub fn log_path(local_app_data: Option<std::ffi::OsString>) -> Option<PathBuf> {
     let root = local_app_data
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
-        .filter(|path| is_absolute_path(path))?;
-    let resolved = if is_drive_path(&root) {
-        PathBuf::from(
-            root.to_string_lossy()
-                .trim_end_matches(['/', '\\'])
-                .to_owned()
-                + r"\wcenter\logs\wcenter.log",
-        )
+        .filter(|path| path::is_absolute(path))?;
+    let resolved = if path::has_drive_prefix(&root) {
+        let mut resolved = root.as_os_str().to_os_string();
+        let units = path::path_units(Path::new(&resolved));
+        let end = units
+            .iter()
+            .rposition(|unit| *unit != u16::from(b'/') && *unit != u16::from(b'\\'))
+            .map_or(0, |index| index + 1);
+        resolved = path::from_wide(&units[..end]);
+        resolved.push(r"\wcenter\logs\wcenter.log");
+        PathBuf::from(resolved)
     } else {
         root.join("wcenter/logs/wcenter.log")
     };
     Some(resolved)
-}
-
-fn is_absolute_path(path: &Path) -> bool {
-    is_drive_absolute_path(path) || path.is_absolute()
-}
-
-fn is_drive_path(path: &Path) -> bool {
-    path.to_string_lossy()
-        .as_bytes()
-        .get(1)
-        .is_some_and(|separator| *separator == b':')
-}
-
-fn is_drive_absolute_path(path: &Path) -> bool {
-    let value = path.to_string_lossy();
-    let bytes = value.as_bytes();
-    bytes.first().is_some_and(u8::is_ascii_alphabetic)
-        && bytes.get(1) == Some(&b':')
-        && matches!(bytes.get(2), Some(b'/' | b'\\'))
-}
-
-#[cfg(test)]
-mod path_tests {
-    use super::*;
-
-    #[test]
-    fn drive_relative_paths_are_not_absolute() {
-        assert!(!is_absolute_path(Path::new(r"C:relative\wcenter.log")));
-        assert!(is_absolute_path(Path::new(r"C:\absolute\wcenter.log")));
-        assert!(is_absolute_path(Path::new(r"C:/absolute/wcenter.log")));
-    }
 }
 
 pub trait FileEffect {
@@ -68,6 +43,21 @@ pub trait FileEffect {
     fn remove_file(&self, path: &Path) -> std::io::Result<()>;
     fn append(&self, path: &Path, bytes: &[u8]) -> std::io::Result<()>;
     fn list(&self, path: &Path) -> std::io::Result<Option<Vec<PathBuf>>>;
+}
+
+pub trait RotationLock {
+    fn with_lock(&self, operation: &mut dyn FnMut() -> std::io::Result<()>) -> std::io::Result<()>;
+}
+
+#[cfg(not(target_os = "windows"))]
+struct LocalRotationLock(Mutex<()>);
+
+#[cfg(not(target_os = "windows"))]
+impl RotationLock for LocalRotationLock {
+    fn with_lock(&self, operation: &mut dyn FnMut() -> std::io::Result<()>) -> std::io::Result<()> {
+        let _guard = self.0.lock().unwrap_or_else(|poison| poison.into_inner());
+        operation()
+    }
 }
 
 pub struct StdFileEffect;
@@ -121,7 +111,7 @@ pub struct WindowsDiagnostics<F = StdFileEffect> {
     now: TimeSource,
     format_local_time: LocalTimeFormatter,
     fallback: DiagnosticSink,
-    rotation: Mutex<()>,
+    rotation: Box<dyn RotationLock + Send + Sync>,
 }
 
 impl WindowsDiagnostics<StdFileEffect> {
@@ -132,7 +122,7 @@ impl WindowsDiagnostics<StdFileEffect> {
             now: Arc::new(SystemTime::now),
             format_local_time: Arc::new(format_local_timestamp),
             fallback: Arc::new(stderr_diagnostic),
-            rotation: Mutex::new(()),
+            rotation: rotation_lock(),
         }
     }
 }
@@ -145,32 +135,53 @@ impl<F: FileEffect> WindowsDiagnostics<F> {
         format_local_time: LocalTimeFormatter,
         fallback: DiagnosticSink,
     ) -> Self {
+        Self::with_effects_and_lock(
+            path,
+            files,
+            now,
+            format_local_time,
+            fallback,
+            rotation_lock(),
+        )
+    }
+
+    pub fn with_effects_and_lock(
+        path: Option<PathBuf>,
+        files: F,
+        now: TimeSource,
+        format_local_time: LocalTimeFormatter,
+        fallback: DiagnosticSink,
+        rotation: Box<dyn RotationLock + Send + Sync>,
+    ) -> Self {
         Self {
             path,
             files,
             now,
             format_local_time,
             fallback,
-            rotation: Mutex::new(()),
+            rotation,
         }
     }
 
     pub fn diagnostic(&self, message: &str) {
         let timestamp = (self.format_local_time)((self.now)());
         let entry = format!("[{timestamp}] {message}\n");
-        (self.fallback)(&entry);
+        let entry = sanitize_entry(&entry);
         if let Some(path) = &self.path {
-            if let Err(error) = self.append(path, &entry) {
+            if let Err(error) = self.append(path, entry.as_bytes()) {
+                (self.fallback)(&entry);
                 (self.fallback)(&format!(
                     "log error: failed to write diagnostics to {}: {error}",
                     path.display()
                 ));
             }
+        } else {
+            (self.fallback)(&entry);
         }
     }
 
-    fn append(&self, path: &Path, entry: &str) -> std::io::Result<()> {
-        if !is_absolute_path(path) {
+    fn append(&self, path: &Path, entry: &[u8]) -> std::io::Result<()> {
+        if !path::is_absolute(path) {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 "log path is not absolute",
@@ -185,28 +196,98 @@ impl<F: FileEffect> WindowsDiagnostics<F> {
         let parent = path.parent().ok_or_else(|| {
             std::io::Error::new(std::io::ErrorKind::InvalidInput, "log path has no parent")
         })?;
-        let _guard = self
-            .rotation
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
-        self.files.create_dir_all(parent)?;
-        let older = older_path(path);
-        let current_len = self.files.metadata_len(path)?.unwrap_or(0);
-        if current_len > 0 && current_len.saturating_add(entry.len() as u64) > LOG_LIMIT {
-            if self.files.metadata_len(&older)?.is_some() {
+        self.rotation.with_lock(&mut || {
+            self.files.create_dir_all(parent)?;
+            let older = older_path(path);
+            let current_len = self.files.metadata_len(path)?.unwrap_or(0);
+            if current_len.saturating_add(entry.len() as u64) > LOG_LIMIT {
+                if self.files.metadata_len(&older)?.is_some() {
+                    self.files.remove_file(&older)?;
+                }
+                if current_len > 0 {
+                    self.files.rename(path, &older)?;
+                }
+            }
+            if self
+                .files
+                .metadata_len(&older)?
+                .is_some_and(|length| length > LOG_LIMIT)
+            {
                 self.files.remove_file(&older)?;
             }
-            self.files.rename(path, &older)?;
+            remove_extra_archives(&self.files, path, &older)?;
+            self.files.append(path, entry)
+        })
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn rotation_lock() -> Box<dyn RotationLock + Send + Sync> {
+    Box::new(LocalRotationLock(Mutex::new(())))
+}
+
+#[cfg(target_os = "windows")]
+fn rotation_lock() -> Box<dyn RotationLock + Send + Sync> {
+    Box::new(WindowsRotationLock)
+}
+
+#[cfg(target_os = "windows")]
+struct WindowsRotationLock;
+
+#[cfg(target_os = "windows")]
+impl RotationLock for WindowsRotationLock {
+    fn with_lock(&self, operation: &mut dyn FnMut() -> std::io::Result<()>) -> std::io::Result<()> {
+        use std::ptr;
+
+        use windows_sys::Win32::Foundation::{
+            CloseHandle, WAIT_ABANDONED, WAIT_FAILED, WAIT_OBJECT_0,
+        };
+        use windows_sys::Win32::System::Threading::{
+            CreateMutexW, INFINITE, ReleaseMutex, WaitForSingleObject,
+        };
+
+        let name = "Local\\wcenter-windows-diagnostics-rotation"
+            .encode_utf16()
+            .chain([0])
+            .collect::<Vec<_>>();
+        // SAFETY: the name is NUL-terminated UTF-16 and the return handle is checked.
+        let handle = unsafe { CreateMutexW(ptr::null(), 0, name.as_ptr()) };
+        if handle.is_null() {
+            return Err(std::io::Error::last_os_error());
         }
-        if self
-            .files
-            .metadata_len(&older)?
-            .is_some_and(|length| length > LOG_LIMIT)
-        {
-            self.files.remove_file(&older)?;
+        let handle = WindowsMutexHandle(handle);
+        // SAFETY: `handle` owns a valid mutex handle.
+        let result = unsafe { WaitForSingleObject(handle.0, INFINITE) };
+        if result != WAIT_OBJECT_0 && result != WAIT_ABANDONED {
+            return Err(if result == WAIT_FAILED {
+                std::io::Error::last_os_error()
+            } else {
+                std::io::Error::other(format!(
+                    "unexpected diagnostics rotation wait result: {result}"
+                ))
+            });
         }
-        remove_extra_archives(&self.files, path, &older)?;
-        self.files.append(path, entry.as_bytes())
+        let result = operation();
+        // SAFETY: this thread acquired the mutex with WaitForSingleObject.
+        unsafe {
+            ReleaseMutex(handle.0);
+            CloseHandle(handle.0);
+        }
+        std::mem::forget(handle);
+        result
+    }
+}
+
+#[cfg(target_os = "windows")]
+struct WindowsMutexHandle(windows_sys::Win32::Foundation::HANDLE);
+
+#[cfg(target_os = "windows")]
+impl Drop for WindowsMutexHandle {
+    fn drop(&mut self) {
+        // SAFETY: this wrapper owns the mutex handle.
+        unsafe {
+            windows_sys::Win32::Foundation::CloseHandle(self.0);
+        }
     }
 }
 
@@ -243,6 +324,34 @@ fn remove_extra_archives<F: FileEffect>(
     Ok(())
 }
 
+fn sanitize_entry(entry: &str) -> String {
+    let mut sanitized = String::with_capacity(entry.len());
+    let body = entry.strip_suffix('\n').unwrap_or(entry);
+    for line in body.split('\n') {
+        if !sanitized.is_empty() {
+            sanitized.push('\\');
+            sanitized.push('n');
+        }
+        sanitized.extend(line.chars().filter(|character| !character.is_control()));
+    }
+    sanitized.push('\n');
+    sanitized
+}
+
+fn skip_reason_class(reason: &str) -> &str {
+    match reason {
+        "paused" => "paused",
+        "no current window" => "no current window",
+        value if value.starts_with("ineligible window=") => value
+            .split_once(": ")
+            .map_or("ineligible window", |(_, detail)| detail)
+            .split(';')
+            .next()
+            .unwrap_or("ineligible window"),
+        _ => "ineligible window",
+    }
+}
+
 impl<F: FileEffect> DiagnosticsEffect for WindowsDiagnostics<F> {
     fn diagnostic(&self, message: &str) {
         Self::diagnostic(self, message);
@@ -269,7 +378,8 @@ impl<F: FileEffect> DiagnosticsEffect for WindowsDiagnostics<F> {
     }
 
     fn trigger_registration_failed(&self, error: &str) {
-        self.diagnostic(&format!("trigger Ctrl+Alt+C registration failed: {error}"));
+        let _ = error;
+        self.diagnostic("trigger Ctrl+Alt+C registration failed");
     }
 
     fn trigger_succeeded(&self, outcome: crate::application::TriggerOutcome) {
@@ -286,7 +396,8 @@ impl<F: FileEffect> DiagnosticsEffect for WindowsDiagnostics<F> {
             outcome.target.height
         ));
         self.diagnostic(&format!(
-            "trigger work_area={} rect=({}, {}, {}, {}) source={:?} source_fallback={:?} selection_fallback={:?}",
+            "trigger display={} work_area={} rect=({}, {}, {}, {}) source={:?} source_fallback={:?} selection_fallback={:?}",
+            outcome.work_area.candidate.index,
             outcome.work_area.candidate.index,
             outcome.work_area.candidate.rect.x,
             outcome.work_area.candidate.rect.y,
@@ -300,29 +411,36 @@ impl<F: FileEffect> DiagnosticsEffect for WindowsDiagnostics<F> {
 
     fn trigger_skipped(&self, window: Option<u32>, reason: &str) {
         match window {
-            Some(window) => self.diagnostic(&format!("trigger skipped window={window}: {reason}")),
-            None => self.diagnostic(&format!("trigger skipped: {reason}")),
+            Some(window) => self.diagnostic(&format!(
+                "trigger skipped window={window}: {}",
+                skip_reason_class(reason)
+            )),
+            None => self.diagnostic(&format!("trigger skipped: {}", skip_reason_class(reason))),
         }
     }
 
-    fn window_system_warning(&self, message: &str) {
-        self.diagnostic(&format!("Windows warning: {message}"));
+    fn window_system_warning(&self, _message: &str) {
+        self.diagnostic("Windows warning");
     }
 
     fn window_system_error(&self, error: &str) {
-        self.diagnostic(&format!("Windows error: {error}"));
+        let _ = error;
+        self.diagnostic("Windows error");
     }
 
     fn control_error(&self, error: &str) {
-        self.diagnostic(&format!("control error: {error}"));
+        let _ = error;
+        self.diagnostic("control error");
     }
 
     fn tray_error(&self, error: &str) {
-        self.diagnostic(&format!("tray error: {error}"));
+        let _ = error;
+        self.diagnostic("tray error");
     }
 
     fn autostart_error(&self, error: &str) {
-        self.diagnostic(&format!("autostart error: {error}"));
+        let _ = error;
+        self.diagnostic("autostart error");
     }
 }
 
@@ -602,6 +720,21 @@ mod tests {
         );
     }
 
+    #[test]
+    fn successful_file_logging_does_not_write_to_fallback() {
+        let files = MemoryFiles::default();
+        let (fallback, messages) = recording_fallback();
+        let logger = diagnostics(files, fallback);
+
+        logger.started();
+        logger.stopped();
+
+        assert!(
+            messages.lock().expect("fallback mutex").is_empty(),
+            "successful file records must not be duplicated to stderr"
+        );
+    }
+
     #[cfg(not(target_os = "windows"))]
     #[test]
     fn injected_instant_is_formatted_as_utc_on_non_windows_hosts() {
@@ -676,6 +809,54 @@ mod tests {
         assert_eq!(files.len(), 2);
     }
 
+    struct RecordingRotationLock {
+        events: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl RotationLock for RecordingRotationLock {
+        fn with_lock(
+            &self,
+            operation: &mut dyn FnMut() -> std::io::Result<()>,
+        ) -> std::io::Result<()> {
+            self.events
+                .lock()
+                .expect("event mutex")
+                .push("acquire".into());
+            let result = operation();
+            self.events
+                .lock()
+                .expect("event mutex")
+                .push("release".into());
+            result
+        }
+    }
+
+    #[test]
+    fn the_cross_process_lock_covers_the_whole_rotation_operation() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let path = PathBuf::from(r"C:\logs\wcenter.log");
+        let files = MemoryFiles::default();
+        files
+            .files
+            .lock()
+            .expect("file mutex")
+            .insert(path.clone(), b"new\n".to_vec());
+        let logger = WindowsDiagnostics::with_effects_and_lock(
+            Some(path),
+            files,
+            Arc::new(test_now),
+            Arc::new(|_| "2026-12-14 04:34:56".into()),
+            Arc::new(|_| {}),
+            Box::new(RecordingRotationLock {
+                events: Arc::clone(&events),
+            }),
+        );
+
+        logger.diagnostic("entry");
+
+        assert_eq!(*events.lock().expect("event mutex"), ["acquire", "release"]);
+    }
+
     #[test]
     fn oversized_current_is_bounded_and_extra_archives_are_removed() {
         let path = PathBuf::from(r"C:\logs\wcenter.log");
@@ -706,6 +887,106 @@ mod tests {
             files.get(&path).expect("current log"),
             b"new\n[2026-12-14 04:34:56] entry\n"
         );
+    }
+
+    #[test]
+    fn current_diagnostics_never_exceed_the_limit_after_rotation() {
+        let path = PathBuf::from(r"C:\logs\wcenter.log");
+        let older = older_path(&path);
+        let files = MemoryFiles::default();
+        {
+            let mut files = files.files.lock().expect("file mutex");
+            files.insert(path.clone(), vec![b'x'; LOG_LIMIT as usize]);
+            files.insert(older.clone(), b"old\n".to_vec());
+        }
+        let logger = WindowsDiagnostics::with_effects(
+            Some(path.clone()),
+            files,
+            Arc::new(test_now),
+            Arc::new(|_| "2026-12-14 04:34:56".into()),
+            Arc::new(|_| {}),
+        );
+
+        logger.diagnostic("entry");
+
+        let files = logger.files.files.lock().expect("file mutex");
+        assert_eq!(files.get(&path).expect("current log").len(), 28);
+        assert_eq!(
+            files.get(&older).expect("older log").len(),
+            LOG_LIMIT as usize
+        );
+        assert_eq!(files.len(), 2);
+    }
+
+    #[test]
+    fn an_empty_current_log_does_not_hide_an_existing_bounded_previous_log() {
+        let path = PathBuf::from(r"C:\logs\wcenter.log");
+        let older = older_path(&path);
+        let files = MemoryFiles::default();
+        {
+            let mut files = files.files.lock().expect("file mutex");
+            files.insert(path.clone(), b"new\n".to_vec());
+            files.insert(older.clone(), b"previous\n".to_vec());
+        }
+        let logger = WindowsDiagnostics::with_effects(
+            Some(path),
+            files,
+            Arc::new(test_now),
+            Arc::new(|_| "2026-12-14 04:34:56".into()),
+            Arc::new(|_| {}),
+        );
+        logger
+            .files
+            .files
+            .lock()
+            .expect("file mutex")
+            .insert(PathBuf::from(r"C:\logs\wcenter.log"), Vec::new());
+
+        logger.diagnostic("entry");
+
+        let files = logger.files.files.lock().expect("file mutex");
+        assert_eq!(files.len(), 2);
+        assert_eq!(files.get(&older).expect("older log"), b"previous\n");
+        assert_eq!(
+            files
+                .get(&PathBuf::from(r"C:\logs\wcenter.log"))
+                .expect("current log")
+                .len(),
+            28
+        );
+    }
+
+    #[test]
+    fn a_previous_log_at_the_limit_is_retained_without_an_over_limit_sidecar() {
+        let path = PathBuf::from(r"C:\logs\wcenter.log");
+        let older = older_path(&path);
+        let files = MemoryFiles::default();
+        files
+            .files
+            .lock()
+            .expect("file mutex")
+            .insert(PathBuf::from(r"C:\logs\wcenter.log"), Vec::new());
+        files
+            .files
+            .lock()
+            .expect("file mutex")
+            .insert(older.clone(), vec![b'x'; LOG_LIMIT as usize]);
+        let logger = WindowsDiagnostics::with_effects(
+            Some(path.clone()),
+            files,
+            Arc::new(test_now),
+            Arc::new(|_| "2026-12-14 04:34:56".into()),
+            Arc::new(|_| {}),
+        );
+
+        logger.diagnostic("entry");
+
+        let files = logger.files.files.lock().expect("file mutex");
+        assert_eq!(
+            files.get(&older).expect("older log").len(),
+            LOG_LIMIT as usize
+        );
+        assert_eq!(files.len(), 2);
     }
 
     #[test]
@@ -757,15 +1038,85 @@ mod tests {
     }
 
     #[test]
-    fn records_required_facts_without_window_identity_or_keys() {
+    fn a_single_record_larger_than_the_limit_falls_back_instead_of_growing_the_log() {
+        let files = MemoryFiles::default();
+        let (fallback, messages) = recording_fallback();
+        let logger = diagnostics(files, fallback);
+
+        logger.diagnostic(&"x".repeat(LOG_LIMIT as usize));
+
+        let messages = messages.lock().expect("fallback mutex");
+        assert_eq!(messages.len(), 2);
+        assert!(messages[1].contains("log error: failed to write diagnostics to"));
+        assert!(logger.files.files.lock().expect("file mutex").is_empty());
+    }
+
+    #[test]
+    fn caller_control_characters_cannot_append_extra_diagnostic_records() {
+        let files = MemoryFiles::default();
+        let (fallback, messages) = recording_fallback();
+        let logger = diagnostics(files, fallback);
+
+        logger.window_system_error("failure\n[2026-01-01 00:00:00] forged title");
+
+        assert!(messages.lock().expect("fallback mutex").is_empty());
+        let path = PathBuf::from(r"C:\Users\Test\AppData\Local\wcenter\logs\wcenter.log");
+        let text = String::from_utf8(
+            logger
+                .files
+                .files
+                .lock()
+                .expect("file mutex")
+                .get(&path)
+                .expect("diagnostics")
+                .clone(),
+        )
+        .expect("UTF-8 diagnostics");
+        assert_eq!(text, "[2026-12-14 04:34:56] Windows error\n");
+    }
+
+    #[test]
+    fn sanitization_preserves_normal_embedded_text() {
+        let files = MemoryFiles::default();
+        let (fallback, messages) = recording_fallback();
+        let logger = diagnostics(files, fallback);
+
+        logger.diagnostic("first\nsecond");
+
+        assert!(messages.lock().expect("fallback mutex").is_empty());
+        let path = PathBuf::from(r"C:\Users\Test\AppData\Local\wcenter\logs\wcenter.log");
+        let text = String::from_utf8(
+            logger
+                .files
+                .files
+                .lock()
+                .expect("file mutex")
+                .get(&path)
+                .expect("diagnostics")
+                .clone(),
+        )
+        .expect("UTF-8 diagnostics");
+        assert_eq!(text, "[2026-12-14 04:34:56] first\\nsecond\n");
+    }
+
+    #[test]
+    fn records_display_and_work_area_facts_without_window_identity_or_keys() {
         let files = MemoryFiles::default();
         let (fallback, _) = recording_fallback();
         let logger = diagnostics(files, fallback);
+        let title = "Budget forecast - private document";
+        let process_name = "confidential-process.exe";
+        let application_name = "Acme Private App";
+        let skip_identity = "Hidden title=Budget forecast process=confidential-process.exe";
 
         logger.started();
         logger.trigger_registered();
         logger.trigger_succeeded(outcome());
-        logger.trigger_skipped(Some(42), "permission restricted");
+        logger.trigger_skipped(Some(42), "ineligible window=42: Hidden");
+        logger.trigger_skipped(Some(43), skip_identity);
+        logger.window_system_warning(title);
+        logger.control_error(process_name);
+        logger.tray_error(application_name);
         logger.window_system_error("move failed");
         logger.control_error("pipe unavailable");
         logger.tray_error("shell unavailable");
@@ -790,21 +1141,23 @@ mod tests {
             "trigger window=42",
             "original=(10, 20, 300, 200)",
             "target=(490, 400, 300, 200)",
+            "display=2",
             "work_area=2",
             "rect=(0, 0, 1280, 1000)",
-            "permission restricted",
-            "Windows error: move failed",
-            "control error:",
-            "tray error:",
-            "autostart error:",
+            "trigger skipped window=42: Hidden",
+            "Windows error",
+            "control error",
+            "tray error",
+            "autostart error",
             "wcenter stopped",
         ] {
             assert!(text.contains(required), "missing {required}");
         }
         for forbidden in [
-            "window title",
-            "process name",
-            "application name",
+            title,
+            process_name,
+            application_name,
+            skip_identity,
             "keystroke",
         ] {
             assert!(!text.contains(forbidden), "privacy leak: {forbidden}");
