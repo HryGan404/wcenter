@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::sync::Mutex;
 
-use crate::application::Rect;
+use crate::application::{Point, Rect};
 use crate::system::{
     CurrentWindow, Eligibility, FrameExtents, MoveTarget, NativeWindowFacts, SystemError,
     WindowSystem, WorkAreaCandidate, WorkAreaSnapshot, WorkAreaSource, classify_application,
@@ -11,7 +11,14 @@ use crate::system::{
 
 pub struct WindowsWindowSystem<N> {
     native: N,
-    handles: Mutex<HashMap<u32, NativeWindowHandle>>,
+    handles: Mutex<HashMap<u32, ObservedWindow>>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct ObservedWindow {
+    handle: NativeWindowHandle,
+    extended_frame_origin: Point,
+    window_rect_origin: Point,
 }
 
 impl<N> WindowsWindowSystem<N> {
@@ -34,11 +41,18 @@ impl<N: WindowsNative> WindowSystem for WindowsWindowSystem<N> {
         };
         let eligibility = classify_application(&facts.state);
         let identity = facts.identity;
-        self.handles
-            .lock()
-            .expect("Windows window-handle registry poisoned")
-            .insert(facts.handle, identity);
         if let Eligibility::Ineligible(_) = eligibility {
+            self.handles
+                .lock()
+                .expect("Windows window-handle registry poisoned")
+                .insert(
+                    facts.handle,
+                    ObservedWindow {
+                        handle: identity,
+                        extended_frame_origin: Point { x: 0, y: 0 },
+                        window_rect_origin: Point { x: 0, y: 0 },
+                    },
+                );
             return Ok(Some(CurrentWindow {
                 window: facts.handle,
                 eligibility,
@@ -61,6 +75,27 @@ impl<N: WindowsNative> WindowSystem for WindowsWindowSystem<N> {
             .native
             .extended_frame_bounds(identity)
             .map_err(|error| SystemError::WindowSystem(error.0))?;
+        let window_rect = self
+            .native
+            .window_rect(identity)
+            .map_err(|error| SystemError::WindowSystem(error.0))?;
+        self.handles
+            .lock()
+            .expect("Windows window-handle registry poisoned")
+            .insert(
+                facts.handle,
+                ObservedWindow {
+                    handle: identity,
+                    extended_frame_origin: Point {
+                        x: outer_geometry.x,
+                        y: outer_geometry.y,
+                    },
+                    window_rect_origin: Point {
+                        x: window_rect.x,
+                        y: window_rect.y,
+                    },
+                },
+            );
         Ok(Some(CurrentWindow {
             window: facts.handle,
             eligibility,
@@ -100,7 +135,7 @@ impl<N: WindowsNative> WindowSystem for WindowsWindowSystem<N> {
     }
 
     fn move_window_keep_size(&self, window: u32, target: MoveTarget) -> Result<(), SystemError> {
-        let identity = self
+        let observed = self
             .handles
             .lock()
             .expect("Windows window-handle registry poisoned")
@@ -111,13 +146,43 @@ impl<N: WindowsNative> WindowSystem for WindowsWindowSystem<N> {
                     "window handle {window} was not observed in the current snapshot"
                 ))
             })?;
+        let adjusted = windows_window_rect_target(
+            target,
+            observed.extended_frame_origin,
+            observed.window_rect_origin,
+        )
+        .map_err(|error| SystemError::WindowSystem(error.0))?;
         self.native
-            .place_window(identity, target)
+            .place_window(observed.handle, adjusted)
             .map_err(|error| SystemError::WindowSystem(error.0))
     }
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct NativeError(pub String);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct NativeWindowPosition {
+    pub(crate) x: i32,
+    pub(crate) y: i32,
+}
+
+fn windows_window_rect_target(
+    target: MoveTarget,
+    extended_frame_origin: Point,
+    window_rect_origin: Point,
+) -> Result<NativeWindowPosition, NativeError> {
+    let offset_x = i64::from(extended_frame_origin.x) - i64::from(window_rect_origin.x);
+    let offset_y = i64::from(extended_frame_origin.y) - i64::from(window_rect_origin.y);
+    Ok(NativeWindowPosition {
+        x: i32::try_from(i64::from(target.outer_x) - offset_x).map_err(|_| {
+            NativeError("SetWindowPos target x is outside the supported range".into())
+        })?,
+        y: i32::try_from(i64::from(target.outer_y) - offset_y).map_err(|_| {
+            NativeError("SetWindowPos target y is outside the supported range".into())
+        })?,
+    })
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct NativeForegroundWindow {
@@ -133,14 +198,15 @@ pub struct NativeWorkArea {
     pub primary: bool,
 }
 
-pub trait WindowsNative: Send + Sync {
+pub(crate) trait WindowsNative: Send + Sync {
     fn foreground_window(&self) -> Result<Option<NativeForegroundWindow>, NativeError>;
     fn extended_frame_bounds(&self, window: NativeWindowHandle) -> Result<Rect, NativeError>;
+    fn window_rect(&self, window: NativeWindowHandle) -> Result<Rect, NativeError>;
     fn work_areas(&self) -> Result<Vec<NativeWorkArea>, NativeError>;
     fn place_window(
         &self,
         window: NativeWindowHandle,
-        target: MoveTarget,
+        target: NativeWindowPosition,
     ) -> Result<(), NativeError>;
 }
 
@@ -296,6 +362,22 @@ impl WindowsNative for Win32Native {
         })
     }
 
+    fn window_rect(&self, window: NativeWindowHandle) -> Result<Rect, NativeError> {
+        use windows_sys::Win32::Foundation::RECT;
+        use windows_sys::Win32::UI::WindowsAndMessaging::GetWindowRect;
+
+        let mut bounds = RECT::default();
+        // SAFETY: bounds points to a RECT and the HWND came from the current
+        // foreground-window snapshot.
+        let result = unsafe { GetWindowRect(decode_window(window), &mut bounds) };
+        if result == 0 {
+            return Err(win32_error("query the Win32 window rectangle"));
+        }
+        from_rect(bounds).ok_or_else(|| {
+            NativeError("Win32 window rectangle is outside the supported range".into())
+        })
+    }
+
     fn work_areas(&self) -> Result<Vec<NativeWorkArea>, NativeError> {
         use std::ptr;
 
@@ -357,7 +439,7 @@ impl WindowsNative for Win32Native {
     fn place_window(
         &self,
         window: NativeWindowHandle,
-        target: MoveTarget,
+        target: NativeWindowPosition,
     ) -> Result<(), NativeError> {
         use windows_sys::Win32::UI::WindowsAndMessaging::{
             SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos,
@@ -369,8 +451,8 @@ impl WindowsNative for Win32Native {
             SetWindowPos(
                 decode_window(window),
                 std::ptr::null_mut(),
-                target.outer_x,
-                target.outer_y,
+                target.x,
+                target.y,
                 0,
                 0,
                 SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
@@ -519,11 +601,13 @@ mod tests {
     struct FakeNative {
         foreground: Option<NativeForegroundWindow>,
         outer: Rect,
+        window_rect_value: Rect,
         work_areas: Vec<NativeWorkArea>,
         frame_error: Option<&'static str>,
+        window_rect_error: Option<&'static str>,
         work_area_error: Option<&'static str>,
         placement_error: Option<&'static str>,
-        placements: Arc<Mutex<Vec<(NativeWindowHandle, MoveTarget)>>>,
+        placements: Arc<Mutex<Vec<(NativeWindowHandle, NativeWindowPosition)>>>,
     }
 
     impl WindowsNative for FakeNative {
@@ -538,6 +622,13 @@ mod tests {
             }
         }
 
+        fn window_rect(&self, _window: NativeWindowHandle) -> Result<Rect, NativeError> {
+            match self.window_rect_error {
+                Some(error) => Err(NativeError(error.into())),
+                None => Ok(self.window_rect_value),
+            }
+        }
+
         fn work_areas(&self) -> Result<Vec<NativeWorkArea>, NativeError> {
             match self.work_area_error {
                 Some(error) => Err(NativeError(error.into())),
@@ -548,7 +639,7 @@ mod tests {
         fn place_window(
             &self,
             window: NativeWindowHandle,
-            target: MoveTarget,
+            target: NativeWindowPosition,
         ) -> Result<(), NativeError> {
             if let Some(error) = self.placement_error {
                 return Err(NativeError(error.into()));
@@ -569,12 +660,14 @@ mod tests {
                 state: normal_facts(),
             }),
             outer,
+            window_rect_value: outer,
             work_areas: vec![NativeWorkArea {
                 index: 3,
                 rect: work_area,
                 primary: true,
             }],
             frame_error: None,
+            window_rect_error: None,
             work_area_error: None,
             placement_error: None,
             placements: Arc::new(Mutex::new(Vec::new())),
@@ -634,20 +727,411 @@ mod tests {
                 work_area_source_fallback: None,
             }))
         );
-        let expected = MoveTarget {
-            outer_x: 250,
-            outer_y: 250,
-            client_width: 500,
-            client_height: 300,
-            frame_extents: FrameExtents::default(),
-        };
         assert_eq!(
             native_placements
                 .lock()
                 .expect("fake placement mutex poisoned")
                 .as_slice(),
-            &[(NativeWindowHandle(42), expected)]
+            &[(
+                NativeWindowHandle(42),
+                NativeWindowPosition { x: 250, y: 250 }
+            )]
         );
+    }
+
+    #[test]
+    fn invisible_resize_borders_are_subtracted_before_set_window_pos() {
+        let window_rect = Rect {
+            x: 92,
+            y: 61,
+            width: 516,
+            height: 339,
+        };
+        let target = windows_window_rect_target(
+            MoveTarget {
+                outer_x: 250,
+                outer_y: 250,
+                client_width: 500,
+                client_height: 300,
+                frame_extents: FrameExtents::default(),
+            },
+            Point { x: 100, y: 100 },
+            Point {
+                x: window_rect.x,
+                y: window_rect.y,
+            },
+        )
+        .expect("valid DWM and Win32 window rectangles");
+
+        assert_eq!((target.x, target.y), (242, 211));
+        let visible_after_placement = Rect {
+            x: target.x + (100 - 92),
+            y: target.y + (100 - 61),
+            width: window_rect.width - 16,
+            height: window_rect.height - 39,
+        };
+        assert!(visible_after_placement.center().x.abs_diff(500) <= 2);
+        assert!(visible_after_placement.center().y.abs_diff(400) <= 2);
+    }
+
+    #[test]
+    fn translated_window_rects_keep_the_visible_frame_within_two_pixels_of_work_area_center() {
+        struct Case {
+            name: &'static str,
+            outer: Rect,
+            target: Rect,
+            window_rect: Rect,
+            work_area: Rect,
+            expected_window_position: NativeWindowPosition,
+        }
+
+        let cases = [
+            Case {
+                name: "positive invisible borders",
+                outer: Rect {
+                    x: 100,
+                    y: 100,
+                    width: 500,
+                    height: 300,
+                },
+                target: Rect {
+                    x: 250,
+                    y: 250,
+                    width: 500,
+                    height: 300,
+                },
+                window_rect: Rect {
+                    x: 92,
+                    y: 61,
+                    width: 516,
+                    height: 339,
+                },
+                work_area: Rect {
+                    x: 0,
+                    y: 0,
+                    width: 1_000,
+                    height: 800,
+                },
+                expected_window_position: NativeWindowPosition { x: 242, y: 211 },
+            },
+            Case {
+                name: "negative screen coordinates",
+                outer: Rect {
+                    x: -1_700,
+                    y: -300,
+                    width: 500,
+                    height: 300,
+                },
+                target: Rect {
+                    x: -1_650,
+                    y: -650,
+                    width: 500,
+                    height: 300,
+                },
+                window_rect: Rect {
+                    x: -1_708,
+                    y: -339,
+                    width: 516,
+                    height: 339,
+                },
+                work_area: Rect {
+                    x: -2_200,
+                    y: -1_000,
+                    width: 1_600,
+                    height: 1_000,
+                },
+                expected_window_position: NativeWindowPosition { x: -1_658, y: -689 },
+            },
+            Case {
+                name: "negative origin offset",
+                outer: Rect {
+                    x: 100,
+                    y: 100,
+                    width: 500,
+                    height: 300,
+                },
+                target: Rect {
+                    x: 250,
+                    y: 250,
+                    width: 500,
+                    height: 300,
+                },
+                window_rect: Rect {
+                    x: 120,
+                    y: 140,
+                    width: 500,
+                    height: 300,
+                },
+                work_area: Rect {
+                    x: 0,
+                    y: 0,
+                    width: 1_000,
+                    height: 800,
+                },
+                expected_window_position: NativeWindowPosition { x: 270, y: 290 },
+            },
+            Case {
+                name: "zero origin offset",
+                outer: Rect {
+                    x: -300,
+                    y: 40,
+                    width: 500,
+                    height: 300,
+                },
+                target: Rect {
+                    x: -1_050,
+                    y: -50,
+                    width: 500,
+                    height: 300,
+                },
+                window_rect: Rect {
+                    x: -300,
+                    y: 40,
+                    width: 500,
+                    height: 300,
+                },
+                work_area: Rect {
+                    x: -1_600,
+                    y: -400,
+                    width: 1_600,
+                    height: 1_000,
+                },
+                expected_window_position: NativeWindowPosition { x: -1_050, y: -50 },
+            },
+            Case {
+                name: "oversized odd-sized window",
+                outer: Rect {
+                    x: 100,
+                    y: 100,
+                    width: 1_201,
+                    height: 901,
+                },
+                target: Rect {
+                    x: -101,
+                    y: -51,
+                    width: 1_201,
+                    height: 901,
+                },
+                window_rect: Rect {
+                    x: 95,
+                    y: 99,
+                    width: 1_217,
+                    height: 940,
+                },
+                work_area: Rect {
+                    x: 0,
+                    y: 0,
+                    width: 1_000,
+                    height: 800,
+                },
+                expected_window_position: NativeWindowPosition { x: -106, y: -52 },
+            },
+            Case {
+                name: "mixed-scale monitor with wider scaled border",
+                outer: Rect {
+                    x: -3_210,
+                    y: 120,
+                    width: 640,
+                    height: 480,
+                },
+                target: Rect {
+                    x: -3_200,
+                    y: 60,
+                    width: 640,
+                    height: 480,
+                },
+                window_rect: Rect {
+                    x: -3_222,
+                    y: 81,
+                    width: 668,
+                    height: 543,
+                },
+                work_area: Rect {
+                    x: -3_840,
+                    y: -240,
+                    width: 1_920,
+                    height: 1_080,
+                },
+                expected_window_position: NativeWindowPosition { x: -3_212, y: 21 },
+            },
+        ];
+
+        for case in cases {
+            let position = windows_window_rect_target(
+                MoveTarget {
+                    outer_x: case.target.x,
+                    outer_y: case.target.y,
+                    client_width: case.target.width,
+                    client_height: case.target.height,
+                    frame_extents: FrameExtents::default(),
+                },
+                Point {
+                    x: case.outer.x,
+                    y: case.outer.y,
+                },
+                Point {
+                    x: case.window_rect.x,
+                    y: case.window_rect.y,
+                },
+            )
+            .unwrap_or_else(|error| panic!("{}: {}", case.name, error.0));
+            assert_eq!(
+                position, case.expected_window_position,
+                "{}: SetWindowPos origin",
+                case.name
+            );
+
+            let visible_outer = Rect {
+                x: position.x + (case.outer.x - case.window_rect.x),
+                y: position.y + (case.outer.y - case.window_rect.y),
+                width: case.outer.width,
+                height: case.outer.height,
+            };
+            let visible_center = visible_outer.center();
+            let work_area_center = case.work_area.center();
+            assert!(
+                visible_center.x.abs_diff(work_area_center.x) <= 2,
+                "{}: visible center x {:?} is more than 2 px from Work area center {:?}",
+                case.name,
+                visible_center,
+                work_area_center
+            );
+            assert!(
+                visible_center.y.abs_diff(work_area_center.y) <= 2,
+                "{}: visible center y {:?} is more than 2 px from Work area center {:?}",
+                case.name,
+                visible_center,
+                work_area_center
+            );
+        }
+    }
+
+    #[test]
+    fn window_rect_translation_rejects_coordinates_outside_set_window_pos_range() {
+        let error = windows_window_rect_target(
+            MoveTarget {
+                outer_x: 0,
+                outer_y: 0,
+                client_width: 1,
+                client_height: 1,
+                frame_extents: FrameExtents::default(),
+            },
+            Point { x: i32::MAX, y: 0 },
+            Point { x: i32::MIN, y: 0 },
+        )
+        .expect_err("an i64 offset outside i32 must not reach SetWindowPos");
+
+        assert_eq!(
+            error.0,
+            "SetWindowPos target x is outside the supported range"
+        );
+    }
+
+    #[test]
+    fn trigger_translates_visible_outer_target_into_window_rect_position() {
+        let mut native = fake_native(
+            Rect {
+                x: 100,
+                y: 100,
+                width: 500,
+                height: 300,
+            },
+            Rect {
+                x: 0,
+                y: 0,
+                width: 1_000,
+                height: 800,
+            },
+        );
+        native.window_rect_value = Rect {
+            x: 92,
+            y: 61,
+            width: 516,
+            height: 339,
+        };
+        let placements = Arc::clone(&native.placements);
+        let service = ApplicationService::new(WindowsWindowSystem::new(native), DisabledAutostart);
+
+        service.trigger().expect("Windows Trigger succeeds");
+
+        assert_eq!(
+            *placements
+                .lock()
+                .expect("fake placement mutex poisoned")
+                .first()
+                .expect("placement submitted"),
+            (
+                NativeWindowHandle(42),
+                NativeWindowPosition { x: 242, y: 211 }
+            )
+        );
+    }
+
+    #[test]
+    fn offset_borders_center_the_dwm_frame_in_a_negative_work_area() {
+        let mut native = fake_native(
+            Rect {
+                x: -1_700,
+                y: -300,
+                width: 500,
+                height: 300,
+            },
+            Rect {
+                x: -2_200,
+                y: -1_000,
+                width: 1_600,
+                height: 1_000,
+            },
+        );
+        native.window_rect_value = Rect {
+            x: -1_708,
+            y: -339,
+            width: 516,
+            height: 339,
+        };
+        let placements = Arc::clone(&native.placements);
+        let service = ApplicationService::new(WindowsWindowSystem::new(native), DisabledAutostart);
+
+        assert!(matches!(
+            service
+                .trigger()
+                .expect("negative-coordinate Trigger succeeds"),
+            Response::Centered(Some(TriggerOutcome {
+                target: Rect {
+                    x: -1_650,
+                    y: -650,
+                    width: 500,
+                    height: 300,
+                },
+                ..
+            }))
+        ));
+        let (_, position) = *placements
+            .lock()
+            .expect("placement mutex")
+            .first()
+            .expect("placement submitted");
+        assert_eq!(position, NativeWindowPosition { x: -1_658, y: -689 });
+
+        let visible_after_placement = Rect {
+            x: position.x + (-1_700 - -1_708),
+            y: position.y + (-300 - -339),
+            width: 500,
+            height: 300,
+        };
+        assert_eq!(
+            visible_after_placement,
+            Rect {
+                x: -1_650,
+                y: -650,
+                width: 500,
+                height: 300,
+            }
+        );
+        let center = visible_after_placement.center();
+        let work_area_center = Point { x: -1_400, y: -500 };
+        assert!(center.x.abs_diff(work_area_center.x) <= 2);
+        assert!(center.y.abs_diff(work_area_center.y) <= 2);
     }
 
     #[test]
@@ -764,6 +1248,41 @@ mod tests {
             "window system operation failed: DWM extended frame bounds unavailable"
         );
         assert!(frame_placements.lock().expect("placement mutex").is_empty());
+
+        let mut window_rect_failure = fake_native(
+            Rect {
+                x: 0,
+                y: 0,
+                width: 100,
+                height: 100,
+            },
+            Rect {
+                x: 0,
+                y: 0,
+                width: 1_000,
+                height: 800,
+            },
+        );
+        window_rect_failure.window_rect_error = Some("GetWindowRect unavailable");
+        let window_rect_service = ApplicationService::new(
+            WindowsWindowSystem::new(window_rect_failure),
+            DisabledAutostart,
+        );
+        assert_eq!(
+            window_rect_service
+                .trigger()
+                .expect_err("GetWindowRect error is returned")
+                .to_string(),
+            "window system operation failed: GetWindowRect unavailable"
+        );
+        assert!(
+            window_rect_service
+                .window_system()
+                .handles
+                .lock()
+                .expect("handles mutex")
+                .is_empty()
+        );
 
         let mut work_area_failure = fake_native(
             Rect {

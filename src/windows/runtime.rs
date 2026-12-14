@@ -140,8 +140,8 @@ mod tests {
         WorkAreaSnapshot,
     };
     use crate::windows::window::{
-        NativeError, NativeForegroundWindow, NativeWindowHandle, NativeWorkArea, WindowsNative,
-        WindowsWindowSystem,
+        NativeError, NativeForegroundWindow, NativeWindowHandle, NativeWindowPosition,
+        NativeWorkArea, WindowsNative, WindowsWindowSystem,
     };
 
     use super::{MessageLoop, RuntimeEvent, dispatch_trigger};
@@ -204,6 +204,10 @@ mod tests {
             unreachable!()
         }
 
+        fn window_rect(&self, _window: NativeWindowHandle) -> Result<Rect, NativeError> {
+            unreachable!()
+        }
+
         fn work_areas(&self) -> Result<Vec<NativeWorkArea>, NativeError> {
             unreachable!()
         }
@@ -211,7 +215,7 @@ mod tests {
         fn place_window(
             &self,
             _window: NativeWindowHandle,
-            _target: MoveTarget,
+            _target: NativeWindowPosition,
         ) -> Result<(), NativeError> {
             unreachable!()
         }
@@ -245,6 +249,7 @@ mod tests {
     enum WindowRequest {
         Foreground,
         FrameBounds,
+        WindowRect,
         WorkAreas,
         Place,
     }
@@ -286,6 +291,19 @@ mod tests {
             })
         }
 
+        fn window_rect(&self, _window: NativeWindowHandle) -> Result<Rect, NativeError> {
+            self.window_requests
+                .lock()
+                .expect("window request mutex")
+                .push(WindowRequest::WindowRect);
+            Ok(Rect {
+                x: -8,
+                y: -31,
+                width: 116,
+                height: 139,
+            })
+        }
+
         fn work_areas(&self) -> Result<Vec<NativeWorkArea>, NativeError> {
             self.window_requests
                 .lock()
@@ -306,7 +324,7 @@ mod tests {
         fn place_window(
             &self,
             _window: NativeWindowHandle,
-            _target: MoveTarget,
+            _target: NativeWindowPosition,
         ) -> Result<(), NativeError> {
             self.window_requests
                 .lock()
@@ -381,6 +399,7 @@ mod tests {
             [
                 WindowRequest::Foreground,
                 WindowRequest::FrameBounds,
+                WindowRequest::WindowRect,
                 WindowRequest::WorkAreas,
                 WindowRequest::Place
             ]
@@ -489,6 +508,15 @@ mod tests {
             })
         }
 
+        fn window_rect(&self, _window: NativeWindowHandle) -> Result<Rect, NativeError> {
+            Ok(Rect {
+                x: -8,
+                y: -31,
+                width: 116,
+                height: 139,
+            })
+        }
+
         fn work_areas(&self) -> Result<Vec<NativeWorkArea>, NativeError> {
             Ok(vec![NativeWorkArea {
                 index: 0,
@@ -505,7 +533,7 @@ mod tests {
         fn place_window(
             &self,
             _window: NativeWindowHandle,
-            _target: MoveTarget,
+            _target: NativeWindowPosition,
         ) -> Result<(), NativeError> {
             Ok(())
         }
