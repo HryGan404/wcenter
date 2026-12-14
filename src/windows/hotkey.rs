@@ -1,5 +1,8 @@
 //! Fixed Windows Trigger registration and message-loop event classification.
 
+#[cfg(target_os = "windows")]
+use std::sync::{Arc, Mutex};
+
 pub const TRIGGER_ID: i32 = 0x5743;
 pub const TRIGGER_MODIFIERS: u32 = 0x0001 | 0x0002 | 0x4000;
 pub const TRIGGER_KEY: u32 = 0x43;
@@ -28,10 +31,11 @@ impl std::error::Error for HotkeyStartupError {}
 ///
 /// # Safety
 ///
-/// `hwnd` must be a live window owned by the calling thread and remain alive
-/// until the returned registration is released.
+/// `window` must identify a live message-only window owned by the calling
+/// thread, and that window must remain alive until the returned registration is
+/// released.
 pub unsafe fn register(
-    hwnd: windows_sys::Win32::Foundation::HWND,
+    window: MessageWindowHandle,
 ) -> Result<HotkeyRegistration, HotkeyStartupError> {
     use windows_sys::Win32::Foundation::ERROR_HOTKEY_ALREADY_REGISTERED;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
@@ -39,6 +43,7 @@ pub unsafe fn register(
     };
 
     const MODIFIERS: u32 = MOD_CONTROL | MOD_ALT | MOD_NOREPEAT;
+    let hwnd = window.hwnd()?;
     // SAFETY: the message-only HWND is alive on the thread entering its loop.
     let result = unsafe { RegisterHotKey(hwnd, TRIGGER_ID, MODIFIERS, VK_C as u32) };
     if result == 0 {
@@ -65,7 +70,7 @@ pub struct HotkeyRegistration {
 
 #[cfg(test)]
 impl HotkeyRegistration {
-    fn synthetic(registered: bool) -> Self {
+    pub(crate) fn synthetic(registered: bool) -> Self {
         Self {
             #[cfg(target_os = "windows")]
             hwnd: std::ptr::null_mut(),
@@ -73,7 +78,7 @@ impl HotkeyRegistration {
         }
     }
 
-    fn is_registered(&self) -> bool {
+    pub(crate) fn is_registered(&self) -> bool {
         self.registered
     }
 }
@@ -107,6 +112,22 @@ pub struct MessageWindow {
     hwnd: windows_sys::Win32::Foundation::HWND,
     class_name: Vec<u16>,
     class_registered: bool,
+    control: MessageWindowControl,
+}
+
+#[cfg(target_os = "windows")]
+#[derive(Clone)]
+pub struct MessageWindowHandle {
+    control: MessageWindowControl,
+}
+
+#[cfg(target_os = "windows")]
+type MessageWindowControl = Arc<Mutex<MessageWindowControlState>>;
+
+#[cfg(target_os = "windows")]
+struct MessageWindowControlState {
+    hwnd: usize,
+    alive: bool,
 }
 
 #[cfg(target_os = "windows")]
@@ -199,17 +220,24 @@ impl MessageWindow {
             hwnd,
             class_name,
             class_registered,
+            control: Arc::new(Mutex::new(MessageWindowControlState {
+                hwnd: hwnd as usize,
+                alive: true,
+            })),
         })
     }
 
-    pub fn hwnd(&self) -> windows_sys::Win32::Foundation::HWND {
-        self.hwnd
+    pub fn handle(&self) -> MessageWindowHandle {
+        MessageWindowHandle {
+            control: Arc::clone(&self.control),
+        }
     }
 
-    pub fn run<F>(&self, mut on_hotkey: F) -> Result<(), HotkeyStartupError>
+    pub fn run<F>(&self, mut on_event: F) -> Result<(), HotkeyStartupError>
     where
-        F: FnMut(),
+        F: FnMut(crate::windows::runtime::RuntimeEvent) -> bool,
     {
+        use crate::windows::runtime::{CONTROL_MESSAGE, RuntimeEvent, control_request};
         use windows_sys::Win32::UI::WindowsAndMessaging::{
             DispatchMessageW, GetMessageW, MSG, TranslateMessage, WM_HOTKEY,
         };
@@ -232,8 +260,18 @@ impl MessageWindow {
                 && message.wParam == TRIGGER_ID as usize
                 && message.hwnd == self.hwnd
             {
-                on_hotkey();
+                if !on_event(RuntimeEvent::Hotkey) {
+                    return Ok(());
+                }
                 continue;
+            }
+            if message.message == CONTROL_MESSAGE && message.hwnd == self.hwnd {
+                if let Some(request) = control_request(message.wParam) {
+                    if !on_event(RuntimeEvent::Control(request)) {
+                        return Ok(());
+                    }
+                    continue;
+                }
             }
             // SAFETY: GetMessageW initialized message for this thread.
             unsafe {
@@ -242,19 +280,59 @@ impl MessageWindow {
             }
         }
     }
+}
 
-    pub fn quit(&self) {
+#[cfg(target_os = "windows")]
+impl MessageWindowHandle {
+    fn hwnd(&self) -> Result<windows_sys::Win32::Foundation::HWND, HotkeyStartupError> {
+        let control = self
+            .control
+            .lock()
+            .map_err(|error| HotkeyStartupError::Other(error.to_string()))?;
+        if !control.alive {
+            return Err(HotkeyStartupError::Other(
+                "the wcenter message window is no longer available".into(),
+            ));
+        }
+        Ok(control.hwnd as windows_sys::Win32::Foundation::HWND)
+    }
+
+    pub fn post_control(
+        self,
+        request: crate::application::Request,
+    ) -> Result<(), HotkeyStartupError> {
+        use crate::windows::runtime::{CONTROL_MESSAGE, control_command};
         use windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW;
 
-        // SAFETY: the message-only HWND is alive until MessageWindow drops.
-        unsafe {
-            PostMessageW(
-                self.hwnd,
-                windows_sys::Win32::UI::WindowsAndMessaging::WM_CLOSE,
-                0,
-                0,
-            );
+        let command = control_command(request).ok_or_else(|| {
+            HotkeyStartupError::Other(format!("runtime control does not support {request:?}"))
+        })?;
+        let control = self
+            .control
+            .lock()
+            .map_err(|error| HotkeyStartupError::Other(error.to_string()))?;
+        if !control.alive {
+            return Err(HotkeyStartupError::Other(
+                "the wcenter message window is no longer available".into(),
+            ));
         }
+        // SAFETY: the liveness mutex excludes MessageWindow::drop until after
+        // PostMessageW returns, and the HWND value is not a Rust reference.
+        let posted = unsafe {
+            PostMessageW(
+                control.hwnd as windows_sys::Win32::Foundation::HWND,
+                CONTROL_MESSAGE,
+                command,
+                0,
+            )
+        };
+        if posted == 0 {
+            return Err(HotkeyStartupError::Other(format!(
+                "failed to post the Windows runtime control: {}",
+                std::io::Error::last_os_error()
+            )));
+        }
+        Ok(())
     }
 }
 
@@ -269,6 +347,12 @@ impl Drop for MessageWindow {
     fn drop(&mut self) {
         use windows_sys::Win32::UI::WindowsAndMessaging::{DestroyWindow, UnregisterClassW};
 
+        let mut control = self
+            .control
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        control.alive = false;
+        drop(control);
         // SAFETY: this object owns the message-only window and registered class.
         unsafe {
             DestroyWindow(self.hwnd);
@@ -312,5 +396,19 @@ mod tests {
         assert!(registration.is_registered());
         registration.release();
         assert!(!registration.is_registered());
+    }
+
+    #[test]
+    fn runtime_control_has_only_pause_resume_and_quit_commands() {
+        use crate::application::Request;
+        use crate::windows::runtime::{CONTROL_MESSAGE, control_command, control_request};
+
+        assert_eq!(CONTROL_MESSAGE, 0x8001);
+        for request in [Request::Pause, Request::Resume, Request::Quit] {
+            let command = control_command(request).expect("supported control command");
+            assert_eq!(control_request(command), Some(request));
+        }
+        assert_eq!(control_request(usize::MAX), None);
+        assert_eq!(control_command(Request::Trigger), None);
     }
 }

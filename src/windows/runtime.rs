@@ -1,7 +1,13 @@
 //! Windows resident composition for the first usable Trigger path.
 
-use crate::application::{ApplicationService, Request};
+use crate::application::{ApplicationService, Request, RunState};
+#[cfg(target_os = "windows")]
 use crate::effects::diagnostics::Diagnostics;
+
+pub const CONTROL_MESSAGE: u32 = 0x8001;
+const CONTROL_PAUSE: usize = 1;
+const CONTROL_RESUME: usize = 2;
+const CONTROL_QUIT: usize = 3;
 
 #[derive(Debug, thiserror::Error)]
 pub enum RuntimeError {
@@ -9,14 +15,71 @@ pub enum RuntimeError {
     Startup(String),
 }
 
-pub fn dispatch_trigger<W, D>(service: &ApplicationService<W>, diagnostics: &D)
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RuntimeEvent {
+    Hotkey,
+    Control(Request),
+}
+
+/// Runs runtime events on the thread that owns the ApplicationService.
+///
+/// The caller returns `false` to end the message loop. Runtime control events
+/// never maintain a second Active/Paused state or touch hotkey registration.
+pub struct MessageLoop<W> {
+    service: ApplicationService<W>,
+}
+
+impl<W> MessageLoop<W>
 where
     W: crate::system::WindowSystem,
-    D: Diagnostics + ?Sized,
 {
-    let _ = service.request(Request::Trigger).inspect_err(|error| {
-        diagnostics.window_system_error(&format!("trigger processing failed: {error}"));
-    });
+    pub fn new(service: ApplicationService<W>) -> Self {
+        Self { service }
+    }
+
+    pub fn service(&self) -> &ApplicationService<W> {
+        &self.service
+    }
+
+    pub fn dispatch(&mut self, event: RuntimeEvent) -> bool {
+        match event {
+            RuntimeEvent::Hotkey => {
+                if self.service.state() == RunState::Active {
+                    dispatch_trigger(&self.service);
+                }
+                true
+            }
+            RuntimeEvent::Control(request) => {
+                let _ = self.service.request(request);
+                !self.service.shutdown().requested()
+            }
+        }
+    }
+}
+
+pub fn dispatch_trigger<W>(service: &ApplicationService<W>)
+where
+    W: crate::system::WindowSystem,
+{
+    let _ = service.request(Request::Trigger);
+}
+
+pub fn control_command(request: Request) -> Option<usize> {
+    match request {
+        Request::Pause => Some(CONTROL_PAUSE),
+        Request::Resume => Some(CONTROL_RESUME),
+        Request::Quit => Some(CONTROL_QUIT),
+        Request::Status | Request::Autostart(_) | Request::Trigger => None,
+    }
+}
+
+pub fn control_request(command: usize) -> Option<Request> {
+    match command {
+        CONTROL_PAUSE => Some(Request::Pause),
+        CONTROL_RESUME => Some(Request::Resume),
+        CONTROL_QUIT => Some(Request::Quit),
+        _ => None,
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -36,23 +99,24 @@ pub fn run() -> Result<(), RuntimeError> {
         ))
     })?;
     // SAFETY: the message window and its HWND live on this thread for the loop.
-    let mut hotkey = match unsafe { register(message_window.hwnd()) } {
+    let mut hotkey = match unsafe { register(message_window.handle()) } {
         Ok(hotkey) => hotkey,
         Err(error) => {
             diagnostics.trigger_registration_failed(&error.to_string());
             return Err(RuntimeError::Startup(error.to_string()));
         }
     };
-    let service = Arc::new(ApplicationService::with_effects(
+    let service = ApplicationService::with_effects(
         WindowsWindowSystem::new(native),
         WindowsAutostart::<CurrentUserRun>::from_environment(),
         diagnostics.clone(),
         Arc::default(),
-    ));
+    );
     service.started();
-    let result = message_window.run(|| dispatch_trigger(&service, diagnostics.as_ref()));
+    let mut message_loop = MessageLoop::new(service);
+    let result = message_window.run(|event| message_loop.dispatch(event));
     hotkey.release();
-    service.stopped();
+    message_loop.service().stopped();
     result.map_err(|error| RuntimeError::Startup(error.to_string()))
 }
 
@@ -65,9 +129,10 @@ pub fn run() -> Result<(), RuntimeError> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
 
-    use crate::application::Rect;
+    use crate::application::{Rect, Request, RunState};
     use crate::effects::autostart::{Autostart, AutostartError};
     use crate::effects::diagnostics::Diagnostics;
     use crate::system::{
@@ -79,7 +144,7 @@ mod tests {
         WindowsWindowSystem,
     };
 
-    use super::dispatch_trigger;
+    use super::{MessageLoop, RuntimeEvent, dispatch_trigger};
 
     struct DisabledAutostart;
 
@@ -97,9 +162,9 @@ mod tests {
         }
     }
 
-    #[derive(Default)]
+    #[derive(Clone, Default)]
     struct CapturedDiagnostics {
-        messages: Mutex<Vec<String>>,
+        messages: Arc<Mutex<Vec<String>>>,
     }
 
     impl CapturedDiagnostics {
@@ -152,20 +217,235 @@ mod tests {
         }
     }
 
+    struct CountingNative {
+        foreground_calls: Arc<AtomicUsize>,
+        window_requests: Arc<Mutex<Vec<WindowRequest>>>,
+    }
+
+    impl CountingNative {
+        fn new(foreground_calls: Arc<AtomicUsize>) -> Self {
+            Self {
+                foreground_calls,
+                window_requests: Arc::default(),
+            }
+        }
+
+        fn with_requests(
+            foreground_calls: Arc<AtomicUsize>,
+            window_requests: Arc<Mutex<Vec<WindowRequest>>>,
+        ) -> Self {
+            Self {
+                foreground_calls,
+                window_requests,
+            }
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    enum WindowRequest {
+        Foreground,
+        FrameBounds,
+        WorkAreas,
+        Place,
+    }
+
+    impl WindowsNative for CountingNative {
+        fn foreground_window(&self) -> Result<Option<NativeForegroundWindow>, NativeError> {
+            self.foreground_calls.fetch_add(1, Ordering::SeqCst);
+            self.window_requests
+                .lock()
+                .expect("window request mutex")
+                .push(WindowRequest::Foreground);
+            Ok(Some(NativeForegroundWindow {
+                handle: 7,
+                identity: NativeWindowHandle(7),
+                state: NativeWindowFacts {
+                    current_process: false,
+                    visible: true,
+                    top_level: true,
+                    minimized: false,
+                    maximized: false,
+                    owned: false,
+                    tool_window: false,
+                    no_activate: false,
+                    dialog: false,
+                },
+            }))
+        }
+
+        fn extended_frame_bounds(&self, _window: NativeWindowHandle) -> Result<Rect, NativeError> {
+            self.window_requests
+                .lock()
+                .expect("window request mutex")
+                .push(WindowRequest::FrameBounds);
+            Ok(Rect {
+                x: 0,
+                y: 0,
+                width: 100,
+                height: 100,
+            })
+        }
+
+        fn work_areas(&self) -> Result<Vec<NativeWorkArea>, NativeError> {
+            self.window_requests
+                .lock()
+                .expect("window request mutex")
+                .push(WindowRequest::WorkAreas);
+            Ok(vec![NativeWorkArea {
+                index: 0,
+                rect: Rect {
+                    x: 0,
+                    y: 0,
+                    width: 1_000,
+                    height: 800,
+                },
+                primary: true,
+            }])
+        }
+
+        fn place_window(
+            &self,
+            _window: NativeWindowHandle,
+            _target: MoveTarget,
+        ) -> Result<(), NativeError> {
+            self.window_requests
+                .lock()
+                .expect("window request mutex")
+                .push(WindowRequest::Place);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn pause_and_resume_control_the_same_service_without_releasing_the_hotkey() {
+        let foreground_calls = Arc::new(AtomicUsize::new(0));
+        let native = CountingNative::new(Arc::clone(&foreground_calls));
+        let service = crate::application::ApplicationService::new(
+            WindowsWindowSystem::new(native),
+            DisabledAutostart,
+        );
+        let registration = crate::windows::hotkey::HotkeyRegistration::synthetic(true);
+        let mut message_loop = MessageLoop::new(service);
+
+        assert_eq!(message_loop.service().state(), RunState::Active);
+        assert!(registration.is_registered());
+        assert!(message_loop.dispatch(RuntimeEvent::Control(Request::Pause)));
+        assert_eq!(message_loop.service().state(), RunState::Paused);
+        assert!(registration.is_registered());
+
+        assert!(message_loop.dispatch(RuntimeEvent::Hotkey));
+        assert_eq!(foreground_calls.load(Ordering::SeqCst), 0);
+        assert!(registration.is_registered());
+
+        assert!(message_loop.dispatch(RuntimeEvent::Control(Request::Resume)));
+        assert_eq!(message_loop.service().state(), RunState::Active);
+        assert!(registration.is_registered());
+
+        assert!(message_loop.dispatch(RuntimeEvent::Hotkey));
+        assert_eq!(foreground_calls.load(Ordering::SeqCst), 1);
+        assert!(registration.is_registered());
+    }
+
+    #[test]
+    fn a_control_message_reaches_the_service_only_through_the_shared_message_loop() {
+        let foreground_calls = Arc::new(AtomicUsize::new(0));
+        let window_requests = Arc::new(Mutex::new(Vec::new()));
+        let native = CountingNative::with_requests(
+            Arc::clone(&foreground_calls),
+            Arc::clone(&window_requests),
+        );
+        let service = crate::application::ApplicationService::new(
+            WindowsWindowSystem::new(native),
+            DisabledAutostart,
+        );
+        let mut message_loop = MessageLoop::new(service);
+        let registration = crate::windows::hotkey::HotkeyRegistration::synthetic(true);
+
+        assert!(message_loop.dispatch(RuntimeEvent::Control(Request::Pause)));
+        assert!(
+            window_requests
+                .lock()
+                .expect("window request mutex")
+                .is_empty()
+        );
+        assert!(registration.is_registered());
+
+        assert!(message_loop.dispatch(RuntimeEvent::Hotkey));
+        assert_eq!(*window_requests.lock().expect("window request mutex"), []);
+        assert!(registration.is_registered());
+
+        assert!(message_loop.dispatch(RuntimeEvent::Control(Request::Resume)));
+        assert!(message_loop.dispatch(RuntimeEvent::Hotkey));
+        assert_eq!(
+            *window_requests.lock().expect("window request mutex"),
+            [
+                WindowRequest::Foreground,
+                WindowRequest::FrameBounds,
+                WindowRequest::WorkAreas,
+                WindowRequest::Place
+            ]
+        );
+        assert!(registration.is_registered());
+    }
+
+    #[test]
+    fn one_trigger_error_is_logged_without_ending_the_message_loop() {
+        let diagnostics = CapturedDiagnostics::default();
+        let service = crate::application::ApplicationService::with_diagnostics(
+            WindowsWindowSystem::new(FailingNative),
+            DisabledAutostart,
+            diagnostics.clone(),
+        );
+        let mut message_loop = MessageLoop::new(service);
+
+        assert!(message_loop.dispatch(RuntimeEvent::Hotkey));
+        assert_eq!(message_loop.service().state(), RunState::Active);
+        assert_eq!(diagnostics.messages().len(), 1);
+        assert!(message_loop.dispatch(RuntimeEvent::Hotkey));
+        assert_eq!(message_loop.service().state(), RunState::Active);
+        assert_eq!(diagnostics.messages().len(), 2);
+    }
+
+    #[test]
+    fn quit_command_stops_the_message_loop_after_the_service_accepts_it() {
+        let service = crate::application::ApplicationService::new(
+            WindowsWindowSystem::new(CountingNative::new(Arc::default())),
+            DisabledAutostart,
+        );
+        let mut message_loop = MessageLoop::new(service);
+
+        assert!(!message_loop.dispatch(RuntimeEvent::Control(Request::Quit)));
+        assert!(message_loop.service().shutdown().requested());
+    }
+
+    #[test]
+    fn repeated_quit_is_idempotent_and_keeps_the_message_loop_ended() {
+        let service = crate::application::ApplicationService::new(
+            WindowsWindowSystem::new(CountingNative::new(Arc::default())),
+            DisabledAutostart,
+        );
+        let mut message_loop = MessageLoop::new(service);
+
+        assert!(!message_loop.dispatch(RuntimeEvent::Control(Request::Quit)));
+        assert!(!message_loop.dispatch(RuntimeEvent::Control(Request::Quit)));
+        assert!(message_loop.service().shutdown().requested());
+    }
+
     #[test]
     fn one_hotkey_event_dispatches_one_trigger_and_an_error_keeps_the_path_alive() {
         let diagnostics = CapturedDiagnostics::default();
         let service = crate::application::ApplicationService::with_diagnostics(
             WindowsWindowSystem::new(FailingNative),
             DisabledAutostart,
-            CapturedDiagnostics::default(),
+            diagnostics.clone(),
         );
-        dispatch_trigger(&service, &diagnostics);
+        dispatch_trigger(&service);
         assert_eq!(service.state(), crate::application::RunState::Active);
         assert_eq!(diagnostics.messages().len(), 1);
-        assert!(diagnostics.messages()[0].contains(
-            "trigger processing failed: window system operation failed: foreground lookup failed"
-        ));
+        assert_eq!(
+            diagnostics.messages()[0],
+            "window system operation failed: foreground lookup failed"
+        );
     }
 
     #[test]
@@ -175,7 +455,8 @@ mod tests {
             WindowsWindowSystem::new(native),
             DisabledAutostart,
         );
-        assert_eq!(service.state(), crate::application::RunState::Active);
+        let message_loop = MessageLoop::new(service);
+        assert_eq!(message_loop.service().state(), RunState::Active);
     }
 
     struct RuntimeNative;
@@ -266,6 +547,6 @@ mod tests {
             }
         }
         let service = crate::application::ApplicationService::new(Minimal, DisabledAutostart);
-        dispatch_trigger(&service, &CapturedDiagnostics::default());
+        dispatch_trigger(&service);
     }
 }
