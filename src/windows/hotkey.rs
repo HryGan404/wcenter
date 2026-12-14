@@ -140,6 +140,15 @@ pub struct MessageWindow {
 #[derive(Clone)]
 pub struct MessageWindowHandle {
     control: MessageWindowControl,
+    #[cfg(test)]
+    test_hook: Option<std::sync::Arc<TestMessageWindowHook>>,
+}
+
+#[cfg(test)]
+#[derive(Debug, Default)]
+pub struct TestMessageWindowHook {
+    pub reply: std::sync::Mutex<Option<crate::windows::control::DispatchOutcome>>,
+    pub posted_completions: std::sync::atomic::AtomicUsize,
 }
 
 #[cfg(target_os = "windows")]
@@ -260,6 +269,8 @@ impl MessageWindow {
     pub fn handle(&self) -> MessageWindowHandle {
         MessageWindowHandle {
             control: Arc::clone(&self.control),
+            #[cfg(test)]
+            test_hook: None,
         }
     }
 
@@ -376,8 +387,19 @@ impl MessageWindowHandle {
     pub fn post_bytes(
         &self,
         bytes: Vec<u8>,
-        reply: std::sync::mpsc::Sender<Vec<u8>>,
+        reply: std::sync::mpsc::Sender<crate::windows::control::DispatchOutcome>,
     ) -> Result<(), HotkeyStartupError> {
+        #[cfg(test)]
+        if let Some(hook) = &self.test_hook {
+            let outcome = hook
+                .reply
+                .lock()
+                .expect("synthetic message reply")
+                .take()
+                .ok_or_else(|| HotkeyStartupError::Other("synthetic reply exhausted".into()))?;
+            let _ = reply.send(outcome);
+            return Ok(());
+        }
         use crate::windows::runtime::{CONTROL_MESSAGE, RuntimeEvent};
         use windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW;
 
@@ -445,6 +467,12 @@ impl MessageWindowHandle {
     }
 
     pub fn post_ipc_write_complete(&self) -> Result<(), HotkeyStartupError> {
+        #[cfg(test)]
+        if let Some(hook) = &self.test_hook {
+            hook.posted_completions
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            return Ok(());
+        }
         use crate::windows::runtime::{CONTROL_MESSAGE, RuntimeEvent};
         use windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW;
 
@@ -477,6 +505,29 @@ impl MessageWindowHandle {
             )));
         }
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn synthetic(reply: crate::windows::control::DispatchOutcome) -> Self {
+        Self {
+            control: Arc::new(Mutex::new(MessageWindowControlState {
+                hwnd: 0,
+                alive: true,
+            })),
+            test_hook: Some(std::sync::Arc::new(TestMessageWindowHook {
+                reply: std::sync::Mutex::new(Some(reply)),
+                posted_completions: std::sync::atomic::AtomicUsize::new(0),
+            })),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn posted_completions(&self) -> usize {
+        self.test_hook
+            .as_ref()
+            .expect("synthetic handle")
+            .posted_completions
+            .load(std::sync::atomic::Ordering::SeqCst)
     }
 }
 

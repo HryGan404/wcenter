@@ -24,7 +24,7 @@ pub enum RuntimeEvent {
     Control(Request),
     ControlBytes {
         bytes: Vec<u8>,
-        reply: mpsc::Sender<Vec<u8>>,
+        reply: mpsc::Sender<crate::windows::control::DispatchOutcome>,
     },
     IpcWriteComplete,
 }
@@ -81,8 +81,8 @@ where
                 !self.service.shutdown().requested()
             }
             RuntimeEvent::ControlBytes { bytes, reply } => {
-                let response = crate::windows::control::dispatch_bytes(&self.service, &bytes);
-                let _ = reply.send(response);
+                let outcome = crate::windows::control::dispatch_bytes(&self.service, &bytes);
+                let _ = reply.send(outcome);
                 true
             }
             RuntimeEvent::IpcWriteComplete => {
@@ -629,7 +629,9 @@ mod tests {
             bytes: b"quit\n".to_vec(),
             reply,
         }));
-        assert_eq!(response.recv().expect("accepted quit reply"), b"OK\n");
+        let response = response.recv().expect("accepted quit reply");
+        assert_eq!(response.response, b"OK\n");
+        assert!(response.quit_accepted);
         assert!(message_loop.service().shutdown().requested());
         assert!(message_loop.dispatch(RuntimeEvent::Hotkey));
         assert!(!message_loop.dispatch(RuntimeEvent::IpcWriteComplete));
@@ -655,7 +657,9 @@ mod tests {
             keep_running,
             "Quit must stay resident until reply is written"
         );
-        assert_eq!(reply_rx.recv().expect("quit response"), b"OK\n");
+        let response = reply_rx.recv().expect("quit response");
+        assert_eq!(response.response, b"OK\n");
+        assert!(response.quit_accepted);
         assert!(!message_loop.dispatch(RuntimeEvent::IpcWriteComplete));
         assert!(message_loop.service().shutdown().requested());
     }
