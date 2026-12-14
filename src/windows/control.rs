@@ -29,6 +29,8 @@ impl std::fmt::Display for NamingError {
 
 impl std::error::Error for NamingError {}
 
+pub const PRODUCTION_INSTANCE_SUFFIX: &str = "prod";
+
 pub fn instance_names(sid: &str, session_id: u32) -> Result<InstanceNames, NamingError> {
     instance_names_with_suffix(sid, session_id, None)
 }
@@ -56,6 +58,27 @@ pub fn instance_names_with_suffix(
         singleton: format!(r"Local\wcenter.{sid}.session-{session_id}{suffix}.mutex"),
         pipe: format!(r"\\.\pipe\Local\wcenter.{sid}.session-{session_id}{suffix}.control"),
     })
+}
+
+pub fn runtime_instance_names(
+    sid: &str,
+    session_id: u32,
+    test_suffix: Option<&str>,
+) -> Result<InstanceNames, NamingError> {
+    let suffix = test_suffix.unwrap_or(PRODUCTION_INSTANCE_SUFFIX);
+    instance_names_with_suffix(sid, session_id, Some(suffix))
+}
+
+pub fn production_instance_names(sid: &str, session_id: u32) -> Result<InstanceNames, NamingError> {
+    instance_names_with_suffix(sid, session_id, Some(PRODUCTION_INSTANCE_SUFFIX))
+}
+
+pub fn instance_names_for_runtime_suffix(
+    sid: &str,
+    session_id: u32,
+    test_suffix: Option<&str>,
+) -> Result<InstanceNames, NamingError> {
+    runtime_instance_names(sid, session_id, test_suffix)
 }
 
 pub fn user_only_sddl(sid: &str) -> Result<String, NamingError> {
@@ -607,7 +630,7 @@ mod native {
 
     use super::{
         CloseGate, ControlTransport, InstanceNames, MAX_RESPONSE_BYTES, ResponseCompletion,
-        SingletonAcquisition, SingletonEffect, instance_names_with_suffix,
+        SingletonAcquisition, SingletonEffect, instance_names_for_runtime_suffix,
     };
 
     const PIPE_TIMEOUT_MS: u32 = 5_000;
@@ -686,16 +709,12 @@ mod native {
         if unsafe { ProcessIdToSessionId(process, &mut session) } == 0 {
             return Err(last_error());
         }
-        instance_names_with_suffix(&sid, session, suffix)
+        instance_names_for_runtime_suffix(&sid, session, suffix)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))
     }
 
     pub fn installer_instance_names() -> io::Result<InstanceNames> {
-        native_instance_names_with_suffix(
-            std::env::var(crate::windows::runtime::CONTROL_STATE_ENV)
-                .ok()
-                .as_deref(),
-        )
+        native_instance_names()
     }
 
     pub(crate) fn current_user_sid() -> io::Result<String> {
@@ -2783,6 +2802,25 @@ mod tests {
         assert_eq!(
             isolated.pipe,
             r"\\.\pipe\Local\wcenter.S-1-5-21-1.session-1.test-42.control"
+        );
+        let production =
+            production_instance_names("S-1-5-21-100-200-300-1001", 2).expect("production names");
+        assert_eq!(
+            production.singleton,
+            r"Local\wcenter.S-1-5-21-100-200-300-1001.session-2.prod.mutex"
+        );
+        assert_eq!(
+            production.pipe,
+            r"\\.\pipe\Local\wcenter.S-1-5-21-100-200-300-1001.session-2.prod.control"
+        );
+        assert_eq!(
+            instance_names_for_runtime_suffix("S-1-5-21-100-200-300-1001", 2, None)
+                .expect("runtime production names"),
+            production
+        );
+        assert_eq!(
+            runtime_instance_names("S-1-5-21-100-200-300-1001", 2, None).expect("runtime names"),
+            production
         );
         assert_eq!(
             super::user_only_sddl("S-1-5-21-100-200-300-1001"),

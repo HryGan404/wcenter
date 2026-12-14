@@ -328,8 +328,8 @@ pub fn run() -> Result<(), RuntimeError> {
 
     use crate::windows::autostart::{CurrentUserRun, WindowsAutostart};
     use crate::windows::control::{
-        IpcThread, NativeSingleton, StartError, StartOutcome, native_instance_names_with_suffix,
-        start_with_instance,
+        IpcThread, NativeSingleton, PRODUCTION_INSTANCE_SUFFIX, StartError, StartOutcome,
+        native_instance_names_with_suffix, start_with_instance,
     };
     use crate::windows::diagnostics::WindowsDiagnostics;
     use crate::windows::hotkey::{MessageWindow, register};
@@ -350,7 +350,8 @@ pub fn run() -> Result<(), RuntimeError> {
             })
             .map(str::to_owned)
     });
-    let names = native_instance_names_with_suffix(suffix.as_deref()).map_err(|error| {
+    let suffix = suffix.as_deref().unwrap_or(PRODUCTION_INSTANCE_SUFFIX);
+    let names = native_instance_names_with_suffix(Some(suffix)).map_err(|error| {
         diagnostics.control_error(&error.to_string());
         RuntimeError::Startup(format!(
             "failed to identify the current Windows user session: {error}"
@@ -359,8 +360,7 @@ pub fn run() -> Result<(), RuntimeError> {
     let (mut singleton, message_window) =
         match start_with_instance(&NativeSingleton, &names, || {
             let message_window =
-                MessageWindow::create_with_suffix(suffix.as_deref().unwrap_or("prod"))
-                    .map_err(|error| error.to_string())?;
+                MessageWindow::create_with_suffix(suffix).map_err(|error| error.to_string())?;
             Ok(message_window)
         }) {
             Ok(StartOutcome::AlreadyRunning) => {
@@ -439,11 +439,8 @@ pub fn run() -> Result<(), RuntimeError> {
             None
         }
     };
-    let mut tray = crate::windows::tray::initialize(
-        suffix.as_deref().unwrap_or("prod"),
-        initial_tray_state.as_ref(),
-        diagnostics.as_ref(),
-    );
+    let mut tray =
+        crate::windows::tray::initialize(suffix, initial_tray_state.as_ref(), diagnostics.as_ref());
     if let (Some((tray, _)), Some(initial_tray_state)) =
         (tray.as_mut(), initial_tray_state.as_ref())
     {

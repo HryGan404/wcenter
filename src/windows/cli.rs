@@ -65,18 +65,24 @@ fn control(
     request: crate::windows::control::ControlRequest,
 ) -> Result<Option<String>, WindowsCliError> {
     let suffix = std::env::var(crate::windows::runtime::CONTROL_ONLY_ENV).ok();
-    let names = crate::windows::control::native_instance_names_with_suffix(
-        std::env::var(crate::windows::runtime::CONTROL_STATE_ENV)
-            .ok()
-            .as_deref()
-            .or(suffix.as_deref().map(|suffix| {
-                if suffix == "1" {
-                    "public-behavior-test"
-                } else {
-                    suffix
-                }
-            })),
-    )
+    let test_suffix = std::env::var(crate::windows::runtime::CONTROL_STATE_ENV)
+        .ok()
+        .or_else(|| {
+            suffix
+                .as_deref()
+                .map(|suffix| {
+                    if suffix == "1" {
+                        "public-behavior-test"
+                    } else {
+                        suffix
+                    }
+                })
+                .map(str::to_owned)
+        });
+    let names = match test_suffix.as_deref() {
+        Some(suffix) => crate::windows::control::native_instance_names_with_suffix(Some(suffix)),
+        None => crate::windows::control::native_instance_names(),
+    }
     .map_err(WindowsCliError::InstanceIdentity)?;
     let output = crate::windows::control::request(
         &crate::windows::control::NamedPipeTransport::new(),
@@ -224,6 +230,14 @@ mod tests {
                 Some(expected.into())
             );
         }
+    }
+
+    #[test]
+    fn production_control_uses_the_shared_production_suffix() {
+        let production = crate::windows::control::runtime_instance_names("S-1-5-21-1", 2, None)
+            .expect("production names");
+        assert!(production.singleton.ends_with(".session-2.prod.mutex"));
+        assert!(production.pipe.ends_with(".session-2.prod.control"));
     }
 
     #[test]

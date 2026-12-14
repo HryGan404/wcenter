@@ -249,6 +249,14 @@ def main() -> None:
         repo / "src/windows/control.rs"
     ).read_text(encoding="utf-8"):
         fail("installer helper must use the current-user SID for session-scoped IPC")
+    control_text = (repo / "src/windows/control.rs").read_text(encoding="utf-8")
+    if 'PRODUCTION_INSTANCE_SUFFIX: &str = "prod"' not in control_text:
+        fail("production instance suffix must be centralized as prod")
+    runtime_text = (repo / "src/windows/runtime.rs").read_text(encoding="utf-8")
+    if "unwrap_or(PRODUCTION_INSTANCE_SUFFIX)" not in runtime_text:
+        fail("resident runtime must default to the production suffix")
+    if "installer_instance_names" not in installer_text:
+        fail("installer helper must use production instance names")
     if "remove_managed_value" not in autostart_text:
         fail("uninstall cleanup must use the managed-only Autostart path")
 
@@ -282,6 +290,15 @@ def main() -> None:
     for action in ("StopResidentBeforeInstall", "CleanManagedAutostart"):
         if action not in integration:
             fail(f"Windows MSI integration test must verify {action} in msiexec logs")
+    windows_process_tests = (repo / "tests/windows_installer.rs").read_text(encoding="utf-8")
+    if "spawn_production_resident" not in windows_process_tests:
+        fail("Windows process tests must start a production-named resident")
+    if 'env_remove("WCENTER_WINDOWS_CONTROL_STATE")' not in windows_process_tests:
+        fail("production-named test must omit the test suffix")
+    path_tests = (repo / "src/windows/path.rs").read_text(encoding="utf-8")
+    for token in ("\\\\?\\UNC\\", "c:/users/alice", "sub\\.."):
+        if token not in path_tests:
+            fail(f"Windows path equivalence tests are missing {token}")
 
     print(f"Windows MSI structural checks passed{': ' + helper_type if helper_type else ''}")
 
