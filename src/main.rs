@@ -1,9 +1,14 @@
 use std::process::ExitCode;
 
+#[cfg(target_os = "linux")]
 use wcenter::application::AutostartRequest;
 use wcenter::cli::{self, Command, ParseError};
+#[cfg(target_os = "linux")]
 use wcenter::control;
+#[cfg(target_os = "linux")]
 use wcenter::daemon::{self, Startup};
+#[cfg(target_os = "windows")]
+use wcenter::platform::{self, StartupCapability};
 
 fn main() -> ExitCode {
     match run() {
@@ -14,7 +19,7 @@ fn main() -> ExitCode {
             already_diagnosed,
         }) => {
             if !already_diagnosed {
-                wcenter::logging::diagnostic(&message);
+                report_diagnostic(&message);
             }
             ExitCode::from(1)
         }
@@ -29,11 +34,42 @@ enum ExitCodeValue {
     },
 }
 
-fn run() -> Result<(), ExitCodeValue> {
-    let command = cli::parse(std::env::args_os()).map_err(|ParseError::InvalidArguments| {
-        wcenter::logging::stderr_diagnostic(cli::USAGE);
+#[cfg(target_os = "linux")]
+fn report_diagnostic(message: &str) {
+    wcenter::logging::diagnostic(message);
+}
+
+#[cfg(target_os = "windows")]
+fn report_diagnostic(message: &str) {
+    eprintln!("{message}");
+}
+
+fn parse_command() -> Result<Command, ExitCodeValue> {
+    cli::parse(std::env::args_os()).map_err(|ParseError::InvalidArguments| {
+        eprintln!("{}", cli::USAGE);
         ExitCodeValue::InvalidArguments
-    })?;
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn run() -> Result<(), ExitCodeValue> {
+    run_linux(parse_command()?)
+}
+
+#[cfg(target_os = "windows")]
+fn run() -> Result<(), ExitCodeValue> {
+    let command = parse_command()?;
+    match platform::startup_capability(platform::native_platform()) {
+        StartupCapability::ResidentDaemon => Err(ExitCodeValue::Failure {
+            message: "selected resident runtime is unavailable in this build".into(),
+            already_diagnosed: false,
+        }),
+        StartupCapability::PlaceholderOnly => run_windows_placeholder(command),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn run_linux(command: Command) -> Result<(), ExitCodeValue> {
     match command {
         Command::Version => {
             println!("wcenter {}", env!("CARGO_PKG_VERSION"));
@@ -63,6 +99,29 @@ fn run() -> Result<(), ExitCodeValue> {
     }
 }
 
+#[cfg(target_os = "windows")]
+fn run_windows_placeholder(command: Command) -> Result<(), ExitCodeValue> {
+    match command {
+        Command::Version => {
+            println!("wcenter {}", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
+        Command::Start => Err(ExitCodeValue::Failure {
+            message: "Windows platform runtime is not implemented".into(),
+            already_diagnosed: false,
+        }),
+        Command::Pause
+        | Command::Resume
+        | Command::Status
+        | Command::Quit
+        | Command::Autostart(_) => Err(ExitCodeValue::Failure {
+            message: "Windows control runtime is not implemented".into(),
+            already_diagnosed: false,
+        }),
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn call_control(member: &str) -> Result<(), ExitCodeValue> {
     control::call_control(member)
         .map(|_| ())
@@ -72,6 +131,7 @@ fn call_control(member: &str) -> Result<(), ExitCodeValue> {
         })
 }
 
+#[cfg(target_os = "linux")]
 fn call_status() -> Result<(), ExitCodeValue> {
     let call = control::call_control("Status").map_err(|error| ExitCodeValue::Failure {
         message: error.to_string(),
@@ -90,6 +150,7 @@ fn call_status() -> Result<(), ExitCodeValue> {
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
 fn call_autostart(operation: cli::AutostartCommand) -> Result<(), ExitCodeValue> {
     let (request, expected_value) = match operation {
         cli::AutostartCommand::On => (AutostartRequest::On, Some(true)),

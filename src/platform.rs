@@ -53,7 +53,79 @@ pub struct PlatformComposition {
     pub autostart: AutostartRuntime,
 }
 
-pub const fn composition_for(platform: Platform) -> PlatformComposition {
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ComponentKind {
+    WindowSystem,
+    Process,
+    Control,
+    Tray,
+    Diagnostics,
+    Autostart,
+}
+
+impl PlatformComposition {
+    pub const fn components(self) -> [RuntimeComponent; 6] {
+        [
+            RuntimeComponent {
+                kind: ComponentKind::WindowSystem,
+                placeholder: matches!(self.window_system, WindowSystemRuntime::Placeholder),
+            },
+            RuntimeComponent {
+                kind: ComponentKind::Process,
+                placeholder: matches!(self.process, ProcessRuntime::Placeholder),
+            },
+            RuntimeComponent {
+                kind: ComponentKind::Control,
+                placeholder: matches!(self.control, ControlRuntime::Placeholder),
+            },
+            RuntimeComponent {
+                kind: ComponentKind::Tray,
+                placeholder: matches!(self.tray, TrayRuntime::Placeholder),
+            },
+            RuntimeComponent {
+                kind: ComponentKind::Diagnostics,
+                placeholder: matches!(self.diagnostics, DiagnosticsRuntime::Placeholder),
+            },
+            RuntimeComponent {
+                kind: ComponentKind::Autostart,
+                placeholder: matches!(self.autostart, AutostartRuntime::Placeholder),
+            },
+        ]
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RuntimeComponent {
+    pub kind: ComponentKind,
+    placeholder: bool,
+}
+
+impl RuntimeComponent {
+    pub const fn is_placeholder(self) -> bool {
+        self.placeholder
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ProviderStart {
+    Placeholder,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StartupCapability {
+    ResidentDaemon,
+    PlaceholderOnly,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct StartedPlatform {
+    pub composition: PlatformComposition,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PlatformStartError;
+
+pub const fn choose_platform(platform: Platform) -> PlatformComposition {
     match platform {
         Platform::Linux => PlatformComposition {
             platform,
@@ -76,6 +148,29 @@ pub const fn composition_for(platform: Platform) -> PlatformComposition {
     }
 }
 
+pub const fn startup_capability(platform: Platform) -> StartupCapability {
+    match platform {
+        Platform::Linux => StartupCapability::ResidentDaemon,
+        Platform::Windows => StartupCapability::PlaceholderOnly,
+    }
+}
+
+pub fn start<F>(
+    platform: Platform,
+    mut start_provider: F,
+) -> Result<StartedPlatform, PlatformStartError>
+where
+    F: FnMut(RuntimeComponent) -> ProviderStart,
+{
+    let composition = choose_platform(platform);
+    for component in composition.components() {
+        match start_provider(component) {
+            ProviderStart::Placeholder => {}
+        }
+    }
+    Ok(StartedPlatform { composition })
+}
+
 pub const fn native_platform() -> Platform {
     if cfg!(target_os = "windows") {
         Platform::Windows
@@ -85,5 +180,5 @@ pub const fn native_platform() -> Platform {
 }
 
 pub const fn native_composition() -> PlatformComposition {
-    composition_for(native_platform())
+    choose_platform(native_platform())
 }
