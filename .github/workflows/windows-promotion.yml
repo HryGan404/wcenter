@@ -97,35 +97,42 @@ jobs:
           TAG_NAME: ${{ inputs.tag_name }}
           TAG_COMMIT: ${{ steps.release.outputs.tag_commit }}
         run: |
-          run_json=$(gh run list \
-            --workflow release.yml \
-            --event push \
-            --limit 100 \
-            --commit "$TAG_COMMIT" \
-            --json databaseId,headSha,headBranch,conclusion,event \
-            --jq --arg sha "$TAG_COMMIT" --arg tag "$TAG_NAME" \
-              '[.[] | select(.event == "push" and .conclusion == "success" and .headSha == $sha and .headBranch == $tag)] | sort_by(.databaseId) | reverse | .[0] // empty' \
-              | tee /tmp/windows-release-run.json)
-          if [[ -z "$run_json" ]]; then
+          gh api \
+            "repos/${GITHUB_REPOSITORY}/actions/workflows/release.yml/runs?head_sha=${TAG_COMMIT}&status=success&per_page=100" \
+            >/tmp/windows-release-runs.json
+          run_id=$(TAG_NAME="$TAG_NAME" TAG_COMMIT="$TAG_COMMIT" \
+            jq -r '
+              [
+                .workflow_runs[]
+                | select(.event == "push")
+                | select(.head_sha == env.TAG_COMMIT)
+                | select(.head_branch == env.TAG_NAME)
+              ]
+              | sort_by(.id)
+              | reverse
+              | .[0].id // empty
+            ' /tmp/windows-release-runs.json)
+          if [[ -z "$run_id" ]]; then
             echo "no successful Release workflow build found for $TAG_NAME at $TAG_COMMIT" >&2
             exit 1
           fi
-          run_id=$(jq -r '.databaseId' /tmp/windows-release-run.json)
+          windows_job=$(gh api \
+            "repos/${GITHUB_REPOSITORY}/actions/runs/${run_id}/jobs?per_page=100" \
+            --jq '.jobs[] | select(.name == "Windows build (internal)") | .conclusion')
+          if [[ "$windows_job" != "success" ]]; then
+            echo "Release run Windows build job did not succeed" >&2
+            exit 1
+          fi
+          artifact=$(gh api \
+            "repos/${GITHUB_REPOSITORY}/actions/runs/${run_id}/artifacts" \
+            --jq '.artifacts[] | select(.name == "windows-build-internal" and .expired == false) | .name')
+          if [[ "$artifact" != "windows-build-internal" ]]; then
+            echo "Release run has no unexpired windows-build-internal artifact" >&2
+            exit 1
+          fi
           gh run download "$run_id" \
             --name windows-build-internal \
             --dir windows-dist
-          run_sha=$(gh run view "$run_id" --json headSha --jq .headSha)
-          run_branch=$(gh run view "$run_id" --json headBranch --jq .headBranch)
-          if [[ "$run_sha" != "$TAG_COMMIT" ]]; then
-            echo "downloaded Windows artifact run does not match the tag commit" >&2
-            exit 1
-          fi
-          if [[ "$run_branch" != "$TAG_NAME" ]]; then
-            echo "downloaded Windows artifact run does not match the tag name" >&2
-            exit 1
-          fi
-          run_name=$(gh run view "$run_id" --json displayTitle --jq .displayTitle)
-          echo "Internal Windows artifact run: $run_id ($run_name)"
           version=${TAG_NAME#v}
           python3 ./scripts/check-windows-artifacts.py \
             --dist windows-dist \
@@ -161,12 +168,26 @@ jobs:
           TAG_NAME: ${{ inputs.tag_name }}
         run: |
           gh release view "$TAG_NAME" >/dev/null
-          gh release upload "$TAG_NAME" \
-            windows-dist/wcenter-*-windows-x64.exe \
-            windows-dist/wcenter-*-windows-x64.msi \
-            windows-dist/windows-x64-SHA256SUMS \
-            windows-dist/windows-x64-build.json \
-            --clobber
+          gh release view "$TAG_NAME" --json assets \
+            --jq '.assets[].name' >/tmp/windows-release-assets.txt
+          state=$(python3 ./scripts/windows-release.py verify-release-assets \
+            --kind windows \
+            --local-dir windows-dist \
+            --remote-names /tmp/windows-release-assets.txt \
+            --release-tag "$TAG_NAME" \
+            --release-commit "${{ steps.release.outputs.tag_commit }}")
+          if [[ "$state" == "windows-assets-absent" ]]; then
+            gh release upload "$TAG_NAME" \
+              windows-dist/wcenter-*-windows-x64.exe \
+              windows-dist/wcenter-*-windows-x64.msi \
+              windows-dist/windows-x64-SHA256SUMS \
+              windows-dist/windows-x64-build.json
+          elif [[ "$state" == "windows-assets-verified" ]]; then
+            echo "Existing Windows Release assets already match the verified build"
+          else
+            echo "unexpected Windows release asset state: $state" >&2
+            exit 1
+          fi
           gh release view "$TAG_NAME" --json assets \
             --jq '.assets[].name' >/tmp/windows-release-assets.txt
           (
@@ -189,11 +210,19 @@ jobs:
             --pattern "wcenter-*-windows-x64.exe" \
             --pattern "wcenter-*-windows-x64.msi" \
             --pattern "windows-x64-SHA256SUMS" \
+            --pattern "windows-x64-build.json" \
             --dir "$verify_dir"
           (
             cd "$verify_dir"
             sha256sum -c windows-x64-SHA256SUMS
           )
+          python3 ./scripts/windows-release.py verify-release-assets \
+            --kind windows \
+            --local-dir windows-dist \
+            --remote-dir "$verify_dir" \
+            --remote-names /tmp/windows-release-assets.txt \
+            --release-tag "$TAG_NAME" \
+            --release-commit "${{ steps.release.outputs.tag_commit }}"
       - name: Append Windows promotion notes idempotently
         env:
           GH_TOKEN: ${{ github.token }}

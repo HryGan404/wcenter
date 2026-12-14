@@ -109,20 +109,19 @@ class WindowsReleaseGateTest(unittest.TestCase):
         module = load_module()
         with tempfile.TemporaryDirectory() as directory:
             notes = Path(directory) / "release-notes.md"
-            notes.write_text("# 0.1.0\n", encoding="utf-8")
-            module.append_promoted_section(
-                notes,
-                record="docs/windows-11-physical-acceptance.md",
-                record_commit="b" * 40,
-                release_tag="v0.1.0",
+            notes.write_text(
+                "# 0.1.0\n\n## Windows 11 x64\n\n"
+                "Windows 11 x64 is a **Supported platform** for this Release.\n\n"
+                "- Release tag: `v0.1.0`\n"
+                "- Acceptance record: `docs/record.md` at `" + "b" * 40 + "`\n\n"
+                + module.SMARTSCREEN
+                + "\n",
+                encoding="utf-8",
             )
-            promoted = notes.read_text(encoding="utf-8")
-            module.append_blocked_notes(
-                notes,
-                module.AcceptanceGate(False, None),
-                preserve_promoted=True,
-            )
-            self.assertEqual(promoted, notes.read_text(encoding="utf-8"))
+            module.append_blocked_notes(notes, module.AcceptanceGate(False, None))
+            text = notes.read_text(encoding="utf-8")
+            self.assertNotIn("is a **Supported platform**", text)
+            self.assertIn("Windows build", text)
 
     def test_preserve_promoted_still_repairs_an_unmarked_supported_claim(self) -> None:
         module = load_module()
@@ -133,11 +132,7 @@ class WindowsReleaseGateTest(unittest.TestCase):
                 "Windows 11 x64 is a **Supported platform**.\n",
                 encoding="utf-8",
             )
-            module.append_blocked_notes(
-                notes,
-                module.AcceptanceGate(False, None),
-                preserve_promoted=True,
-            )
+            module.append_blocked_notes(notes, module.AcceptanceGate(False, None))
             text = notes.read_text(encoding="utf-8")
             self.assertNotIn("is a **Supported platform**.", text)
             self.assertIn("Windows build", text)
@@ -238,6 +233,24 @@ class WindowsReleaseGateTest(unittest.TestCase):
             self.assertIn("## Appendix\n\nKeep.", text)
             self.assertNotIn("Old.", text)
 
+    def test_all_duplicate_windows_sections_are_replaced(self) -> None:
+        module = load_module()
+        with tempfile.TemporaryDirectory() as directory:
+            notes = Path(directory) / "release-notes.md"
+            notes.write_text(
+                "# 0.1.0\n\n"
+                "## Windows 11 x64\n\nFirst forged claim.\n\n"
+                "## Appendix\n\nKeep.\n\n"
+                "## Windows 11 x64\n\nSecond forged claim.\n",
+                encoding="utf-8",
+            )
+            module.append_blocked_notes(notes, module.AcceptanceGate(False, None))
+            text = notes.read_text(encoding="utf-8")
+            self.assertEqual(text.count("## Windows 11 x64"), 1)
+            self.assertNotIn("forged claim", text)
+            self.assertIn("## Appendix\n\nKeep.", text)
+            self.assertIn("Windows build", text)
+
     def test_promote_section_requires_tag_and_record_commit(self) -> None:
         module = load_module()
         self.assertEqual(module.SECTION, "## Windows 11 x64")
@@ -287,7 +300,8 @@ class WindowsReleaseGateTest(unittest.TestCase):
             )
             text = notes.read_text(encoding="utf-8")
             self.assertIn("``docs/`acceptance`.md``", text)
-            self.assertTrue(module.has_promoted_section(text))
+            self.assertIn("**Supported platform**", text)
+            self.assertIn("Microsoft Defender SmartScreen", text)
 
     def test_append_section_requires_marker(self) -> None:
         module = load_module()
@@ -322,6 +336,7 @@ class WindowsReleaseGateTest(unittest.TestCase):
                 "blocked-notes",
                 "promote-section",
                 "validate-record",
+                "verify-release-assets",
                 "verify-artifact-manifest",
             },
         )
@@ -373,7 +388,7 @@ class WindowsReleaseGateTest(unittest.TestCase):
     def test_record_binding_rejects_wrong_tag(self) -> None:
         module = load_module()
         with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / "acceptance.md"
+            path = Path(directory) / "acceptance.yaml"
             path.write_text(
                 "release_tag: v0.2.0\n"
                 "release_commit: " + "a" * 40 + "\n",
@@ -508,6 +523,243 @@ class WindowsReleaseGateTest(unittest.TestCase):
                 release_tag="v1.2.3",
                 release_commit="a" * 40,
             )
+
+    def test_record_binding_accepts_complete_markdown_yaml_fence(self) -> None:
+        module = load_module()
+        from scripts.tests.test_windows_acceptance_record import complete_record
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "record.md"
+            path.write_text(
+                "# Acceptance\n\n```yaml\n" + complete_record() + "```\n",
+                encoding="utf-8",
+            )
+            document = module.validate_record_binding(
+                path,
+                release_tag="v0.1.0",
+                release_commit="a" * 40,
+            )
+            self.assertIsNone(document)
+
+    def test_record_binding_rejects_multiple_yaml_fences(self) -> None:
+        module = load_module()
+        from scripts.tests.test_windows_acceptance_record import complete_record
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "record.md"
+            record = complete_record()
+            path.write_text(
+                "```yaml\n" + record + "```\n```yaml\n" + record + "```\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(module.ReleaseGateError, "exactly one"):
+                module.validate_record_binding(
+                    path,
+                    release_tag="v0.1.0",
+                    release_commit="a" * 40,
+                )
+
+    def test_linux_asset_verification_rejects_windows_assets(self) -> None:
+        module = load_module()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            local = root / "local"
+            remote = root / "remote"
+            local.mkdir()
+            remote.mkdir()
+            deb = local / "wcenter_0.1.0_amd64.deb"
+            deb.write_bytes(b"deb")
+            (local / "SHA256SUMS").write_text(
+                f"{module.file_digest(deb)}  {deb.name}\n", encoding="utf-8"
+            )
+            (remote / deb.name).write_bytes(deb.read_bytes())
+            (remote / "SHA256SUMS").write_bytes(
+                (local / "SHA256SUMS").read_bytes()
+            )
+            names = root / "names.txt"
+            names.write_text(
+                f"release.exe\n{deb.name}\nSHA256SUMS\n", encoding="utf-8"
+            )
+            with self.assertRaisesRegex(module.ReleaseGateError, "unexpected Windows"):
+                module.verify_release_assets(
+                    kind="linux",
+                    local_dir=local,
+                    remote_dir=remote,
+                    remote_names_file=names,
+                )
+
+    def test_existing_linux_assets_must_match_hashes(self) -> None:
+        module = load_module()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            local = root / "local"
+            remote = root / "remote"
+            local.mkdir()
+            remote.mkdir()
+            deb = local / "wcenter_0.1.0_amd64.deb"
+            deb.write_bytes(b"deb")
+            (local / "SHA256SUMS").write_text(
+                f"{module.file_digest(deb)}  {deb.name}\n", encoding="utf-8"
+            )
+            (remote / deb.name).write_bytes(b"other")
+            (remote / "SHA256SUMS").write_bytes(
+                (local / "SHA256SUMS").read_bytes()
+            )
+            names = root / "names.txt"
+            names.write_text(f"{deb.name}\nSHA256SUMS\n", encoding="utf-8")
+            with self.assertRaisesRegex(module.ReleaseGateError, "does not match"):
+                module.verify_release_assets(
+                    kind="linux",
+                    local_dir=local,
+                    remote_dir=remote,
+                    remote_names_file=names,
+                )
+
+    def test_existing_windows_assets_must_match_exact_set(self) -> None:
+        module = load_module()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            local = root / "local"
+            remote = root / "remote"
+            local.mkdir()
+            remote.mkdir()
+            for name in (
+                "wcenter-0.1.0-windows-x64.exe",
+                "wcenter-0.1.0-windows-x64.msi",
+                "windows-x64-SHA256SUMS",
+                "windows-x64-build.json",
+            ):
+                (local / name).write_text(name, encoding="utf-8")
+            names = root / "names.txt"
+            names.write_text(
+                "wcenter-0.1.0-windows-x64.exe\n"
+                "wcenter-0.1.0-windows-x64.msi\n"
+                "windows-x64-SHA256SUMS\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(module.ReleaseGateError, "incomplete"):
+                module.verify_release_assets(
+                    kind="windows",
+                    local_dir=local,
+                    remote_dir=remote,
+                    remote_names_file=names,
+                    release_tag="v0.1.0",
+                    release_commit="a" * 40,
+                )
+
+    def test_windows_assets_absent_allows_initial_upload(self) -> None:
+        module = load_module()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            local = root / "local"
+            local.mkdir()
+            for name in (
+                "wcenter-0.1.0-windows-x64.exe",
+                "wcenter-0.1.0-windows-x64.msi",
+                "windows-x64-SHA256SUMS",
+                "windows-x64-build.json",
+            ):
+                (local / name).write_text(name, encoding="utf-8")
+            names = root / "names.txt"
+            names.write_text(
+                "SHA256SUMS\nwcenter_0.1.0_amd64.deb\n", encoding="utf-8"
+            )
+            self.assertEqual(
+                module.verify_release_assets(
+                    kind="windows",
+                    local_dir=local,
+                    remote_dir=None,
+                    remote_names_file=names,
+                    release_tag="v0.1.0",
+                    release_commit="a" * 40,
+                ),
+                "windows-assets-absent",
+            )
+
+    def test_existing_windows_assets_match_verified_set(self) -> None:
+        module = load_module()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            local = root / "local"
+            remote = root / "remote"
+            local.mkdir()
+            remote.mkdir()
+            names_list = [
+                "wcenter-0.1.0-windows-x64.exe",
+                "wcenter-0.1.0-windows-x64.msi",
+                "windows-x64-SHA256SUMS",
+            ]
+            for name in names_list:
+                (local / name).write_text(name, encoding="utf-8")
+                (remote / name).write_text(name, encoding="utf-8")
+            manifest = {
+                "supported": True,
+                "release_artifact": True,
+                "label": "Windows 11 x64 (Supported)",
+                "platform": "Windows 11 x64",
+                "compatibility": "Supported",
+                "physical_acceptance": (
+                    "record@v0.1.0@" + "a" * 40
+                ),
+                "artifacts": {"exe": {}, "msi": {}},
+            }
+            manifest_text = module.json.dumps(manifest)
+            (local / "windows-x64-build.json").write_text(
+                manifest_text, encoding="utf-8"
+            )
+            (remote / "windows-x64-build.json").write_text(
+                manifest_text, encoding="utf-8"
+            )
+            names = root / "names.txt"
+            names.write_text(
+                "\n".join([*names_list, "windows-x64-build.json"]) + "\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                module.verify_release_assets(
+                    kind="windows",
+                    local_dir=local,
+                    remote_dir=remote,
+                    remote_names_file=names,
+                    release_tag="v0.1.0",
+                    release_commit="a" * 40,
+                ),
+                "windows-assets-verified",
+            )
+
+    def test_partial_windows_asset_set_is_rejected(self) -> None:
+        module = load_module()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            local = root / "local"
+            remote = root / "remote"
+            local.mkdir()
+            remote.mkdir()
+            names_list = [
+                "wcenter-0.1.0-windows-x64.exe",
+                "wcenter-0.1.0-windows-x64.msi",
+                "windows-x64-SHA256SUMS",
+            ]
+            for name in names_list:
+                (local / name).write_text(name, encoding="utf-8")
+                (remote / name).write_text(name, encoding="utf-8")
+            (local / "windows-x64-build.json").write_text(
+                "{}", encoding="utf-8"
+            )
+            names = root / "names.txt"
+            names.write_text(
+                "\n".join(names_list) + "\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(module.ReleaseGateError, "incomplete"):
+                module.verify_release_assets(
+                    kind="windows",
+                    local_dir=local,
+                    remote_dir=remote,
+                    remote_names_file=names,
+                    release_tag="v0.1.0",
+                    release_commit="a" * 40,
+                )
 
     def test_artifact_manifest_requires_supported_and_tag_binding(self) -> None:
         module = load_module()

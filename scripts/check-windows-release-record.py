@@ -92,6 +92,8 @@ REQUIRED_CHECK_ARTIFACTS = {
     "geometry-two-pixel-and-state",
     "unsigned-smartscreen",
 }
+YAML_FENCE = re.compile(r"^ {0,3}`{3,}yaml[ \t]*$")
+FENCE_CLOSE = re.compile(r"^ {0,3}`{3,}[ \t]*$")
 
 
 def value(document: dict, dotted: str) -> object:
@@ -112,6 +114,50 @@ def require_text(document: dict, dotted: str) -> str:
     return current
 
 
+def record_document(text: str, path: Path) -> dict:
+    if path.suffix.lower() not in {".md", ".markdown"}:
+        return yaml.load(text, Loader=UniqueKeyLoader)
+    lines = text.splitlines(keepends=True)
+    starts = [index for index, line in enumerate(lines) if YAML_FENCE.fullmatch(line.rstrip("\r\n"))]
+    if len(starts) != 1:
+        raise RecordError("acceptance Markdown must contain exactly one ```yaml fence")
+    start = starts[0] + 1
+    ends = [
+        index
+        for index in range(start, len(lines))
+        if FENCE_CLOSE.fullmatch(lines[index].rstrip("\r\n"))
+    ]
+    if not ends:
+        raise RecordError("acceptance Markdown YAML fence is not closed")
+    end = ends[0]
+    if any(YAML_FENCE.fullmatch(line.rstrip("\r\n")) for line in lines[end + 1 :]):
+        raise RecordError("acceptance Markdown must contain exactly one YAML record")
+    document = yaml.load("".join(lines[start:end]), Loader=UniqueKeyLoader)
+    if not isinstance(document, dict):
+        raise RecordError("acceptance record must be a YAML mapping")
+    return document
+
+
+def has_null(value: object) -> bool:
+    if value is None:
+        return True
+    if isinstance(value, dict):
+        return any(has_null(item) for item in value.values())
+    if isinstance(value, list):
+        return any(has_null(item) for item in value)
+    return False
+
+
+def scrub_notes(value: object) -> object:
+    if isinstance(value, dict):
+        return {
+            key: scrub_notes(item) for key, item in value.items() if key != "notes"
+        }
+    if isinstance(value, list):
+        return [scrub_notes(item) for item in value]
+    return value
+
+
 def validate_record(
     path: Path,
     *,
@@ -127,11 +173,8 @@ def validate_record(
     text = path.read_text(encoding="utf-8")
     if re.search(r"(?m)^(?:<<<<<<< |=======$|>>>>>>> )", text):
         raise RecordError("acceptance record contains unresolved merge markers")
-    placeholder_scope = re.sub(r"(?ms)^notes:\n(?:  - .*\n)*", "", text)
-    if PLACEHOLDER.search(placeholder_scope):
-        raise RecordError("acceptance record contains a placeholder")
     try:
-        document = yaml.load(text, Loader=UniqueKeyLoader)
+        document = record_document(text, path)
     except RecordError:
         raise
     except yaml.YAMLError as error:
@@ -140,8 +183,16 @@ def validate_record(
         raise RecordError("acceptance record must be a YAML mapping")
     if document.get("status") != "passed":
         raise RecordError("physical Windows acceptance record is not marked passed")
-    if re.search(r"(?m)^\s*[^#\n]+:[ \t]+(?:null|~)[ \t]*$", text):
+    if has_null(document.get("results")):
         raise RecordError("acceptance record contains an empty null field")
+    notes = document.get("notes")
+    if "notes" in document and (
+        notes is None or (isinstance(notes, str) and notes in {"null", "~"})
+    ):
+        raise RecordError("acceptance record has a null notes field")
+    normalized = yaml.safe_dump(scrub_notes(document), sort_keys=False)
+    if PLACEHOLDER.search(normalized):
+        raise RecordError("acceptance record contains a placeholder")
     expected = {
         "release_tag": release_tag,
         "release_commit": release_commit,

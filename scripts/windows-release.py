@@ -4,7 +4,9 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import importlib.util
+import json
 import re
 import sys
 from dataclasses import dataclass
@@ -61,6 +63,7 @@ COMMANDS = (
     "blocked-notes",
     "promote-section",
     "validate-record",
+    "verify-release-assets",
     "verify-artifact-manifest",
 )
 SEMVER_TAG = re.compile(
@@ -125,16 +128,9 @@ def validate_promotion(
     )
 
 
-def append_blocked_notes(
-    path: Path,
-    gate: AcceptanceGate,
-    *,
-    preserve_promoted: bool = False,
-) -> None:
+def append_blocked_notes(path: Path, gate: AcceptanceGate) -> None:
     if gate.passed:
         raise ReleaseGateError("blocked release notes require a closed acceptance gate")
-    if preserve_promoted and has_promoted_section(path.read_text(encoding="utf-8")):
-        return
     rewrite_section(
         path,
         "Windows 11 x64 is a **Windows build** in this repository. A Windows build "
@@ -177,24 +173,6 @@ def heading_ranges(text: str) -> list[tuple[int, int, str]]:
     return headings
 
 
-def has_promoted_section(text: str) -> bool:
-    headings = heading_ranges(text)
-    for index, (start, end, heading) in enumerate(headings):
-        if not SECTION_HEADING.fullmatch(heading):
-            continue
-        section_end = headings[index + 1][0] if index + 1 < len(headings) else len(text)
-        section = text[start:section_end]
-        return (
-            "Windows 11 x64 is a **Supported platform** for this Release."
-            in section
-            and re.search(r"(?m)^- Release tag: `+v[^`\n]+`+$", section) is not None
-            and re.search(r"(?m)^- Acceptance record: `+[^\n]+`+ at `+[0-9a-f]{40}`+$", section)
-            is not None
-            and SMARTSCREEN in section
-        )
-    return False
-
-
 def code_span(value: str) -> str:
     longest = max((len(run) for run in re.findall(r"`+", value)), default=0)
     delimiter = "`" * (longest + 1)
@@ -205,15 +183,12 @@ def code_span(value: str) -> str:
 def rewrite_section(path: Path, body: str) -> None:
     text = path.read_text(encoding="utf-8").rstrip()
     headings = heading_ranges(text)
-    target_index = next(
-        (
-            index
-            for index, (_start, _end, heading) in enumerate(headings)
-            if SECTION_HEADING.fullmatch(heading)
-        ),
-        None,
-    )
-    if target_index is None:
+    target_indices = [
+        index
+        for index, (_start, _end, heading) in enumerate(headings)
+        if SECTION_HEADING.fullmatch(heading)
+    ]
+    if not target_indices:
         separator = "\n\n" if text else ""
         path.write_text(
             f"{text}{separator}{SECTION}\n\n{body.rstrip()}\n",
@@ -221,15 +196,30 @@ def rewrite_section(path: Path, body: str) -> None:
         )
         return
 
-    start = headings[target_index][0]
-    suffix_start = (
-        headings[target_index + 1][0]
-        if target_index + 1 < len(headings)
-        else None
-    )
-    prefix = text[:start].rstrip()
-    suffix = text[suffix_start:].strip() if suffix_start is not None else ""
-    parts = [part for part in (prefix, f"{SECTION}\n\n{body.rstrip()}", suffix) if part]
+    first_start = headings[target_indices[0]][0]
+    prefix = text[:first_start].rstrip()
+    between: list[str] = []
+    cursor = 0
+    for position, target_index in enumerate(target_indices):
+        start = headings[target_index][0]
+        end = (
+            headings[target_index + 1][0]
+            if target_index + 1 < len(headings)
+            else len(text)
+        )
+        if position == 0:
+            cursor = end
+        else:
+            chunk = text[cursor:start].strip()
+            if chunk:
+                between.append(chunk)
+            cursor = end
+    suffix = text[cursor:].strip() if cursor < len(text) else ""
+    parts = [
+        part
+        for part in (prefix, f"{SECTION}\n\n{body.rstrip()}", *between, suffix)
+        if part
+    ]
     path.write_text("\n\n".join(parts) + "\n", encoding="utf-8")
 
 
@@ -272,10 +262,7 @@ def validate_record_binding(
     sys.modules[module_spec.name] = module
     module_spec.loader.exec_module(module)
     try:
-        document = module.yaml.load(
-            path.read_text(encoding="utf-8"),
-            Loader=module.UniqueKeyLoader,
-        )
+        document = module.record_document(path.read_text(encoding="utf-8"), path)
     except Exception as error:
         raise ReleaseGateError(f"cannot read acceptance record: {error}") from error
     validate_promotion(
@@ -287,13 +274,136 @@ def validate_record_binding(
     )
 
 
+def file_digest(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as file:
+        for chunk in iter(lambda: file.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def windows_asset_name(name: str) -> bool:
+    lowered = name.lower()
+    return (
+        lowered.endswith((".exe", ".msi", ".sha", ".sha256", ".sha256sum"))
+        or "windows" in lowered
+    )
+
+
+def local_release_assets(local_dir: Path, kind: str) -> list[str]:
+    if kind == "linux":
+        names = sorted(
+            path.name
+            for path in local_dir.iterdir()
+            if path.is_file() and (path.suffix == ".deb" or path.name == "SHA256SUMS")
+        )
+        if len([name for name in names if name.endswith(".deb")]) != 1:
+            raise ReleaseGateError("local Linux release must contain exactly one deb")
+        if "SHA256SUMS" not in names:
+            raise ReleaseGateError("local Linux release is missing SHA256SUMS")
+        return names
+
+    names = sorted(
+        path.name
+        for path in local_dir.iterdir()
+        if path.is_file() and windows_asset_name(path.name)
+    )
+    expected_suffixes = (".exe", ".msi")
+    if (
+        len(names) != 4
+        or not any(name.endswith(expected_suffixes[0]) for name in names)
+        or not any(name.endswith(expected_suffixes[1]) for name in names)
+        or "windows-x64-SHA256SUMS" not in names
+        or "windows-x64-build.json" not in names
+    ):
+        raise ReleaseGateError(
+            "local Windows release must contain exactly the exe, MSI, checksum, "
+            "and build manifests"
+        )
+    return names
+
+
+def verify_release_assets(
+    *,
+    kind: str,
+    local_dir: Path,
+    remote_dir: Path | None,
+    remote_names_file: Path,
+    release_tag: str | None = None,
+    release_commit: str | None = None,
+) -> str:
+    local_names = local_release_assets(local_dir, kind)
+    remote_names = {
+        line.strip()
+        for line in remote_names_file.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    }
+    unexpected_windows = sorted(
+        name
+        for name in remote_names
+        if windows_asset_name(name) and name not in local_names
+    )
+    if unexpected_windows:
+        raise ReleaseGateError(
+            "Release contains unexpected Windows assets: "
+            + ", ".join(unexpected_windows)
+        )
+
+    present = sorted(name for name in local_names if name in remote_names)
+    if kind == "linux":
+        if present != local_names:
+            missing = sorted(set(local_names) - set(present))
+            raise ReleaseGateError(
+                "existing Release is missing Linux assets: " + ", ".join(missing)
+            )
+        if remote_dir is None:
+            raise ReleaseGateError("Linux release verification requires downloaded assets")
+        for name in local_names:
+            local = local_dir / name
+            remote = remote_dir / name
+            if not remote.is_file() or file_digest(local) != file_digest(remote):
+                raise ReleaseGateError(
+                    f"existing Linux Release asset does not match local build: {name}"
+                )
+        sums = (remote_dir / "SHA256SUMS").read_text(encoding="utf-8")
+        if sums != (local_dir / "SHA256SUMS").read_text(encoding="utf-8"):
+            raise ReleaseGateError("existing Linux checksum manifest is stale")
+        return "linux-assets-verified"
+
+    if not present:
+        return "windows-assets-absent"
+    if len(present) != len(remote_names) or present != local_names:
+        raise ReleaseGateError(
+            "existing Windows Release assets are incomplete; refusing to overwrite"
+        )
+    if remote_dir is None:
+        raise ReleaseGateError("Windows release verification requires downloaded assets")
+    if not release_tag or not release_commit:
+        raise ReleaseGateError("Windows asset verification requires release binding")
+    for name in local_names:
+        local = local_dir / name
+        remote = remote_dir / name
+        if not remote.is_file() or file_digest(local) != file_digest(remote):
+            raise ReleaseGateError(
+                f"existing Windows Release asset does not match verified build: {name}"
+            )
+    verify_artifact_manifest(
+        remote_dir / "windows-x64-build.json",
+        release_commit=release_commit,
+    )
+    manifest = json.loads(
+        (remote_dir / "windows-x64-build.json").read_text(encoding="utf-8")
+    )
+    if release_tag not in str(manifest.get("physical_acceptance", "")):
+        raise ReleaseGateError("existing Windows manifest is bound to another tag")
+    return "windows-assets-verified"
+
+
 def verify_artifact_manifest(
     path: Path,
     *,
     release_commit: str,
 ) -> None:
-    import json
-
     manifest = json.loads(path.read_text(encoding="utf-8"))
     if not manifest.get("supported") or not manifest.get("release_artifact"):
         raise ReleaseGateError("promotion did not produce Supported artifacts")
@@ -317,7 +427,6 @@ def main() -> None:
     subcommands = parser.add_subparsers(dest="command", required=True)
     blocked_parser = subcommands.add_parser("blocked-notes")
     blocked_parser.add_argument("path", type=Path)
-    blocked_parser.add_argument("--preserve-promoted", action="store_true")
     block_parser = subcommands.add_parser("promote-section")
     block_parser.add_argument("path", type=Path)
     block_parser.add_argument("--record", required=True)
@@ -327,17 +436,20 @@ def main() -> None:
     validate_parser.add_argument("--record", required=True, type=Path)
     validate_parser.add_argument("--release-tag", required=True)
     validate_parser.add_argument("--release-commit", required=True)
+    assets_parser = subcommands.add_parser("verify-release-assets")
+    assets_parser.add_argument("--kind", choices=("linux", "windows"), required=True)
+    assets_parser.add_argument("--local-dir", type=Path, required=True)
+    assets_parser.add_argument("--remote-dir", type=Path)
+    assets_parser.add_argument("--remote-names", type=Path, required=True)
+    assets_parser.add_argument("--release-tag")
+    assets_parser.add_argument("--release-commit")
     manifest_parser = subcommands.add_parser("verify-artifact-manifest")
     manifest_parser.add_argument("--manifest", required=True, type=Path)
     manifest_parser.add_argument("--release-commit", required=True)
     arguments = parser.parse_args()
 
     if arguments.command == "blocked-notes":
-        append_blocked_notes(
-            arguments.path,
-            AcceptanceGate(False, None),
-            preserve_promoted=arguments.preserve_promoted,
-        )
+        append_blocked_notes(arguments.path, AcceptanceGate(False, None))
     elif arguments.command == "promote-section":
         append_promoted_section(
             arguments.path,
@@ -354,6 +466,19 @@ def main() -> None:
             )
         except ReleaseGateError as error:
             raise SystemExit(f"Windows promotion record failed: {error}") from error
+    elif arguments.command == "verify-release-assets":
+        try:
+            state = verify_release_assets(
+                kind=arguments.kind,
+                local_dir=arguments.local_dir,
+                remote_dir=arguments.remote_dir,
+                remote_names_file=arguments.remote_names,
+                release_tag=arguments.release_tag,
+                release_commit=arguments.release_commit,
+            )
+        except ReleaseGateError as error:
+            raise SystemExit(f"Release asset verification failed: {error}") from error
+        print(state)
     else:
         try:
             verify_artifact_manifest(

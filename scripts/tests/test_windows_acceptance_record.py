@@ -114,6 +114,7 @@ class AcceptanceRecordTest(unittest.TestCase):
         self.assertEqual(text.count("output_summary: null"), 36)
         self.assertEqual(text.count("evidence: null"), 36)
         self.assertIn("original: {x: null, y: null, width: null, height: null}", text)
+        self.assertEqual(text.count("```yaml"), 1)
 
     def test_template_cannot_be_renamed_into_a_passed_record(self) -> None:
         module = load_module()
@@ -129,6 +130,42 @@ class AcceptanceRecordTest(unittest.TestCase):
             with self.assertRaisesRegex(
                 module.RecordError, "null|completed|hash|placeholder|YAML"
             ):
+                module.validate_record(path, **self.record_arguments())
+
+    def test_markdown_fenced_record_uses_only_yaml_block(self) -> None:
+        module = load_module()
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "record.md"
+            path.write_text(
+                "# Acceptance\n\n"
+                "Intro text that is not YAML.\n\n"
+                "```yaml\n"
+                + complete_record()
+                + "```\n\n## Appendix\n\nNot part of the record.\n",
+                encoding="utf-8",
+            )
+            module.validate_record(path, **self.record_arguments())
+
+    def test_markdown_record_requires_exactly_one_yaml_fence(self) -> None:
+        module = load_module()
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "record.md"
+            path.write_text(
+                "# Acceptance\n\n" + complete_record(),
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(module.RecordError, "exactly one"):
+                module.validate_record(path, **self.record_arguments())
+
+            path.write_text(
+                "```yaml\n"
+                + complete_record()
+                + "```\n```yaml\n"
+                + complete_record()
+                + "```\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(module.RecordError, "exactly one"):
                 module.validate_record(path, **self.record_arguments())
 
     def test_complete_passed_record_is_accepted(self) -> None:
@@ -771,7 +808,7 @@ class AcceptanceRecordTest(unittest.TestCase):
             path.write_text(
                 complete_record().replace(
                     "https://evidence.invalid/linux-x11-acceptance.log",
-                    "evidence: TBD",
+                    "TBD",
                 ),
                 encoding="utf-8",
             )

@@ -7,11 +7,14 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   windows-build:
     name: Windows build (internal)
     runs-on: windows-latest
-    continue-on-error: true
     permissions:
       contents: read
     steps:
@@ -79,7 +82,6 @@ jobs:
   build:
     name: Linux Supported release
     runs-on: ubuntu-22.04
-    continue-on-error: true
     environment: release
     permissions:
       contents: read
@@ -148,7 +150,7 @@ jobs:
         with:
           name: wcenter-release
           path: dist
-      - name: Create GitHub Release
+      - name: Publish or verify immutable Linux Release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -157,12 +159,21 @@ jobs:
             dist/SHA256SUMS
           )
           if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
-            gh release upload "${GITHUB_REF_NAME}" "${assets[@]}" --clobber
+            existing_dir=$(mktemp -d)
+            gh release download "${GITHUB_REF_NAME}" \
+              --pattern "wcenter_*_amd64.deb" \
+              --pattern "SHA256SUMS" \
+              --dir "$existing_dir"
+            gh release view "${GITHUB_REF_NAME}" --json assets \
+              --jq '.assets[].name' >/tmp/linux-release-assets.txt
+            python3 ./scripts/windows-release.py verify-release-assets \
+              --kind linux \
+              --local-dir dist \
+              --remote-dir "$existing_dir" \
+              --remote-names /tmp/linux-release-assets.txt
             existing_notes=$(mktemp)
             gh release view "${GITHUB_REF_NAME}" --json body --jq .body > "$existing_notes"
-            python3 ./scripts/windows-release.py blocked-notes \
-              "$existing_notes" \
-              --preserve-promoted
+            python3 ./scripts/windows-release.py blocked-notes "$existing_notes"
             gh release edit "${GITHUB_REF_NAME}" --notes-file "$existing_notes"
           else
             gh release create "${GITHUB_REF_NAME}" \

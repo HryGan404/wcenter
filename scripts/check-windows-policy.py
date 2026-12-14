@@ -13,8 +13,13 @@ from pathlib import Path
 FORBIDDEN_DEPENDENCIES = {
     "appindicator3",
     "dbus",
+    "fd-lock",
+    "fs2",
     "gtk",
     "libdbus-sys",
+    "libc",
+    "nix",
+    "rustix",
     "webkit2gtk",
     "webview2",
     "wry",
@@ -27,10 +32,18 @@ FORBIDDEN_DEPENDENCIES = {
 
 SOURCE_PATTERNS = {
     "dbus": re.compile(r"\b(?:dbus|libdbus)\b", re.IGNORECASE),
+    "fd-lock": re.compile(r"\bfd[_-]lock\b", re.IGNORECASE),
+    "fs2": re.compile(r"\bfs2::|\bFileExt::lock_(?:exclusive|shared)\b"),
     "gtk": re.compile(r"\b(?:gtk|appindicator)\b", re.IGNORECASE),
     "libc": re.compile(r"\blibc::"),
+    "nix::": re.compile(r"\bnix::"),
+    "rustix::": re.compile(r"\brustix::"),
     "std::os::fd": re.compile(r"std::os::fd"),
     "std::os::unix": re.compile(r"std::os::unix"),
+    "unix-lock": re.compile(
+        r"(?i)(?:\bflock\s*\(|\bfcntl\s*\(|\blockf\s*\(|"
+        r"\bFileExt::lock_(?:exclusive|shared)\b)"
+    ),
     "webview2": re.compile(r"\bwebview2\b", re.IGNORECASE),
     "wry": re.compile(r"\bwry\b", re.IGNORECASE),
     "x11": re.compile(r"(?:\buse\s+(?:x11|x11rb)\b|\bx11rb::|\bx11rb\s*=)", re.IGNORECASE),

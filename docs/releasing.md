@@ -69,10 +69,11 @@ For each release:
 
 The release workflow rebuilds from the locked inputs on Ubuntu 22.04, runs the
 same checks, installs and executes the deb, creates `SHA256SUMS`, and only then
-creates or updates the GitHub Release. Re-running a tag workflow replaces the
-Linux deb and checksum assets in place. If the tag, crate version, README
-download example, or changelog section disagree, the workflow fails before
-publishing.
+creates the GitHub Release. If the Release already exists, the workflow verifies
+that its Linux asset names, files, and checksum manifest exactly match the local
+build; it never replaces Linux assets. A mismatch fails the workflow. If the
+tag, crate version, README download example, or changelog section disagree, the
+workflow fails before publishing.
 
 Users install the deb with:
 
@@ -100,9 +101,11 @@ the checksum manifest, and internal build manifest, and only then uploads the
 exe, MSI, checksum manifest, and build manifest to the existing GitHub Release.
 
 This second phase is authorized through the protected `release` environment.
-Re-running it replaces the same Windows assets and rewrites the Windows section
-of the release notes idempotently. Do not run it merely because hosted Windows
-CI passed.
+The workflow verifies the tag run's Windows job conclusion and unexpired
+artifact, then uploads Windows assets only when none exist. Re-running it
+verifies the same Windows assets byte-for-byte instead of replacing them, and
+rewrites the Windows section of the release notes idempotently. It never touches
+Linux assets. Do not run it merely because hosted Windows CI passed.
 
 ## AppImage
 

@@ -25,6 +25,11 @@ internal Windows artifact from the release tag's successful `Release` workflow
 run, and verifies the exe/MSI hashes against both the record and internal build
 manifest. The record may be committed after the release tag.
 
+For this Markdown template, `acceptance_record` must point to this file in the
+selected promotion commit. The validator reads exactly one fenced `yaml` block;
+the surrounding Markdown and its unattended checklist are not parsed as part of
+the machine-readable record.
+
 `release_tag` must match the input tag, and `release_commit` must equal the
 dereferenced `refs/tags/<tag>^{commit}`. The record commit is not required to
 equal the release commit. The record must be committed in the manually selected
@@ -288,5 +293,6 @@ The geometry check must include original and target rectangles, Display/work-are
 rectangles, and scale; widths and heights must match and the target center must
 be within 2 px of the Work-area center. Keep `linux_regression` as a non-empty
 list with a command, summary, evidence, and hash. Commit the record in any later
-documentation commit and pass its repository-relative path to the promotion
-workflow. Incomplete or failed acceptance keeps the gate closed.
+documentation commit and pass this Markdown file's repository-relative path to
+the promotion workflow; do not paste the YAML block directly into the workflow
+input. Incomplete or failed acceptance keeps the gate closed.

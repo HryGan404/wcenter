@@ -306,14 +306,18 @@ def main() -> None:
     release_workflow = (repo / ".github/workflows/release.yml").read_text(encoding="utf-8")
     for expected in (
         "blocked-notes dist/release-notes.md",
-        "--preserve-promoted",
         "gh release create",
+        "gh release download",
+        "verify-release-assets",
         "wcenter_*_amd64.deb",
-        "gh release upload",
-        "--clobber",
+        "concurrency:",
     ):
         if expected not in release_workflow:
             fail(f"Release workflow is missing Windows gate fragment: {expected}")
+    if "continue-on-error" in release_workflow:
+        fail("Release jobs must propagate failures")
+    if "gh release upload" in release_workflow or "--clobber" in release_workflow:
+        fail("Tag release must not replace existing assets")
     if "tags: [\"v*\"]" not in release_workflow:
         fail("Release workflow must run from a version tag")
     if (
@@ -327,8 +331,6 @@ def main() -> None:
         fail("Linux Release publishing must not depend on the Windows build")
     if "    needs: [build, windows-build]" in publish_job:
         fail("Linux Release publishing must not depend on the Windows build")
-    if release_workflow.count("    continue-on-error: true\n") != 2:
-        fail("Template jobs must not cancel each other through matrix fail-fast")
     promotion = (repo / ".github/workflows/windows-promotion.yml").read_text(
         encoding="utf-8"
     )
@@ -338,19 +340,18 @@ def main() -> None:
         "acceptance_record:",
         "refs/tags/${TAG_NAME}^{commit}",
         "gh run download",
-        "gh run view",
-        "Internal Windows artifact run:",
         "windows-build-internal",
         "--release-tag",
         "--release-commit",
         "--evidence-root",
-        '--commit "$TAG_COMMIT"',
-        "tee /tmp/windows-release-run.json",
-        "headBranch",
-        ".headBranch == $tag",
+        "actions/workflows/release.yml/runs?head_sha=",
+        "TAG_COMMIT=\"$TAG_COMMIT\"",
+        ".head_branch == env.TAG_NAME",
+        "actions/runs/${run_id}/jobs",
+        "actions/runs/${run_id}/artifacts",
         "gh release upload",
-        "--clobber",
         "gh release download",
+        "windows-x64-build.json",
         "sha256sum -c windows-x64-SHA256SUMS",
         "promote-section",
         "validate-record",
@@ -361,8 +362,12 @@ def main() -> None:
     ):
         if expected not in promotion:
             fail(f"Windows promotion workflow is missing {expected}")
-    if "expected exactly one" in promotion:
-        fail("Windows promotion must select one current successful tag run")
+    if "gh run list" in promotion or "displayTitle" in promotion:
+        fail("Windows promotion must use the stable Actions API fields")
+    if "--clobber" in promotion:
+        fail("Windows promotion must never replace existing release assets")
+    if "Windows build (internal)" not in promotion:
+        fail("Windows promotion must verify the Windows build job conclusion")
     if "runs-on: windows-latest" not in release_workflow:
         fail("Release workflow must run the Windows build on windows-latest")
     if "scripts/install-wix.ps1" not in release_workflow:

@@ -178,6 +178,8 @@ def write_acceptance_record(
         for check_id in record_module.REQUIRED_CHECK_IDS
     )
     path.write_text(
+        "# Physical acceptance\n\n"
+        "```yaml\n"
         "status: passed\n"
         f"release_tag: {release_tag}\n"
         "platform: Windows 11 x64\n"
@@ -208,7 +210,8 @@ def write_acceptance_record(
         "    command: cargo test --all-targets --locked\n"
         "    output_summary: Linux X11 acceptance passed\n"
         f"    sha256: \"{'2' * 64}\"\n"
-        "notes: []\n",
+        "notes: []\n"
+        "```\n",
         encoding="utf-8",
     )
 
