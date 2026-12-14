@@ -111,6 +111,7 @@ jobs:
           WCENTER_WINDOWS_PHYSICAL_ACCEPTANCE_PASSED: ${{ inputs.windows_11_physical_acceptance_passed || 'false' }}
           WCENTER_WINDOWS_ACCEPTANCE_RECORD: ${{ inputs.windows_11_acceptance_record }}
           GITHUB_EVENT_NAME: ${{ github.event_name }}
+          GITHUB_SHA: ${{ github.sha }}
         run: |
           python3 ./scripts/windows-release.py gate --github-output
           if [[ "${{ inputs.windows_11_physical_acceptance_passed || 'false' }}" == "true" ]]; then
@@ -178,7 +179,7 @@ jobs:
         with:
           name: windows-build-internal
           path: windows-dist
-      - name: Require an explicitly committed acceptance record for a commit pin
+      - name: Bind the acceptance record to the exact release commit
         env:
           RECORD: ${{ needs.build.outputs.windows_acceptance_record }}
           RELEASE_EVENT: ${{ github.event_name }}
@@ -187,20 +188,16 @@ jobs:
             echo "accepted Windows artifacts require an explicit workflow_dispatch" >&2
             exit 1
           fi
-          record_path=${RECORD%@*}
-          record_sha=${RECORD##*@}
-          if [[ "$RECORD" != *"@"* || -z "$record_path" || -z "$record_sha" ]]; then
-            echo "accepted Windows artifacts require <path>@<full commit SHA>" >&2
+          if [[ "$RECORD" == *"@"* ]]; then
+            echo "acceptance record input is a path; the exact release SHA is GITHUB_SHA" >&2
             exit 1
           fi
-          if [[ ! "$record_sha" =~ ^[0-9a-f]{40}$ ]]; then
-            echo "acceptance record commit must be a full lowercase SHA" >&2
+          record_path=$RECORD
+          if [[ -z "$record_path" ]]; then
+            echo "accepted Windows artifacts require an acceptance record path" >&2
             exit 1
           fi
-          git cat-file -e "${record_sha}^{commit}" 2>/dev/null || {
-            echo "acceptance record commit is not available in this repository" >&2
-            exit 1
-          }
+          exact_sha=$(git rev-parse HEAD)
           if [[ ! -f "$record_path" ]]; then
             echo "acceptance record is not present in this release commit: $record_path" >&2
             exit 1
@@ -214,22 +211,20 @@ jobs:
             echo "acceptance record differs from the committed release file" >&2
             exit 1
           fi
-          record_at_commit=$(git rev-parse "$record_sha:$record_path" 2>/dev/null) || {
-            echo "acceptance record does not exist at the declared commit" >&2
+          record_at_release=$(git rev-parse "${exact_sha}:$record_path" 2>/dev/null) || {
+            echo "acceptance record does not exist at the exact release SHA" >&2
             exit 1
           }
-          if [[ "$record_blob" != "$record_at_commit" ]]; then
-            echo "acceptance record differs from the declared commit" >&2
+          if [[ "$record_blob" != "$record_at_release" ]]; then
+            echo "acceptance record differs from the exact release SHA" >&2
             exit 1
           fi
-          python3 ./scripts/check-windows-release-record.py "$record_path"
-      - name: Verify and label accepted Windows artifacts
-        run: |
           version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
           python3 ./scripts/check-windows-artifacts.py \
             --dist windows-dist \
             --version "$version" \
-            --physical-acceptance-record "${{ needs.build.outputs.windows_acceptance_record }}" \
+            --acceptance-record "$record_path" \
+            --release-sha "$exact_sha" \
             --write-manifest
       - uses: actions/upload-artifact@v4
         with:

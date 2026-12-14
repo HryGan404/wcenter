@@ -17,21 +17,26 @@ after every required check below has a recorded result.
 For an accepted release, dispatch the Release workflow from the release tag with:
 
 - `windows_11_physical_acceptance_passed=true`
-- `windows_11_acceptance_record=<path>@<full commit SHA>`
+- `windows_11_acceptance_record=<path>`
 
 The record input must identify concrete evidence available in the release
 commit. The gate input is an explicit human assertion; it is not a certificate
 created by CI. Do not set it merely because Windows CI passed.
 
-For a commit-pinned record path, use `<path>@<full commit SHA>`. The release
-workflow requires the path to exist and the record to contain the literal line
-`status: passed`. It does not fetch remote records. A tag push has no gate
-inputs, so a tag alone can never mark Windows as Supported.
+The record is read from the exact release commit checked out by the workflow.
+Its `release_sha` must equal `GITHUB_SHA`; an older equivalent blob is not
+accepted. A tag push has no gate inputs, so a tag alone can never mark Windows
+as Supported.
 
 ## Record schema
 
+The YAML block is the machine-readable acceptance record. Every check ID below
+is required exactly once.
+
 ```yaml
 status: not-performed
+platform: Windows 11 x64
+release_sha: null
 tested_at: null
 tester: null
 windows:
@@ -49,18 +54,116 @@ displays:
   scale_factors: null
   taskbar_configuration: null
 results:
-  applications: []
-  eligibility: []
-  trigger: []
-  geometry: []
-  responsiveness: []
-  explorer_restart: []
-  cli_and_single_instance: []
-  autostart: []
-  installation: []
-  diagnostics: []
-  unsigned_smartscreen: []
-linux_regression: []
+  - id: application-classic-win32
+    result: incomplete
+    evidence: null
+  - id: application-explorer
+    result: incomplete
+    evidence: null
+  - id: application-modern-uwp-winui
+    result: incomplete
+    evidence: null
+  - id: application-terminal
+    result: incomplete
+    evidence: null
+  - id: application-browser
+    result: incomplete
+    evidence: null
+  - id: application-electron
+    result: incomplete
+    evidence: null
+  - id: eligibility-maximized
+    result: incomplete
+    evidence: null
+  - id: eligibility-fullscreen
+    result: incomplete
+    evidence: null
+  - id: eligibility-minimized-hidden
+    result: incomplete
+    evidence: null
+  - id: eligibility-dwm-cloaked
+    result: incomplete
+    evidence: null
+  - id: eligibility-dialog-shell
+    result: incomplete
+    evidence: null
+  - id: eligibility-owned-tool-noactivate
+    result: incomplete
+    evidence: null
+  - id: eligibility-elevated
+    result: incomplete
+    evidence: null
+  - id: eligibility-wcenter-self
+    result: incomplete
+    evidence: null
+  - id: eligibility-snap
+    result: incomplete
+    evidence: null
+  - id: trigger-single-no-repeat
+    result: incomplete
+    evidence: null
+  - id: trigger-caps-num
+    result: incomplete
+    evidence: null
+  - id: trigger-conflict
+    result: incomplete
+    evidence: null
+  - id: trigger-pause
+    result: incomplete
+    evidence: null
+  - id: display-single
+    result: incomplete
+    evidence: null
+  - id: display-multiple-negative
+    result: incomplete
+    evidence: null
+  - id: display-mixed-dpi-taskbar
+    result: incomplete
+    evidence: null
+  - id: display-oversized-spanning
+    result: incomplete
+    evidence: null
+  - id: geometry-two-pixel-and-state
+    result: incomplete
+    evidence: null
+  - id: responsive-window
+    result: incomplete
+    evidence: null
+  - id: explorer-restart
+    result: incomplete
+    evidence: null
+  - id: cli-single-instance
+    result: incomplete
+    evidence: null
+  - id: autostart-portable-msi
+    result: incomplete
+    evidence: null
+  - id: autostart-managed-refusal-repair
+    result: incomplete
+    evidence: null
+  - id: agent-login-startup
+    result: incomplete
+    evidence: null
+  - id: tray-fallback-degradation
+    result: incomplete
+    evidence: null
+  - id: diagnostics-rotation-privacy
+    result: incomplete
+    evidence: null
+  - id: installation-portable-msi-terminal-explorer
+    result: incomplete
+    evidence: null
+  - id: installation-running-daemon
+    result: incomplete
+    evidence: null
+  - id: unsigned-smartscreen
+    result: incomplete
+    evidence: null
+linux_regression:
+  - id: linux-x11-acceptance
+    result: incomplete
+    evidence: null
+    sha256: null
 notes: []
 ```
 
@@ -95,8 +198,12 @@ Record application, observed result, and evidence for every item.
 
 ## Completion
 
-When every item passes, change `status` to `passed`, fill every field, and replace
-the empty result arrays with concrete observations and evidence locations. Then
-commit the completed record and pass its immutable commit-pinned path to the
-Release workflow. Incomplete or failed acceptance leaves `status` at
-`not-performed` or `failed` and keeps the release gate closed.
+When every item passes, change `status` to `passed`, set `result` to exactly
+`"[passed]"`, and replace every evidence placeholder with a concrete observation
+and evidence location. Keep `linux_regression` as a list with at least one
+hashed passing entry. Set `release_sha` to the exact release commit and artifact
+hashes to the computed exe/MSI values. The gate reads the record from
+`GITHUB_SHA`; no separate commit parameter is accepted. Then commit the
+completed record and pass its repository-relative path to the Release workflow.
+Incomplete or failed acceptance leaves `status` at `not-performed` or `failed`
+and keeps the release gate closed.

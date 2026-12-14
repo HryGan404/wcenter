@@ -308,9 +308,12 @@ def main() -> None:
         "windows_11_physical_acceptance_passed",
         "windows_11_acceptance_record",
         "python3 ./scripts/windows-release.py gate --github-output",
+        "GITHUB_SHA: ${{ github.sha }}",
+        "record_at_release=$(git rev-parse \"${exact_sha}:$record_path\"",
         "needs.build.outputs.windows_acceptance_passed == 'true'",
         "blocked-notes dist/release-notes.md",
-        "accepted Windows artifacts require an explicit workflow_dispatch",
+        "--acceptance-record",
+        "--release-sha",
     ):
         if expected not in release_workflow:
             fail(f"Release workflow is missing Windows gate fragment: {expected}")

@@ -50,9 +50,29 @@ def msi_bytes() -> bytes:
     struct.pack_into("<I", data, 0x38, 4096)
     struct.pack_into("<I", data, 0x3C, 0xFFFFFFFE)
     struct.pack_into("<I", data, 0x44, 0xFFFFFFFE)
-    struct.pack_into("<H", data, 512, 6)
-    data[512 + 2 : 512 + 8] = "Win".encode("utf-16le")
-    struct.pack_into("<H", data, 512 + 62, 8)
+    directory = 512
+
+    def entry(
+        index: int,
+        name: str,
+        entry_type: int,
+        child: int,
+        right: int = 0xFFFFFFFF,
+    ) -> None:
+        offset = directory + index * 128
+        encoded = (name + "\0").encode("utf-16le")
+        data[offset : offset + len(encoded)] = encoded
+        struct.pack_into("<H", data, offset + 64, len(encoded))
+        data[offset + 66] = entry_type
+        data[offset + 67] = 1
+        struct.pack_into("<I", data, offset + 68, 0xFFFFFFFF)
+        struct.pack_into("<I", data, offset + 72, right)
+        struct.pack_into("<I", data, offset + 76, child)
+
+    entry(0, "Root Entry", 5, 1)
+    entry(1, "_Tables", 2, 3, right=2)
+    entry(2, "Win", 2, 0xFFFFFFFF)
+    entry(3, "SummaryInformation", 2, 0xFFFFFFFF)
     return bytes(data)
 
 
@@ -70,7 +90,69 @@ def write_dist(dist: Path) -> tuple[Path, Path, Path]:
     return exe, msi, sums
 
 
+def write_acceptance_record(
+    path: Path,
+    exe: Path,
+    msi: Path,
+    *,
+    release_sha: str = "a" * 40,
+    version: str = "0.1.0",
+) -> None:
+    module = importlib.util.spec_from_file_location(
+        "record_for_artifacts", ROOT / "scripts/check-windows-release-record.py"
+    )
+    if module is None or module.loader is None:
+        raise RuntimeError("cannot load record checker")
+    record_module = importlib.util.module_from_spec(module)
+    sys.modules[module.name] = record_module
+    module.loader.exec_module(record_module)
+    checks = "\n".join(
+        f"  - id: {check_id}\n"
+        '    result: "[passed]"\n'
+        f"    evidence: evidence-{check_id}"
+        for check_id in record_module.REQUIRED_CHECK_IDS
+    )
+    path.write_text(
+        "status: passed\n"
+        "platform: Windows 11 x64\n"
+        f"release_sha: {release_sha}\n"
+        "tested_at: 2026-12-15T00:00:00Z\n"
+        "tester: Tester\n"
+        "windows:\n"
+        "  edition: Windows 11 Pro\n"
+        "  build: 26100\n"
+        "  architecture: x64\n"
+        "  physical_hardware: documented laptop\n"
+        "artifact:\n"
+        f"  version: {version}\n"
+        f"  exe_sha256: \"{hashlib.sha256(exe.read_bytes()).hexdigest()}\"\n"
+        f"  msi_sha256: \"{hashlib.sha256(msi.read_bytes()).hexdigest()}\"\n"
+        "displays:\n"
+        "  count: 2\n"
+        "  arrangement: side-by-side\n"
+        "  scale_factors: 100, 150\n"
+        "  taskbar_configuration: primary only\n"
+        "results:\n"
+        f"{checks}\n"
+        "linux_regression:\n"
+        "  - id: linux-x11-acceptance\n"
+        '    result: "[passed]"\n'
+        "    evidence: linux-x11-acceptance.log\n"
+        f"    sha256: \"{'2' * 64}\"\n"
+        "notes: []\n",
+        encoding="utf-8",
+    )
+
+
 class ArtifactChecksTest(unittest.TestCase):
+    def test_msi_magic_is_rejected_when_cfb_header_is_not_real(self) -> None:
+        module = load_module()
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "wcenter.msi"
+            path.write_bytes(bytes.fromhex("d0cf11e0a1b11ae1") + b"\0" * 504)
+            with self.assertRaisesRegex(module.ArtifactError, "compound-file|MSI"):
+                module.inspect_msi(path)
+
     def test_gui_subsystem_pe_is_accepted(self) -> None:
         module = load_module()
         with tempfile.TemporaryDirectory() as directory:
@@ -108,11 +190,13 @@ class ArtifactChecksTest(unittest.TestCase):
             )
 
             exe, msi, sums = write_dist(dist)
+            write_acceptance_record(dist / "acceptance.md", exe, msi)
             module.verify_artifacts(
                 dist,
                 "0.1.0",
                 write_manifest=True,
-                physical_acceptance_record="docs/windows-11-physical-acceptance.md@abc123",
+                acceptance_record=dist / "acceptance.md",
+                release_sha="a" * 40,
             )
             accepted = json.loads(
                 (dist / "windows-x64-build.json").read_text(encoding="utf-8")
@@ -123,7 +207,7 @@ class ArtifactChecksTest(unittest.TestCase):
             self.assertTrue(accepted["release_artifact"])
             self.assertEqual(
                 accepted["physical_acceptance"],
-                "docs/windows-11-physical-acceptance.md@abc123",
+                "acceptance.md@" + "a" * 40,
             )
 
             sums.write_text(
@@ -135,9 +219,111 @@ class ArtifactChecksTest(unittest.TestCase):
                 module.verify_artifacts(
                     dist,
                     "0.1.0",
-                    physical_acceptance_record=(
-                        "docs/windows-11-physical-acceptance.md@abc123"
-                    ),
+                    acceptance_record=dist / "acceptance.md",
+                    release_sha="a" * 40,
+                )
+
+    def test_supported_label_requires_exact_record_hashes(self) -> None:
+        module = load_module()
+        with tempfile.TemporaryDirectory() as directory:
+            dist = Path(directory)
+            exe, msi, _sums = write_dist(dist)
+            record = dist / "acceptance.md"
+            write_acceptance_record(record, exe, msi)
+            original = record.read_text(encoding="utf-8")
+
+            for label, replacement in (
+                ("version", "  version: 0.1.0\n"),
+                ("exe", f"  exe_sha256: \"{'0' * 64}\"\n"),
+                ("msi", f"  msi_sha256: \"{'1' * 64}\"\n"),
+            ):
+                with self.subTest(label=label):
+                    if label == "version":
+                        broken = original.replace("  version: 0.1.0", "  version: 9.9.9")
+                    else:
+                        actual = hashlib.sha256(
+                            (exe if label == "exe" else msi).read_bytes()
+                        ).hexdigest()
+                        broken = original.replace(
+                            f"  {label}_sha256: \"{actual}\"",
+                            replacement,
+                        )
+                    record.write_text(broken, encoding="utf-8")
+                    with self.assertRaisesRegex(
+                        module.ArtifactError, "acceptance record|does not match"
+                    ):
+                        module.verify_artifacts(
+                            dist,
+                            "0.1.0",
+                            write_manifest=True,
+                            acceptance_record=record,
+                            release_sha="a" * 40,
+                        )
+            record.write_text(original, encoding="utf-8")
+            module.verify_artifacts(
+                dist,
+                "0.1.0",
+                write_manifest=True,
+                acceptance_record=record,
+                release_sha="a" * 40,
+            )
+
+    def test_manual_acceptance_label_is_rejected(self) -> None:
+        module = load_module()
+        with tempfile.TemporaryDirectory() as directory:
+            dist = Path(directory)
+            write_dist(dist)
+            with self.assertRaisesRegex(module.ArtifactError, "validated acceptance"):
+                module.verify_artifacts(
+                    dist,
+                    "0.1.0",
+                    write_manifest=True,
+                    physical_acceptance_record="manual-label",
+                )
+
+    def test_record_validator_failure_is_not_reported_as_supported(self) -> None:
+        module = load_module()
+        with tempfile.TemporaryDirectory() as directory:
+            dist = Path(directory)
+            write_dist(dist)
+            record = dist / "acceptance.md"
+            record.write_text("status: passed\n", encoding="utf-8")
+            with self.assertRaisesRegex(module.ArtifactError, "record"):
+                module.verify_artifacts(
+                    dist,
+                    "0.1.0",
+                    write_manifest=True,
+                    acceptance_record=record,
+                    release_sha="a" * 40,
+                )
+
+    def test_record_from_another_release_sha_is_rejected(self) -> None:
+        module = load_module()
+        with tempfile.TemporaryDirectory() as directory:
+            dist = Path(directory)
+            exe, msi, _sums = write_dist(dist)
+            record = dist / "acceptance.md"
+            write_acceptance_record(record, exe, msi, release_sha="b" * 40)
+            with self.assertRaisesRegex(module.ArtifactError, "release_sha"):
+                module.verify_artifacts(
+                    dist,
+                    "0.1.0",
+                    write_manifest=True,
+                    acceptance_record=record,
+                    release_sha="a" * 40,
+                )
+
+    def test_acceptance_record_requires_release_sha(self) -> None:
+        module = load_module()
+        with tempfile.TemporaryDirectory() as directory:
+            dist = Path(directory)
+            write_dist(dist)
+            with self.assertRaisesRegex(module.ArtifactError, "release SHA"):
+                module.verify_artifacts(
+                    dist,
+                    "0.1.0",
+                    write_manifest=True,
+                    acceptance_record=dist / "acceptance.md",
                 )
 
     def test_msi_must_be_a_compound_file_with_windows_installer_database(self) -> None:

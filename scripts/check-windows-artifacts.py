@@ -5,10 +5,13 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib.util
 import json
 import struct
 import subprocess
+import sys
 from pathlib import Path
+from typing import Callable
 
 
 class ArtifactError(RuntimeError):
@@ -70,18 +73,25 @@ def inspect_msi(path: Path) -> None:
     directory_offset = (first_directory_sector + 1) * sector_size
     if directory_offset + 64 > len(data):
         raise ArtifactError(f"{path.name} has a truncated MSI directory stream")
-    name_bytes = struct.unpack_from("<H", data, directory_offset + 62)[0]
-    if name_bytes < 2 or name_bytes % 2:
-        raise ArtifactError(f"{path.name} has an invalid MSI directory entry")
-    name_length = name_bytes
-    if directory_offset + 64 + name_length > len(data):
-        raise ArtifactError(f"{path.name} has a truncated MSI directory name")
-    name = (
-        data[directory_offset + 2 : directory_offset + 2 + name_length - 2]
-        .decode("utf-16le", errors="replace")
-        .rstrip("\x00")
-    )
-    if name not in {"Win", "Win64"}:
+    names = []
+    for index in range(4):
+        entry_offset = directory_offset + index * 128
+        if entry_offset + 128 > len(data):
+            raise ArtifactError(f"{path.name} has a truncated MSI directory stream")
+        name_bytes = struct.unpack_from("<H", data, entry_offset + 64)[0]
+        if name_bytes == 0:
+            continue
+        if name_bytes > 64 or name_bytes % 2:
+            raise ArtifactError(f"{path.name} has an invalid MSI directory entry")
+        name_length = name_bytes - 2
+        if entry_offset + 66 + name_length > len(data):
+            raise ArtifactError(f"{path.name} has a truncated MSI directory name")
+        names.append(
+            data[entry_offset : entry_offset + name_length]
+            .decode("utf-16le", errors="strict")
+            .rstrip("\x00")
+        )
+    if "Win" not in names:
         raise ArtifactError(f"{path.name} has no Windows Installer database stream")
 
 
@@ -102,6 +112,35 @@ def read_checksums(path: Path) -> dict[str, str]:
             raise ArtifactError(f"duplicate checksum entry for {name}")
         checksums[name] = digest.lower()
     return checksums
+
+
+def validate_acceptance(
+    path: Path,
+    *,
+    release_sha: str,
+    version: str,
+    exe_sha256: str,
+    msi_sha256: str,
+) -> None:
+    module_spec = importlib.util.spec_from_file_location(
+        "wcenter_acceptance_record",
+        Path(__file__).with_name("check-windows-release-record.py"),
+    )
+    if module_spec is None or module_spec.loader is None:
+        raise ArtifactError("cannot load acceptance record validator")
+    module = importlib.util.module_from_spec(module_spec)
+    sys.modules[module_spec.name] = module
+    module_spec.loader.exec_module(module)
+    try:
+        module.validate_record(
+            path,
+            release_sha=release_sha,
+            version=version,
+            exe_sha256=exe_sha256,
+            msi_sha256=msi_sha256,
+        )
+    except module.RecordError as error:
+        raise ArtifactError(f"physical acceptance record is invalid: {error}") from error
 
 
 def verify_cli(
@@ -191,6 +230,9 @@ def verify_artifacts(
     version: str,
     write_manifest: bool = False,
     physical_acceptance_record: str | None = None,
+    acceptance_record: Path | None = None,
+    release_sha: str | None = None,
+    acceptance_validator: Callable[..., None] | None = None,
 ) -> None:
     exe_name = f"wcenter-{version}-windows-x64.exe"
     msi_name = f"wcenter-{version}-windows-x64.msi"
@@ -215,7 +257,30 @@ def verify_artifacts(
         if actual[name] != expected:
             raise ArtifactError(f"hash mismatch for {name}")
 
-    accepted = bool(physical_acceptance_record)
+    if acceptance_record is not None:
+        if not release_sha:
+            raise ArtifactError("acceptance record requires the release SHA")
+        if not acceptance_record.is_file():
+            raise ArtifactError("acceptance record does not exist")
+        validator = acceptance_validator or validate_acceptance
+        try:
+            validator(
+                acceptance_record,
+                release_sha=release_sha,
+                version=version,
+                exe_sha256=actual[exe_name],
+                msi_sha256=actual[msi_name],
+            )
+        except Exception as error:
+            raise ArtifactError(
+                f"physical acceptance record is invalid: {error}"
+            ) from error
+        physical_acceptance_record = f"{acceptance_record.name}@{release_sha}"
+    elif physical_acceptance_record is not None:
+        raise ArtifactError(
+            "Supported labeling requires a validated acceptance record, not a string"
+        )
+    accepted = physical_acceptance_record is not None
     manifest = build_manifest(actual, version, physical_acceptance_record)
     if write_manifest:
         build_manifest_path.write_text(
@@ -240,14 +305,26 @@ def main() -> None:
     parser.add_argument("--version", required=True)
     parser.add_argument("--write-manifest", action="store_true")
     parser.add_argument("--physical-acceptance-record")
+    parser.add_argument("--acceptance-record", type=Path)
+    parser.add_argument("--release-sha")
     parser.add_argument("--check-cli", action="store_true")
     arguments = parser.parse_args()
+    if arguments.physical_acceptance_record is not None:
+        raise ArtifactError(
+            "Supported labeling requires --acceptance-record with --release-sha"
+        )
+    if arguments.acceptance_record is not None and arguments.release_sha is None:
+        raise ArtifactError("--acceptance-record requires --release-sha")
+    if arguments.release_sha is not None and arguments.acceptance_record is None:
+        raise ArtifactError("--release-sha requires --acceptance-record")
     dist = arguments.dist.resolve()
     verify_artifacts(
         dist,
         arguments.version,
         arguments.write_manifest,
         arguments.physical_acceptance_record,
+        arguments.acceptance_record.resolve() if arguments.acceptance_record else None,
+        arguments.release_sha,
     )
     if arguments.check_cli:
         verify_cli(

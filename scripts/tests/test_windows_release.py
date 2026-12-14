@@ -34,12 +34,14 @@ class WindowsReleaseGateTest(unittest.TestCase):
             module.acceptance_gate("true", "")
 
         gate = module.acceptance_gate(
-            "true", "docs/windows-11-physical-acceptance.md@abc123"
+            "true",
+            "docs/windows-11-physical-acceptance.md",
+            release_sha="abc123",
         )
         self.assertTrue(gate.passed)
         self.assertEqual(
             gate.record,
-            "docs/windows-11-physical-acceptance.md@abc123",
+            "docs/windows-11-physical-acceptance.md",
         )
 
     def test_tag_push_cannot_self_assert_physical_acceptance(self) -> None:
@@ -47,8 +49,9 @@ class WindowsReleaseGateTest(unittest.TestCase):
         with self.assertRaisesRegex(module.ReleaseGateError, "workflow_dispatch"):
             module.acceptance_gate(
                 "true",
-                "docs/windows-11-physical-acceptance.md@abc123",
+                "docs/windows-11-physical-acceptance.md",
                 event_name="push",
+                release_sha="abc123",
             )
 
     def test_notes_keep_default_block_and_smartscreen_warning(self) -> None:
@@ -70,13 +73,14 @@ class WindowsReleaseGateTest(unittest.TestCase):
             notes.write_text("# 0.1.0\n", encoding="utf-8")
             gate = module.acceptance_gate(
                 "true",
-                "docs/windows-11-physical-acceptance.md@abc123",
+                "docs/windows-11-physical-acceptance.md",
+                release_sha="abc123",
             )
             module.append_release_block(notes, gate)
             text = notes.read_text(encoding="utf-8")
             self.assertIn("**Supported platform**", text)
             self.assertIn("Microsoft Defender SmartScreen", text)
-            self.assertIn("docs/windows-11-physical-acceptance.md@abc123", text)
+            self.assertIn("docs/windows-11-physical-acceptance.md", text)
 
             with self.assertRaisesRegex(module.ReleaseGateError, "closed"):
                 module.append_blocked_notes(notes, gate)
@@ -117,12 +121,12 @@ class WindowsReleaseGateTest(unittest.TestCase):
 
     def test_record_path_cannot_escape_the_release_commit(self) -> None:
         module = load_module()
-        self.assertTrue(module.valid_record_reference("docs/acceptance.md@abc"))
+        self.assertTrue(module.valid_record_reference("docs/acceptance.md"))
         self.assertFalse(
             module.valid_record_reference("https://example.invalid/result")
         )
-        self.assertFalse(module.valid_record_reference("../acceptance.md@abc"))
-        self.assertFalse(module.valid_record_reference("/tmp/acceptance.md@abc"))
+        self.assertFalse(module.valid_record_reference("../acceptance.md"))
+        self.assertFalse(module.valid_record_reference("/tmp/acceptance.md"))
         self.assertFalse(module.valid_record_reference("docs/acceptance.md@"))
         self.assertFalse(module.valid_record_reference("@abc"))
 
@@ -130,6 +134,33 @@ class WindowsReleaseGateTest(unittest.TestCase):
         module = load_module()
         self.assertFalse(module.valid_record_reference("docs/acceptance.md@HEAD~1"))
         self.assertFalse(module.valid_record_reference("docs/acceptance.md@abc:file"))
+        self.assertFalse(module.valid_record_reference("docs/./acceptance.md"))
+        self.assertFalse(module.valid_record_reference("docs//acceptance.md"))
+
+    def test_gate_uses_exact_release_sha_for_record(self) -> None:
+        module = load_module()
+        gate = module.acceptance_gate(
+            "true",
+            "docs/acceptance.md",
+            release_sha="a" * 40,
+        )
+        self.assertTrue(gate.passed)
+        self.assertEqual(gate.record, "docs/acceptance.md")
+        with self.assertRaisesRegex(module.ReleaseGateError, "exact release SHA"):
+            module.acceptance_gate(
+                "true",
+                "docs/acceptance.md",
+                release_sha=None,
+            )
+
+    def test_gate_rejects_record_from_another_sha(self) -> None:
+        module = load_module()
+        with self.assertRaisesRegex(module.ReleaseGateError, "exact release SHA"):
+            module.acceptance_gate(
+                "true",
+                f"docs/acceptance.md@{'b' * 40}",
+                release_sha="a" * 40,
+            )
 
 
 if __name__ == "__main__":

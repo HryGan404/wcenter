@@ -40,9 +40,13 @@ def github_output(name: str, value: str) -> str:
 
 def valid_record_reference(record: str) -> bool:
     path, separator, revision = record.partition("@")
-    if not separator or not path or not revision or "://" in record:
+    if not path or "://" in record:
         return False
-    if not revision.isalnum():
+    if separator and not revision.isalnum():
+        return False
+    if path.endswith("/") or path in {".", ".."}:
+        return False
+    if "//" in path or "/./" in path:
         return False
     relative = PurePosixPath(path)
     return (
@@ -56,6 +60,7 @@ def acceptance_gate(
     value: str,
     record: str,
     event_name: str = "workflow_dispatch",
+    release_sha: str | None = None,
 ) -> AcceptanceGate:
     normalized = value.strip().lower()
     if normalized not in {"true", "false"}:
@@ -74,8 +79,18 @@ def acceptance_gate(
         )
     if not valid_record_reference(record):
         raise ReleaseGateError(
-            "physical acceptance record must be a repository-relative path and revision"
+            "physical acceptance record must be a repository-relative path"
         )
+    if not release_sha:
+        raise ReleaseGateError(
+            "physical acceptance requires the exact release SHA"
+        )
+    if "@" in record:
+        recorded_sha = record.rsplit("@", 1)[1]
+        if recorded_sha != release_sha:
+            raise ReleaseGateError(
+                "physical acceptance record must be at the exact release SHA"
+            )
     return AcceptanceGate(True, record)
 
 
@@ -137,6 +152,7 @@ def main() -> None:
         os.environ.get("WCENTER_WINDOWS_PHYSICAL_ACCEPTANCE_PASSED", "false"),
         os.environ.get("WCENTER_WINDOWS_ACCEPTANCE_RECORD", ""),
         os.environ.get("GITHUB_EVENT_NAME", "workflow_dispatch"),
+        os.environ.get("GITHUB_SHA"),
     )
     if arguments.command == "gate":
         if arguments.github_output:
