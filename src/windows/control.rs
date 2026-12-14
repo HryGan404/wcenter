@@ -378,7 +378,7 @@ pub struct DispatchOutcome {
 }
 
 impl DispatchOutcome {
-    fn rejected() -> Self {
+    pub(crate) fn rejected() -> Self {
         Self {
             response: encode_response(Err(ControlError::InvalidRequest)),
             quit_accepted: false,
@@ -498,6 +498,75 @@ where
         .or(flush_error)
         .or(disconnect_error)
         .map_or(Ok(ServeOutcome::default()), Err)
+}
+
+#[cfg(any(target_os = "windows", test))]
+trait ControlLifecycle {
+    fn serve_one(&mut self) -> io::Result<ServeOutcome>;
+    fn main_loop_stopped(&self) -> bool;
+    fn request_runtime_exit(&mut self, reason: &str) -> Result<(), String>;
+    fn is_closed(&self) -> bool;
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn run_control_lifecycle<L, F>(lifecycle: &mut L, log: &mut F) -> io::Result<()>
+where
+    L: ControlLifecycle,
+    F: FnMut(&str) + ?Sized,
+{
+    let mut quit_pending = false;
+    loop {
+        if lifecycle.is_closed() {
+            return Ok(());
+        }
+        if quit_pending {
+            if lifecycle.main_loop_stopped() {
+                return Ok(());
+            }
+            if let Err(error) = lifecycle
+                .request_runtime_exit("accepted Quit is still waiting for message-loop exit")
+            {
+                log(&format!(
+                    "failed to wake the Windows message loop after accepted Quit: {error}"
+                ));
+            }
+            if lifecycle.main_loop_stopped() {
+                return Ok(());
+            }
+        }
+        let outcome = match lifecycle.serve_one() {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                log(&format!("Windows control channel request failed: {error}"));
+                if quit_pending && lifecycle.main_loop_stopped() {
+                    return Ok(());
+                }
+                continue;
+            }
+        };
+        if lifecycle.main_loop_stopped() {
+            return Ok(());
+        }
+        if !outcome.quit {
+            continue;
+        }
+        log(
+            "accepted Windows Quit was not confirmed by the message loop; keeping control-channel alive",
+        );
+        if !outcome.quit_notified {
+            if let Err(error) = lifecycle.request_runtime_exit(
+                "accepted Quit completed without a successful completion notification",
+            ) {
+                log(&format!(
+                    "failed to wake the Windows message loop after accepted Quit: {error}"
+                ));
+            }
+        }
+        quit_pending = true;
+        if lifecycle.main_loop_stopped() {
+            return Ok(());
+        }
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -1028,7 +1097,7 @@ mod native {
             handle: MessageWindowHandle,
             diagnostics: std::sync::Arc<dyn crate::effects::diagnostics::Diagnostics + Send + Sync>,
         ) -> io::Result<Self> {
-            let mut server = ControlServer::create(&pipe_name)?;
+            let server = ControlServer::create(&pipe_name)?;
             let gate = Arc::new(CloseGate::default());
             let server_gate = Arc::clone(&gate);
             let quit_completion = super::QuitCompletionGate::default();
@@ -1036,36 +1105,17 @@ mod native {
             let join = std::thread::spawn(move || {
                 let stop = server_gate.subscribe();
                 let _ = visible.send(());
-                loop {
-                    if server_gate.is_closed() {
-                        break;
-                    }
-                    let served = serve_one(
-                        &mut server,
-                        &handle,
-                        &stop,
-                        diagnostics.as_ref(),
-                        &quit_completion,
-                    );
-                    match served {
-                        Ok(outcome) if outcome.quit => break,
-                        Ok(_) => {}
-                        Err(error) => {
-                            diagnostics.control_error(&format!(
-                                "Windows control channel request failed: {error}"
-                            ));
-                            if error.kind() == io::ErrorKind::TimedOut {
-                                let _ = server.discard_current_instance();
-                                continue;
-                            }
-                            if server_gate.is_closed() {
-                                break;
-                            }
-                            let _ = server.discard_current_instance();
-                            continue;
-                        }
-                    }
-                }
+                let mut lifecycle = IpcLifecycle {
+                    server,
+                    handle,
+                    stop,
+                    diagnostics,
+                    quit_completion,
+                };
+                let lifecycle_diagnostics = Arc::clone(&lifecycle.diagnostics);
+                let _ = super::run_control_lifecycle(&mut lifecycle, &mut |message| {
+                    lifecycle_diagnostics.control_error(message)
+                });
             });
             if visibility.recv_timeout(CONTROL_TIMEOUT).is_err() {
                 gate.close();
@@ -1167,6 +1217,42 @@ mod native {
         }
     }
 
+    struct IpcLifecycle {
+        server: ControlServer,
+        handle: MessageWindowHandle,
+        stop: mpsc::Receiver<()>,
+        diagnostics: Arc<dyn crate::effects::diagnostics::Diagnostics + Send + Sync>,
+        quit_completion: super::QuitCompletionGate,
+    }
+
+    impl super::ControlLifecycle for IpcLifecycle {
+        fn serve_one(&mut self) -> io::Result<super::ServeOutcome> {
+            serve_one(
+                &mut self.server,
+                &self.handle,
+                &self.stop,
+                self.diagnostics.as_ref(),
+                &self.quit_completion,
+            )
+        }
+
+        fn main_loop_stopped(&self) -> bool {
+            self.handle.main_loop_stopped()
+        }
+
+        fn request_runtime_exit(&mut self, reason: &str) -> Result<(), String> {
+            self.handle
+                .request_runtime_exit(
+                    crate::windows::hotkey::RuntimeExitReason::CompletionPostFailed(reason.into()),
+                )
+                .map_err(|error| error.to_string())
+        }
+
+        fn is_closed(&self) -> bool {
+            self.stop.try_recv().is_ok()
+        }
+    }
+
     struct NativeIo<'a> {
         server: &'a mut ControlServer,
         stop: &'a mpsc::Receiver<()>,
@@ -1243,21 +1329,6 @@ mod native {
             &mut NativeQuitSignal { handle },
             &mut |message| diagnostics.control_error(message),
         );
-        if result.as_ref().is_ok_and(|outcome| outcome.quit) {
-            let exit = handle.take_runtime_exit().map(|reason| reason.to_string());
-            if let Some(error) = exit {
-                diagnostics.control_error(&format!(
-                    "Windows control channel exited after a fatal accepted Quit: {error}"
-                ));
-            } else if result.as_ref().is_ok_and(|outcome| !outcome.quit_notified) {
-                handle.request_runtime_exit(
-                    crate::windows::hotkey::RuntimeExitReason::CompletionPostFailed(
-                        "accepted Quit completed without a successful completion notification"
-                            .into(),
-                    ),
-                );
-            }
-        }
         result
     }
 
@@ -1774,7 +1845,7 @@ mod tests {
 
     #[cfg(target_os = "windows")]
     #[test]
-    fn failed_completion_post_still_requests_runtime_exit_when_stop_post_fails() {
+    fn failed_completion_post_records_runtime_exit_reason() {
         let service = ApplicationService::new(TestWindow, TestAutostart);
         let reply = dispatch_bytes(&service, b"quit\n");
         let handle = MessageWindowHandle::synthetic(reply);
@@ -1805,7 +1876,7 @@ mod tests {
             handle.take_runtime_exit().map(|reason| reason.to_string()),
             Some("failed to post IPC write completion".into())
         );
-        assert_eq!(logs.len(), 2);
+        assert_eq!(logs.len(), 1);
     }
 
     #[cfg(target_os = "windows")]
@@ -1901,6 +1972,148 @@ mod tests {
         assert_eq!(
             logs,
             ["control-quit completion failed: synthetic completion post failed"]
+        );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn main_loop_exit_acknowledgement_is_published_to_ipc_waiters() {
+        let service = ApplicationService::new(TestWindow, TestAutostart);
+        let reply = dispatch_bytes(&service, b"quit\n");
+        let handle = MessageWindowHandle::synthetic(reply);
+        let gate = super::QuitCompletionGate::default();
+        let mut io = SyntheticIo::new(b"quit\n".to_vec(), None, None, None, None);
+        let mut dispatcher = &handle;
+
+        let thread_handle = handle.clone();
+        let waiter = std::thread::spawn(move || {
+            thread_handle.wait_for_main_loop_exit(std::time::Duration::from_millis(100))
+        });
+
+        let served = super::serve_one(
+            &mut io,
+            &mut dispatcher,
+            &gate,
+            &mut NativeQuitSignal::new(&handle),
+            &mut |_| {},
+        )
+        .expect("accepted quit");
+
+        assert!(served.quit);
+        assert!(!waiter.join().expect("main-loop waiter"));
+        handle.mark_main_loop_stopped_for_test();
+        assert!(handle.wait_for_main_loop_exit(std::time::Duration::from_millis(100)));
+    }
+
+    #[test]
+    fn control_lifecycle_keeps_serving_until_message_loop_exit_is_confirmed() {
+        struct Lifecycle {
+            outcomes: std::collections::VecDeque<io::Result<ServeOutcome>>,
+            main_loop_stopped: bool,
+            requests: Vec<String>,
+            served: usize,
+            stop_after_request: Arc<std::sync::atomic::AtomicBool>,
+        }
+        impl super::ControlLifecycle for Lifecycle {
+            fn serve_one(&mut self) -> io::Result<ServeOutcome> {
+                self.served += 1;
+                self.outcomes
+                    .pop_front()
+                    .expect("scripted lifecycle outcome")
+            }
+            fn main_loop_stopped(&self) -> bool {
+                self.main_loop_stopped
+            }
+            fn request_runtime_exit(&mut self, reason: &str) -> Result<(), String> {
+                self.requests.push(reason.to_owned());
+                self.stop_after_request.store(true, Ordering::SeqCst);
+                self.main_loop_stopped = true;
+                Ok(())
+            }
+            fn is_closed(&self) -> bool {
+                false
+            }
+        }
+
+        let lifecycle_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut lifecycle = Lifecycle {
+            outcomes: [
+                Ok(ServeOutcome {
+                    quit: true,
+                    quit_notified: false,
+                }),
+                Ok(ServeOutcome::default()),
+            ]
+            .into(),
+            main_loop_stopped: false,
+            requests: Vec::new(),
+            served: 0,
+            stop_after_request: Arc::clone(&lifecycle_stop),
+        };
+        let mut logs = Vec::new();
+        let result = super::run_control_lifecycle(&mut lifecycle, &mut |message| {
+            logs.push(message.to_owned())
+        });
+
+        assert!(result.is_ok());
+        assert!(lifecycle_stop.load(Ordering::SeqCst));
+        assert_eq!(lifecycle.served, 1);
+        assert_eq!(logs.len(), 1);
+        assert_eq!(lifecycle.requests.len(), 1);
+    }
+
+    #[test]
+    fn control_lifecycle_retains_control_when_completion_and_wake_fail() {
+        struct Lifecycle {
+            outcomes: std::collections::VecDeque<io::Result<ServeOutcome>>,
+            wake_attempts: usize,
+            served: usize,
+        }
+        impl super::ControlLifecycle for Lifecycle {
+            fn serve_one(&mut self) -> io::Result<ServeOutcome> {
+                self.served += 1;
+                self.outcomes
+                    .pop_front()
+                    .unwrap_or(Ok(ServeOutcome::default()))
+            }
+            fn main_loop_stopped(&self) -> bool {
+                false
+            }
+            fn request_runtime_exit(&mut self, _reason: &str) -> Result<(), String> {
+                self.wake_attempts += 1;
+                Err("wake failed".into())
+            }
+            fn is_closed(&self) -> bool {
+                self.served > 1
+            }
+        }
+
+        let mut lifecycle = Lifecycle {
+            outcomes: [Ok(ServeOutcome {
+                quit: true,
+                quit_notified: false,
+            })]
+            .into(),
+            wake_attempts: 0,
+            served: 0,
+        };
+        let mut logs = Vec::new();
+        let result = super::run_control_lifecycle(&mut lifecycle, &mut |message| {
+            logs.push(message.to_owned())
+        });
+
+        assert!(result.is_ok());
+        assert_eq!(lifecycle.served, 2);
+        assert_eq!(lifecycle.wake_attempts, 2);
+        assert!(
+            logs.iter()
+                .any(|line| line.contains("keeping control-channel alive"))
+        );
+        assert_eq!(
+            logs.iter()
+                .filter(|line| line.contains("failed to wake"))
+                .count(),
+            2
         );
     }
 

@@ -167,6 +167,7 @@ pub struct TestMessageWindowHook {
     pub posted_completions: std::sync::atomic::AtomicUsize,
     pub completion_error: std::sync::atomic::AtomicBool,
     pub stop_error: std::sync::atomic::AtomicBool,
+    pub stopped_loops: std::sync::atomic::AtomicUsize,
 }
 
 #[cfg(target_os = "windows")]
@@ -178,6 +179,8 @@ struct MessageWindowControlState {
     alive: bool,
     main_thread_id: u32,
     runtime_exit: Arc<std::sync::Mutex<Option<RuntimeExitReason>>>,
+    loop_stopped: Arc<std::sync::Condvar>,
+    main_loop_stopped: bool,
 }
 
 #[cfg(target_os = "windows")]
@@ -285,6 +288,8 @@ impl MessageWindow {
                 alive: true,
                 main_thread_id,
                 runtime_exit: Arc::default(),
+                loop_stopped: Arc::new(std::sync::Condvar::new()),
+                main_loop_stopped: false,
             })),
         })
     }
@@ -306,26 +311,26 @@ impl MessageWindow {
             DispatchMessageW, GetMessageW, MSG, TranslateMessage, WM_HOTKEY,
         };
 
-        loop {
+        let result = loop {
             let mut message = MSG::default();
             // SAFETY: message points to valid writable storage and the HWND is
             // not filtered, so WM_HOTKEY is delivered.
             let result = unsafe { GetMessageW(&mut message, std::ptr::null_mut(), 0, 0) };
             if result <= 0 {
                 if result == -1 {
-                    return Err(HotkeyStartupError::Other(format!(
+                    break Err(HotkeyStartupError::Other(format!(
                         "failed to read the wcenter message loop: {}",
                         std::io::Error::last_os_error()
                     )));
                 }
-                return Ok(());
+                break Ok(());
             }
             if message.message == WM_HOTKEY
                 && message.wParam == TRIGGER_ID as usize
                 && message.hwnd == self.hwnd
             {
                 if !on_event(RuntimeEvent::Hotkey) {
-                    return Ok(());
+                    break Ok(());
                 }
                 continue;
             }
@@ -334,13 +339,13 @@ impl MessageWindow {
                     // SAFETY: post_bytes transferred one Box<RuntimeEvent>.
                     let event = unsafe { *Box::from_raw(message.lParam as *mut RuntimeEvent) };
                     if !on_event(event) {
-                        return Ok(());
+                        break Ok(());
                     }
                     continue;
                 }
                 if let Some(request) = control_request(message.wParam) {
                     if !on_event(RuntimeEvent::Control(request)) {
-                        return Ok(());
+                        break Ok(());
                     }
                     continue;
                 }
@@ -350,7 +355,14 @@ impl MessageWindow {
                 TranslateMessage(&message);
                 DispatchMessageW(&message);
             }
-        }
+        };
+        let mut control = self
+            .control
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        control.main_loop_stopped = true;
+        control.loop_stopped.notify_all();
+        result
     }
 }
 
@@ -467,6 +479,8 @@ impl MessageWindowHandle {
                     "synthetic message-loop stop failed".into(),
                 ));
             }
+            hook.stopped_loops
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             return Ok(());
         }
         self.wake_message_loop().map_err(|error| {
@@ -475,10 +489,12 @@ impl MessageWindowHandle {
     }
 
     /// Records a fatal failure discovered off the message-loop thread.
-    pub fn request_runtime_exit(&self, reason: RuntimeExitReason) {
-        if self.record_runtime_exit(reason).is_ok() {
-            let _ = self.wake_message_loop();
-        }
+    pub fn request_runtime_exit(
+        &self,
+        reason: RuntimeExitReason,
+    ) -> Result<(), HotkeyStartupError> {
+        self.record_runtime_exit(reason)?;
+        self.wake_message_loop()
     }
 
     fn record_runtime_exit(&self, reason: RuntimeExitReason) -> Result<(), HotkeyStartupError> {
@@ -544,6 +560,16 @@ impl MessageWindowHandle {
         Ok(())
     }
 
+    #[cfg(test)]
+    pub(crate) fn mark_main_loop_stopped_for_test(&self) {
+        let mut control = self
+            .control
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        control.main_loop_stopped = true;
+        control.loop_stopped.notify_all();
+    }
+
     pub fn post_ipc_write_complete(&self) -> Result<(), HotkeyStartupError> {
         #[cfg(test)]
         if self.test_hook.as_ref().is_some_and(|hook| {
@@ -551,7 +577,7 @@ impl MessageWindowHandle {
                 .load(std::sync::atomic::Ordering::SeqCst)
         }) {
             let error = "failed to post IPC write completion";
-            self.request_runtime_exit(RuntimeExitReason::CompletionPostFailed(error.into()));
+            let _ = self.record_runtime_exit(RuntimeExitReason::CompletionPostFailed(error.into()));
             return Err(HotkeyStartupError::Other(error.into()));
         }
         #[cfg(test)]
@@ -570,7 +596,7 @@ impl MessageWindowHandle {
         if !control.alive {
             drop(control);
             let error = "the wcenter message window is no longer available";
-            self.request_runtime_exit(RuntimeExitReason::CompletionPostFailed(error.into()));
+            let _ = self.record_runtime_exit(RuntimeExitReason::CompletionPostFailed(error.into()));
             return Err(HotkeyStartupError::Other(error.into()));
         }
         let event = Box::new(RuntimeEvent::IpcWriteComplete);
@@ -591,7 +617,8 @@ impl MessageWindowHandle {
                 std::io::Error::last_os_error()
             );
             drop(control);
-            self.request_runtime_exit(RuntimeExitReason::CompletionPostFailed(error.clone()));
+            let _ =
+                self.record_runtime_exit(RuntimeExitReason::CompletionPostFailed(error.clone()));
             return Err(HotkeyStartupError::Other(error));
         }
         Ok(())
@@ -605,12 +632,15 @@ impl MessageWindowHandle {
                 alive: true,
                 main_thread_id: 0,
                 runtime_exit: Arc::default(),
+                loop_stopped: Arc::new(std::sync::Condvar::new()),
+                main_loop_stopped: false,
             })),
             test_hook: Some(std::sync::Arc::new(TestMessageWindowHook {
                 reply: std::sync::Mutex::new(Some(reply)),
                 posted_completions: std::sync::atomic::AtomicUsize::new(0),
                 completion_error: std::sync::atomic::AtomicBool::new(false),
                 stop_error: std::sync::atomic::AtomicBool::new(false),
+                stopped_loops: std::sync::atomic::AtomicUsize::new(0),
             })),
         }
     }
@@ -648,6 +678,15 @@ impl MessageWindowHandle {
             .as_ref()
             .expect("synthetic handle")
             .posted_completions
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stopped_loops(&self) -> usize {
+        self.test_hook
+            .as_ref()
+            .expect("synthetic handle")
+            .stopped_loops
             .load(std::sync::atomic::Ordering::SeqCst)
     }
 }
@@ -690,6 +729,25 @@ impl MessageWindowHandle {
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
             .take()
+    }
+
+    pub fn wait_for_main_loop_exit(&self, timeout: std::time::Duration) -> bool {
+        let control = self
+            .control
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let loop_stopped = Arc::clone(&control.loop_stopped);
+        let (control, _) = loop_stopped
+            .wait_timeout_while(control, timeout, |control| !control.main_loop_stopped)
+            .unwrap_or_else(|poison| poison.into_inner());
+        control.main_loop_stopped
+    }
+
+    pub fn main_loop_stopped(&self) -> bool {
+        self.control
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .main_loop_stopped
     }
 }
 
