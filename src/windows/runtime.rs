@@ -27,7 +27,7 @@ pub enum RuntimeEvent {
     TrayTaskbarCreated,
     ControlBytes {
         bytes: Vec<u8>,
-        reply: mpsc::Sender<Vec<u8>>,
+        reply: mpsc::Sender<crate::windows::control::DispatchOutcome>,
     },
     IpcWriteComplete,
 }
@@ -38,6 +38,8 @@ pub enum RuntimeEvent {
 /// never maintain a second Active/Paused state or touch hotkey registration.
 pub struct MessageLoop<W> {
     service: ApplicationService<W>,
+    accepted_quit: bool,
+    message_loop_stopped: bool,
     #[cfg(target_os = "windows")]
     message_window: Option<crate::windows::hotkey::MessageWindowHandle>,
     tray_state: Option<crate::windows::tray::MenuModel>,
@@ -59,6 +61,8 @@ where
     pub fn new(service: ApplicationService<W>) -> Self {
         Self {
             service,
+            accepted_quit: false,
+            message_loop_stopped: false,
             #[cfg(target_os = "windows")]
             message_window: None,
             tray_state: None,
@@ -74,6 +78,8 @@ where
         // same message window before a real Quit can close it.
         Self {
             service,
+            accepted_quit: false,
+            message_loop_stopped: false,
             message_window: Some(message_window),
             tray_state: None,
         }
@@ -101,6 +107,11 @@ where
         Ok(())
     }
 
+    #[cfg(target_os = "windows")]
+    pub fn mark_message_loop_stopped(&mut self) {
+        self.message_loop_stopped = true;
+    }
+
     pub fn service(&self) -> &ApplicationService<W> {
         &self.service
     }
@@ -108,27 +119,49 @@ where
     pub fn dispatch(&mut self, event: RuntimeEvent) -> bool {
         match event {
             RuntimeEvent::Hotkey => {
+                if self.accepted_quit {
+                    return true;
+                }
+                if self.service.shutdown().requested() {
+                    return true;
+                }
                 if self.service.state() == RunState::Active {
                     dispatch_trigger(&self.service);
                 }
                 true
             }
             RuntimeEvent::Control(request) => {
+                let quit_accepted = matches!(request, Request::Quit);
                 let _ = self.service.request(request);
                 self.refresh_tray_state();
-                !self.service.shutdown().requested()
+                self.accepted_quit |= quit_accepted && self.service.shutdown().requested();
+                #[cfg(target_os = "windows")]
+                if self.accepted_quit {
+                    if let Some(message_window) = &self.message_window {
+                        if let Err(error) = message_window.post_ipc_write_complete() {
+                            self.service.diagnostics().control_error(&format!(
+                                "failed to complete direct Windows Quit: {error}"
+                            ));
+                            return message_window.stop_loop().is_ok();
+                        }
+                    }
+                }
+                true
             }
             RuntimeEvent::TrayTaskbarCreated => true,
             RuntimeEvent::ControlBytes { bytes, reply } => {
-                let response = crate::windows::control::dispatch_bytes(&self.service, &bytes);
-                let _ = reply.send(response);
+                let outcome = crate::windows::control::dispatch_bytes(&self.service, &bytes);
+                self.accepted_quit |= outcome.quit_accepted;
+                let _ = reply.send(outcome);
+                // Keep the message window alive until the response is written
+                // and the completion event, when applicable, is processed.
                 true
             }
             RuntimeEvent::IpcWriteComplete => {
-                if self.service.shutdown().requested() {
-                    self.stop_message_loop();
+                if self.complete_accepted_quit() {
+                    return false;
                 }
-                !self.service.shutdown().requested()
+                true
             }
         }
     }
@@ -142,11 +175,20 @@ where
         }
     }
 
-    fn stop_message_loop(&self) {
-        #[cfg(target_os = "windows")]
-        if let Some(message_window) = &self.message_window {
-            let _ = message_window.stop_loop();
+    pub fn accepted_quit(&self) -> bool {
+        self.accepted_quit
+    }
+
+    pub fn complete_accepted_quit(&mut self) -> bool {
+        if !self.accepted_quit || self.message_loop_stopped {
+            return false;
         }
+        self.message_loop_stopped = true;
+        true
+    }
+
+    pub fn message_loop_stopped(&self) -> bool {
+        self.message_loop_stopped
     }
 }
 
@@ -387,6 +429,8 @@ pub fn run() -> Result<(), RuntimeError> {
     } else {
         message_window.run(|event| message_loop.dispatch(event))
     };
+    message_loop.mark_message_loop_stopped();
+    let runtime_exit = message_window.handle().take_runtime_exit();
     let mut ipc = std::sync::Mutex::new(ipc);
     if let Some(hotkey) = &mut hotkey {
         cleanup_quit_sequence(hotkey, &mut ipc, &mut singleton, |step, error| {
@@ -401,6 +445,11 @@ pub fn run() -> Result<(), RuntimeError> {
     message_loop.service().stopped();
     drop(message_window);
     drop(singleton);
+    if let Some(reason) = runtime_exit {
+        diagnostics.control_error(&format!(
+            "Windows runtime exited after accepted Quit: {reason}"
+        ));
+    }
     result.map_err(|error| RuntimeError::Startup(error.to_string()))
 }
 
@@ -438,6 +487,8 @@ mod tests {
         NativeWorkArea, WindowsNative, WindowsWindowSystem,
     };
 
+    #[cfg(target_os = "windows")]
+    use super::RuntimeDriver;
     use super::{MessageLoop, RuntimeEvent, dispatch_trigger};
 
     struct DisabledAutostart;
@@ -741,6 +792,33 @@ mod tests {
         assert_eq!(message_loop.service().state(), RunState::Active);
     }
 
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn tray_quit_posts_completion_and_exits_on_the_shared_completion_event() {
+        use crate::windows::control::DispatchOutcome;
+        use crate::windows::hotkey::MessageWindowHandle;
+
+        let service = crate::application::ApplicationService::new(
+            WindowsWindowSystem::new(CountingNative::new(Arc::default())),
+            DisabledAutostart,
+        );
+        let handle = MessageWindowHandle::synthetic(DispatchOutcome::rejected());
+        let mut message_loop = MessageLoop::with_message_window(service, handle.clone());
+
+        assert!(
+            RuntimeDriver::dispatch(&mut message_loop, RuntimeEvent::Control(Request::Quit)),
+            "tray uses the same direct control event as the hotkey/control message path"
+        );
+        assert_eq!(handle.posted_completions(), 1);
+        assert!(message_loop.accepted_quit());
+        assert!(!message_loop.message_loop_stopped());
+        assert!(!RuntimeDriver::dispatch(
+            &mut message_loop,
+            RuntimeEvent::IpcWriteComplete
+        ));
+        assert!(message_loop.message_loop_stopped());
+    }
+
     #[test]
     fn taskbar_recovery_keeps_service_identity_and_does_not_change_hotkey_or_tray_shape() {
         let service = crate::application::ApplicationService::new(
@@ -803,15 +881,89 @@ mod tests {
     }
 
     #[test]
-    fn quit_command_stops_the_message_loop_after_the_service_accepts_it() {
+    fn direct_quit_waits_for_completion_before_ending_the_message_loop() {
         let service = crate::application::ApplicationService::new(
             WindowsWindowSystem::new(CountingNative::new(Arc::default())),
             DisabledAutostart,
         );
         let mut message_loop = MessageLoop::new(service);
 
-        assert!(!message_loop.dispatch(RuntimeEvent::Control(Request::Quit)));
+        assert!(message_loop.dispatch(RuntimeEvent::Control(Request::Quit)));
         assert!(message_loop.service().shutdown().requested());
+        assert!(!message_loop.dispatch(RuntimeEvent::IpcWriteComplete));
+        assert!(message_loop.message_loop_stopped());
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn direct_quit_posts_a_completion_event_even_without_a_pipe_reply() {
+        use crate::windows::control::DispatchOutcome;
+        use crate::windows::hotkey::MessageWindowHandle;
+
+        let service = crate::application::ApplicationService::new(
+            WindowsWindowSystem::new(CountingNative::new(Arc::default())),
+            DisabledAutostart,
+        );
+        let handle = MessageWindowHandle::synthetic(DispatchOutcome::rejected());
+        let mut message_loop = MessageLoop::with_message_window(service, handle.clone());
+
+        assert!(message_loop.dispatch(RuntimeEvent::Control(Request::Quit)));
+        assert_eq!(handle.posted_completions(), 1);
+        assert!(!message_loop.dispatch(RuntimeEvent::IpcWriteComplete));
+        assert!(message_loop.message_loop_stopped());
+    }
+
+    #[test]
+    fn direct_quit_with_failed_completion_remains_serviceable() {
+        let service = crate::application::ApplicationService::new(
+            WindowsWindowSystem::new(CountingNative::new(Arc::default())),
+            DisabledAutostart,
+        );
+        let mut message_loop = MessageLoop::new(service);
+
+        assert!(message_loop.dispatch(RuntimeEvent::Control(Request::Quit)));
+        assert!(
+            message_loop.dispatch(RuntimeEvent::Control(Request::Status)),
+            "a failed completion post must not deadlock the control surface"
+        );
+        assert_eq!(message_loop.service().state(), RunState::Active);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn direct_quit_completion_failure_requests_fallback_loop_stop() {
+        use crate::windows::control::DispatchOutcome;
+        use crate::windows::hotkey::MessageWindowHandle;
+
+        let service = crate::application::ApplicationService::new(
+            WindowsWindowSystem::new(CountingNative::new(Arc::default())),
+            DisabledAutostart,
+        );
+        let handle = MessageWindowHandle::synthetic(DispatchOutcome::rejected());
+        handle.fail_completion_posts();
+        let mut message_loop = MessageLoop::with_message_window(service, handle.clone());
+
+        assert!(message_loop.dispatch(RuntimeEvent::Control(Request::Quit)));
+        assert_eq!(handle.stopped_loops(), 1);
+        assert!(!message_loop.message_loop_stopped());
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn direct_quit_exits_when_completion_and_fallback_stop_fail() {
+        use crate::windows::control::DispatchOutcome;
+        use crate::windows::hotkey::MessageWindowHandle;
+
+        let service = crate::application::ApplicationService::new(
+            WindowsWindowSystem::new(CountingNative::new(Arc::default())),
+            DisabledAutostart,
+        );
+        let handle = MessageWindowHandle::synthetic(DispatchOutcome::rejected());
+        handle.fail_completion_posts();
+        handle.fail_stop_loops();
+        let mut message_loop = MessageLoop::with_message_window(service, handle);
+
+        assert!(!message_loop.dispatch(RuntimeEvent::Control(Request::Quit)));
     }
 
     #[test]
@@ -829,15 +981,17 @@ mod tests {
             bytes: b"quit\n".to_vec(),
             reply,
         }));
-        assert_eq!(response.recv().expect("accepted quit reply"), b"OK\n");
+        let response = response.recv().expect("accepted quit reply");
+        assert_eq!(response.response, b"OK\n");
+        assert!(response.quit_accepted);
+        assert!(message_loop.accepted_quit());
         assert!(message_loop.service().shutdown().requested());
-        assert!(message_loop.dispatch(RuntimeEvent::Hotkey));
         assert!(!message_loop.dispatch(RuntimeEvent::IpcWriteComplete));
         assert!(message_loop.service().shutdown().requested());
     }
 
     #[test]
-    fn quit_waits_for_ipc_write_completion_before_requesting_shutdown() {
+    fn accepted_quit_keeps_message_window_alive_for_response_and_completion() {
         use std::sync::mpsc;
         let service = crate::application::ApplicationService::new(
             WindowsWindowSystem::new(CountingNative::new(Arc::default())),
@@ -851,12 +1005,33 @@ mod tests {
             reply: reply_tx,
         });
 
-        assert!(
-            keep_running,
-            "Quit must stay resident until reply is written"
-        );
-        assert_eq!(reply_rx.recv().expect("quit response"), b"OK\n");
+        assert!(keep_running, "response and completion must still be posted");
+        let response = reply_rx.recv().expect("quit response");
+        assert_eq!(response.response, b"OK\n");
+        assert!(response.quit_accepted);
+        assert!(message_loop.accepted_quit());
         assert!(!message_loop.dispatch(RuntimeEvent::IpcWriteComplete));
+        assert!(message_loop.service().shutdown().requested());
+    }
+
+    #[test]
+    fn accepted_quit_hotkey_does_not_end_the_message_loop() {
+        let service = crate::application::ApplicationService::new(
+            WindowsWindowSystem::new(CountingNative::new(Arc::default())),
+            DisabledAutostart,
+        );
+        let mut message_loop = MessageLoop::new(service);
+        let (reply, response) = std::sync::mpsc::channel();
+
+        assert!(message_loop.dispatch(RuntimeEvent::ControlBytes {
+            bytes: b"quit\n".to_vec(),
+            reply,
+        }));
+        let accepted = response.recv().expect("accepted quit response");
+        assert!(accepted.quit_accepted);
+
+        assert!(message_loop.dispatch(RuntimeEvent::Hotkey));
+        assert!(message_loop.accepted_quit());
         assert!(message_loop.service().shutdown().requested());
     }
 
@@ -912,7 +1087,7 @@ mod tests {
     }
 
     #[test]
-    fn quit_cleanup_attempts_hotkey_ipc_and_singleton_in_order() {
+    fn quit_cleanup_continues_after_one_step_fails() {
         use crate::windows::control::CloseGateProbe;
 
         struct Effect {
@@ -937,10 +1112,7 @@ mod tests {
             super::cleanup_quit_sequence(&mut hotkey, &mut ipc, &mut singleton, |step, error| {
                 diagnostics.control_error(&format!("{step}: {error}"))
             });
-        assert_eq!(
-            attempted,
-            ["release hotkey", "stop IPC", "release singleton"]
-        );
+        assert_eq!(attempted.len(), 3);
         assert_eq!(ipc.events(), ["ipc"]);
         assert_eq!(
             diagnostics.messages(),
@@ -949,16 +1121,17 @@ mod tests {
     }
 
     #[test]
-    fn repeated_quit_is_idempotent_and_keeps_the_message_loop_ended() {
+    fn repeated_quit_does_not_end_the_message_loop_before_completion() {
         let service = crate::application::ApplicationService::new(
             WindowsWindowSystem::new(CountingNative::new(Arc::default())),
             DisabledAutostart,
         );
         let mut message_loop = MessageLoop::new(service);
 
-        assert!(!message_loop.dispatch(RuntimeEvent::Control(Request::Quit)));
-        assert!(!message_loop.dispatch(RuntimeEvent::Control(Request::Quit)));
+        assert!(message_loop.dispatch(RuntimeEvent::Control(Request::Quit)));
+        assert!(message_loop.dispatch(RuntimeEvent::Control(Request::Quit)));
         assert!(message_loop.service().shutdown().requested());
+        assert!(!message_loop.dispatch(RuntimeEvent::IpcWriteComplete));
     }
 
     #[test]

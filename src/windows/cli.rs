@@ -226,6 +226,28 @@ mod tests {
         }
     }
 
+    #[test]
+    fn daemon_operation_failure_remains_a_cli_failure() {
+        let names = crate::windows::control::InstanceNames {
+            singleton: r"Local\test.mutex".into(),
+            pipe: r"\\.\pipe\Local\test.control".into(),
+        };
+        let transport = RecordingTransport {
+            response: b"ERR\n".to_vec(),
+        };
+
+        assert!(matches!(
+            super::dispatch_control(
+                &transport,
+                &names,
+                crate::windows::control::ControlRequest::Autostart(AutostartRequest::On),
+            ),
+            Err(WindowsCliError::Control(
+                crate::windows::control::ControlClientError::OperationFailed
+            ))
+        ));
+    }
+
     struct RecordingTransport {
         response: Vec<u8>,
     }
