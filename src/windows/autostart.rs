@@ -116,7 +116,7 @@ impl RegistryEffect for CurrentUserRun {
     fn write(&self, value_name: &str, value: &str) -> io::Result<()> {
         use windows_sys::Win32::Foundation::ERROR_SUCCESS;
         use windows_sys::Win32::System::Registry::{
-            HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_SZ, RegOpenKeyExW, RegSetValueExW,
+            HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_SZ, RegCreateKeyExW, RegSetValueExW,
         };
 
         let subkey = wide(RUN_KEY);
@@ -124,12 +124,16 @@ impl RegistryEffect for CurrentUserRun {
         let mut key: HKEY = std::ptr::null_mut();
         // SAFETY: inputs are NUL-terminated and the output pointer is valid.
         let result = unsafe {
-            RegOpenKeyExW(
+            RegCreateKeyExW(
                 HKEY_CURRENT_USER,
                 subkey.as_ptr(),
                 0,
+                std::ptr::null(),
+                0,
                 KEY_SET_VALUE,
+                std::ptr::null(),
                 &mut key,
+                std::ptr::null_mut(),
             )
         };
         if result != ERROR_SUCCESS {

@@ -598,6 +598,25 @@ mod tests {
     }
 
     #[test]
+    fn missing_local_app_data_keeps_diagnostics_available_via_fallback() {
+        let files = MemoryFiles::default();
+        let (fallback, messages) = recording_fallback();
+        let logger = WindowsDiagnostics::with_effects(
+            log_path(None),
+            files,
+            Arc::new(|| "2026-12-14 12:34:56".into()),
+            fallback,
+        );
+
+        logger.started();
+
+        assert_eq!(
+            *messages.lock().expect("fallback mutex"),
+            ["[2026-12-14 12:34:56] wcenter started\n"]
+        );
+    }
+
+    #[test]
     fn records_required_facts_without_window_identity_or_keys() {
         let files = MemoryFiles::default();
         let (fallback, _) = recording_fallback();
