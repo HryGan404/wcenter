@@ -117,8 +117,8 @@ impl HotkeyRegistration {
 }
 
 impl crate::windows::runtime::CleanupStep for HotkeyRegistration {
-    fn run(&self) -> std::io::Result<()> {
-        self.unregister()
+    fn run(&mut self) -> std::io::Result<()> {
+        self.try_release()
     }
 }
 

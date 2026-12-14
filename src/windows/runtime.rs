@@ -135,13 +135,13 @@ where
 }
 
 pub trait CleanupStep {
-    fn run(&self) -> std::io::Result<()>;
+    fn run(&mut self) -> std::io::Result<()>;
 }
 
 pub fn cleanup_quit_sequence<H, C, S, F>(
-    hotkey: &H,
-    control: &C,
-    singleton: &S,
+    hotkey: &mut H,
+    control: &mut C,
+    singleton: &mut S,
     mut on_error: F,
 ) -> Vec<&'static str>
 where
@@ -152,9 +152,9 @@ where
 {
     let mut attempted = Vec::new();
     for (name, step) in [
-        ("release hotkey", hotkey as &dyn CleanupStep),
-        ("stop IPC", control as &dyn CleanupStep),
-        ("release singleton", singleton as &dyn CleanupStep),
+        ("release hotkey", hotkey as &mut dyn CleanupStep),
+        ("stop IPC", control as &mut dyn CleanupStep),
+        ("release singleton", singleton as &mut dyn CleanupStep),
     ] {
         attempted.push(name);
         if let Err(error) = step.run() {
@@ -184,7 +184,7 @@ pub fn run() -> Result<(), RuntimeError> {
             "failed to identify the current Windows user session: {error}"
         ))
     })?;
-    let (singleton, native, message_window) =
+    let (mut singleton, native, message_window) =
         match start_with_instance(&NativeSingleton, &names, || {
             let native = Win32Native::new().map_err(|error| error.0)?;
             let message_window = MessageWindow::create().map_err(|error| error.to_string())?;
@@ -242,8 +242,8 @@ pub fn run() -> Result<(), RuntimeError> {
     service.started();
     let mut message_loop = MessageLoop::with_message_window(service, message_window.handle());
     let result = message_window.run(|event| message_loop.dispatch(event));
-    let ipc = std::sync::Mutex::new(ipc);
-    cleanup_quit_sequence(&hotkey, &ipc, &singleton, |step, error| {
+    let mut ipc = std::sync::Mutex::new(ipc);
+    cleanup_quit_sequence(&mut hotkey, &mut ipc, &mut singleton, |step, error| {
         diagnostics.control_error(&format!("cleanup step {step} failed: {error}"));
     });
     message_loop.service().stopped();
@@ -648,23 +648,37 @@ mod tests {
     fn quit_cleanup_attempts_hotkey_ipc_and_singleton_in_order() {
         use crate::windows::control::CloseGateProbe;
 
-        struct Effect;
+        struct Effect {
+            result: std::io::Result<()>,
+        }
         impl super::CleanupStep for Effect {
-            fn run(&self) -> std::io::Result<()> {
-                Ok(())
+            fn run(&mut self) -> std::io::Result<()> {
+                self.result
+                    .as_ref()
+                    .map(|_| ())
+                    .map_err(|error| std::io::Error::new(error.kind(), error.to_string()))
             }
         }
 
-        let hotkey = Effect;
-        let ipc = CloseGateProbe::default();
-        let singleton = Effect;
+        let mut hotkey = Effect {
+            result: Err(std::io::Error::other("hotkey release failed")),
+        };
+        let mut ipc = CloseGateProbe::default();
+        let mut singleton = Effect { result: Ok(()) };
+        let diagnostics = CapturedDiagnostics::default();
         let attempted =
-            super::cleanup_quit_sequence(&hotkey, &ipc, &singleton, |_, _| unreachable!());
+            super::cleanup_quit_sequence(&mut hotkey, &mut ipc, &mut singleton, |step, error| {
+                diagnostics.control_error(&format!("{step}: {error}"))
+            });
         assert_eq!(
             attempted,
             ["release hotkey", "stop IPC", "release singleton"]
         );
         assert_eq!(ipc.events(), ["ipc"]);
+        assert_eq!(
+            diagnostics.messages(),
+            ["release hotkey: hotkey release failed"]
+        );
     }
 
     #[test]

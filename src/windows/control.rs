@@ -308,7 +308,7 @@ impl CloseGateProbe {
 
 #[cfg(any(target_os = "windows", test))]
 impl crate::windows::runtime::CleanupStep for CloseGateProbe {
-    fn run(&self) -> std::io::Result<()> {
+    fn run(&mut self) -> std::io::Result<()> {
         self.events.lock().expect("close gate probe").push("ipc");
         Ok(())
     }
@@ -324,8 +324,8 @@ mod native {
 
     use windows_sys::Win32::Foundation::{
         CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, ERROR_ALREADY_EXISTS,
-        ERROR_BROKEN_PIPE, ERROR_IO_PENDING, ERROR_PIPE_CONNECTED, GENERIC_READ, GENERIC_WRITE,
-        HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+        ERROR_BROKEN_PIPE, ERROR_IO_PENDING, ERROR_MORE_DATA, ERROR_PIPE_BUSY,
+        ERROR_PIPE_CONNECTED, GENERIC_READ, GENERIC_WRITE, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT,
     };
     use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
     use windows_sys::Win32::Security::{TOKEN_QUERY, TOKEN_USER, TokenUser};
@@ -336,7 +336,7 @@ mod native {
     use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
     use windows_sys::Win32::System::Pipes::{
         ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_MESSAGE,
-        PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_MESSAGE, PIPE_WAIT,
+        PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_MESSAGE, PIPE_WAIT, WaitNamedPipeW,
     };
     use windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId;
     use windows_sys::Win32::System::Threading::{
@@ -510,7 +510,7 @@ mod native {
             }
             let name = wide(pipe_name);
             // SAFETY: all buffers and the NUL-terminated name are valid.
-            let handle = unsafe {
+            let mut handle = unsafe {
                 CreateFileW(
                     name.as_ptr(),
                     GENERIC_READ | GENERIC_WRITE,
@@ -521,6 +521,24 @@ mod native {
                     ptr::null_mut(),
                 )
             };
+            if handle as isize == -1 && last_error().raw_os_error() == Some(ERROR_PIPE_BUSY as i32)
+            {
+                // The only instance is being served. Wait briefly rather than
+                // reporting a reachable daemon as unavailable.
+                if unsafe { WaitNamedPipeW(name.as_ptr(), 1_000) } != 0 {
+                    handle = unsafe {
+                        CreateFileW(
+                            name.as_ptr(),
+                            GENERIC_READ | GENERIC_WRITE,
+                            FILE_SHARE_READ | FILE_SHARE_WRITE,
+                            ptr::null(),
+                            OPEN_EXISTING,
+                            0,
+                            ptr::null_mut(),
+                        )
+                    };
+                }
+            }
             if handle as isize == -1 {
                 return Err(last_error());
             }
@@ -750,8 +768,8 @@ mod native {
     }
 
     impl crate::windows::runtime::CleanupStep for std::sync::Mutex<IpcThread> {
-        fn run(&self) -> io::Result<()> {
-            self.lock()
+        fn run(&mut self) -> io::Result<()> {
+            self.get_mut()
                 .map_err(|_| io::Error::other("the IPC thread mutex is poisoned"))?
                 .stop()
         }
@@ -759,13 +777,13 @@ mod native {
 
     impl crate::windows::runtime::CleanupStep for NamedMutex {
         #[allow(clippy::unnecessary_wraps)]
-        fn run(&self) -> io::Result<()> {
+        fn run(&mut self) -> io::Result<()> {
             Ok(())
         }
     }
 
     impl crate::windows::runtime::CleanupStep for std::sync::Arc<CloseGate> {
-        fn run(&self) -> io::Result<()> {
+        fn run(&mut self) -> io::Result<()> {
             self.close();
             Ok(())
         }
@@ -800,6 +818,27 @@ mod native {
             &mut read,
         ) {
             let _ = server.discard_current_instance();
+            if error.raw_os_error() == Some(ERROR_MORE_DATA as i32) {
+                let response = super::encode_response(Err(super::ControlError::InvalidRequest));
+                let mut written = 0;
+                let _ = overlapped_io(
+                    server.handle.0,
+                    |event, bytes_written| {
+                        // SAFETY: the server handle and response bytes are valid.
+                        unsafe {
+                            WriteFile(
+                                server.handle.0,
+                                response.as_ptr(),
+                                response.len() as u32,
+                                bytes_written,
+                                event,
+                            )
+                        }
+                    },
+                    &mut written,
+                );
+                return server.discard_current_instance();
+            }
             if error.raw_os_error() == Some(ERROR_BROKEN_PIPE as i32) {
                 return Ok(());
             }
