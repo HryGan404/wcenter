@@ -54,7 +54,7 @@ fn duplicate_start_is_idempotent_and_prints_the_exact_result() {
 }
 
 #[test]
-fn quit_returns_only_after_response_and_allows_a_clean_restart() {
+fn quit_response_precedes_a_clean_process_exit_and_restart() {
     let instance = test_instance_id();
     let mut first = Command::new(env!("CARGO_BIN_EXE_wcenter"))
         .env("WCENTER_WINDOWS_CONTROL_ONLY", "1")
