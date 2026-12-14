@@ -36,8 +36,6 @@ pub enum RuntimeEvent {
 pub struct MessageLoop<W> {
     service: ApplicationService<W>,
     accepted_quit: bool,
-    #[cfg(target_os = "windows")]
-    message_window: Option<crate::windows::hotkey::MessageWindowHandle>,
 }
 
 impl<W> MessageLoop<W>
@@ -48,22 +46,19 @@ where
         Self {
             service,
             accepted_quit: false,
-            #[cfg(target_os = "windows")]
-            message_window: None,
         }
     }
 
     #[cfg(target_os = "windows")]
     pub fn with_message_window(
         service: ApplicationService<W>,
-        message_window: crate::windows::hotkey::MessageWindowHandle,
+        _message_window: crate::windows::hotkey::MessageWindowHandle,
     ) -> Self {
         // This construction seam also exercises status/pause/resume through the
         // same message window before a real Quit can close it.
         Self {
             service,
             accepted_quit: false,
-            message_window: Some(message_window),
         }
     }
 
@@ -74,8 +69,11 @@ where
     pub fn dispatch(&mut self, event: RuntimeEvent) -> bool {
         match event {
             RuntimeEvent::Hotkey => {
+                if self.accepted_quit {
+                    return true;
+                }
                 if self.service.shutdown().requested() {
-                    return false;
+                    return true;
                 }
                 if self.service.state() == RunState::Active {
                     dispatch_trigger(&self.service);
@@ -90,21 +88,11 @@ where
                 let outcome = crate::windows::control::dispatch_bytes(&self.service, &bytes);
                 self.accepted_quit |= outcome.quit_accepted;
                 let _ = reply.send(outcome);
+                // Keep the message window alive until the response is written
+                // and the completion event, when applicable, is processed.
                 true
             }
-            RuntimeEvent::IpcWriteComplete => {
-                if self.service.shutdown().requested() {
-                    self.stop_message_loop();
-                }
-                !self.service.shutdown().requested()
-            }
-        }
-    }
-
-    fn stop_message_loop(&self) {
-        #[cfg(target_os = "windows")]
-        if let Some(message_window) = &self.message_window {
-            let _ = message_window.stop_loop();
+            RuntimeEvent::IpcWriteComplete => !self.service.shutdown().requested(),
         }
     }
 
@@ -286,6 +274,7 @@ pub fn run() -> Result<(), RuntimeError> {
     service.started();
     let mut message_loop = MessageLoop::with_message_window(service, message_window.handle());
     let result = message_window.run(|event| message_loop.dispatch(event));
+    let runtime_exit = message_window.handle().take_runtime_exit();
     let mut ipc = std::sync::Mutex::new(ipc);
     if let Some(hotkey) = &mut hotkey {
         cleanup_quit_sequence(hotkey, &mut ipc, &mut singleton, |step, error| {
@@ -300,6 +289,11 @@ pub fn run() -> Result<(), RuntimeError> {
     message_loop.service().stopped();
     drop(message_window);
     drop(singleton);
+    if let Some(reason) = runtime_exit {
+        diagnostics.control_error(&format!(
+            "Windows runtime exited after accepted Quit: {reason}"
+        ));
+    }
     result.map_err(|error| RuntimeError::Startup(error.to_string()))
 }
 
@@ -670,6 +664,27 @@ mod tests {
         assert!(response.quit_accepted);
         assert!(message_loop.accepted_quit());
         assert!(!message_loop.dispatch(RuntimeEvent::IpcWriteComplete));
+        assert!(message_loop.service().shutdown().requested());
+    }
+
+    #[test]
+    fn accepted_quit_hotkey_does_not_end_the_message_loop() {
+        let service = crate::application::ApplicationService::new(
+            WindowsWindowSystem::new(CountingNative::new(Arc::default())),
+            DisabledAutostart,
+        );
+        let mut message_loop = MessageLoop::new(service);
+        let (reply, response) = std::sync::mpsc::channel();
+
+        assert!(message_loop.dispatch(RuntimeEvent::ControlBytes {
+            bytes: b"quit\n".to_vec(),
+            reply,
+        }));
+        let accepted = response.recv().expect("accepted quit response");
+        assert!(accepted.quit_accepted);
+
+        assert!(message_loop.dispatch(RuntimeEvent::Hotkey));
+        assert!(message_loop.accepted_quit());
         assert!(message_loop.service().shutdown().requested());
     }
 

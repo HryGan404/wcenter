@@ -15,6 +15,23 @@ pub enum HotkeyStartupError {
     Other(String),
 }
 
+#[cfg(target_os = "windows")]
+#[derive(Debug)]
+pub enum RuntimeExitReason {
+    CompletionPostFailed(String),
+}
+
+#[cfg(target_os = "windows")]
+impl std::fmt::Display for RuntimeExitReason {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::CompletionPostFailed(error) => {
+                write!(formatter, "{error}")
+            }
+        }
+    }
+}
+
 impl std::fmt::Display for HotkeyStartupError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -132,7 +149,6 @@ impl Drop for HotkeyRegistration {
 pub struct MessageWindow {
     hwnd: windows_sys::Win32::Foundation::HWND,
     class_name: Vec<u16>,
-    class_registered: bool,
     control: MessageWindowControl,
 }
 
@@ -150,7 +166,7 @@ pub struct TestMessageWindowHook {
     pub reply: std::sync::Mutex<Option<crate::windows::control::DispatchOutcome>>,
     pub posted_completions: std::sync::atomic::AtomicUsize,
     pub completion_error: std::sync::atomic::AtomicBool,
-    pub stopped_loops: std::sync::atomic::AtomicUsize,
+    pub stop_error: std::sync::atomic::AtomicBool,
 }
 
 #[cfg(target_os = "windows")]
@@ -160,6 +176,8 @@ type MessageWindowControl = Arc<Mutex<MessageWindowControlState>>;
 struct MessageWindowControlState {
     hwnd: usize,
     alive: bool,
+    main_thread_id: u32,
+    runtime_exit: Arc<std::sync::Mutex<Option<RuntimeExitReason>>>,
 }
 
 #[cfg(target_os = "windows")]
@@ -257,13 +275,16 @@ impl MessageWindow {
                 std::io::Error::last_os_error()
             )));
         }
+        // SAFETY: this identifies the thread that will own the message loop.
+        let main_thread_id = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
         Ok(Self {
             hwnd,
             class_name,
-            class_registered: false,
             control: Arc::new(Mutex::new(MessageWindowControlState {
                 hwnd: hwnd as usize,
                 alive: true,
+                main_thread_id,
+                runtime_exit: Arc::default(),
             })),
         })
     }
@@ -441,22 +462,64 @@ impl MessageWindowHandle {
     pub fn stop_loop(&self) -> Result<(), HotkeyStartupError> {
         #[cfg(test)]
         if let Some(hook) = &self.test_hook {
-            hook.stopped_loops
-                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if hook.stop_error.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(HotkeyStartupError::Other(
+                    "synthetic message-loop stop failed".into(),
+                ));
+            }
             return Ok(());
         }
-        use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE};
+        self.wake_message_loop().map_err(|error| {
+            HotkeyStartupError::Other(format!("failed to stop the Windows message loop: {error}"))
+        })
+    }
 
+    /// Records a fatal failure discovered off the message-loop thread.
+    pub fn request_runtime_exit(&self, reason: RuntimeExitReason) {
+        if self.record_runtime_exit(reason).is_ok() {
+            let _ = self.wake_message_loop();
+        }
+    }
+
+    fn record_runtime_exit(&self, reason: RuntimeExitReason) -> Result<(), HotkeyStartupError> {
+        let exit = Arc::clone(
+            &self
+                .control
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .runtime_exit,
+        );
+        let mut exit = exit.lock().unwrap_or_else(|poison| poison.into_inner());
+        if exit.is_none() {
+            *exit = Some(reason);
+        }
+        Ok(())
+    }
+
+    fn wake_message_loop(&self) -> Result<(), HotkeyStartupError> {
+        #[cfg(test)]
+        if let Some(hook) = &self.test_hook {
+            if hook.stop_error.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(HotkeyStartupError::Other(
+                    "synthetic message-loop stop failed".into(),
+                ));
+            }
+            return Ok(());
+        }
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            PostMessageW, PostThreadMessageW, WM_CLOSE, WM_QUIT,
+        };
         let control = self
             .control
             .lock()
-            .map_err(|error| HotkeyStartupError::Other(error.to_string()))?;
+            .unwrap_or_else(|poison| poison.into_inner());
         if !control.alive {
             return Err(HotkeyStartupError::Other(
                 "the wcenter message window is no longer available".into(),
             ));
         }
-        // SAFETY: the liveness mutex excludes destruction until this post returns.
+        // SAFETY: the liveness mutex excludes MessageWindow::drop until after
+        // PostMessageW returns, and the HWND value is not a Rust reference.
         let posted = unsafe {
             PostMessageW(
                 control.hwnd as windows_sys::Win32::Foundation::HWND,
@@ -465,9 +528,16 @@ impl MessageWindowHandle {
                 0,
             )
         };
-        if posted == 0 {
+        if posted != 0 {
+            return Ok(());
+        }
+        let window_error = std::io::Error::last_os_error();
+        // SAFETY: WM_QUIT without an HWND wakes this exact owner thread and
+        // carries no borrowed pointer.
+        let thread_posted = unsafe { PostThreadMessageW(control.main_thread_id, WM_QUIT, 0, 0) };
+        if thread_posted == 0 {
             return Err(HotkeyStartupError::Other(format!(
-                "failed to stop the Windows message loop: {}",
+                "failed to wake the Windows message loop (window message: {window_error}; thread message: {})",
                 std::io::Error::last_os_error()
             )));
         }
@@ -480,9 +550,9 @@ impl MessageWindowHandle {
             hook.completion_error
                 .load(std::sync::atomic::Ordering::SeqCst)
         }) {
-            return Err(HotkeyStartupError::Other(
-                "synthetic completion post failed".into(),
-            ));
+            let error = "failed to post IPC write completion";
+            self.request_runtime_exit(RuntimeExitReason::CompletionPostFailed(error.into()));
+            return Err(HotkeyStartupError::Other(error.into()));
         }
         #[cfg(test)]
         if let Some(hook) = &self.test_hook {
@@ -493,18 +563,18 @@ impl MessageWindowHandle {
         use crate::windows::runtime::{CONTROL_MESSAGE, RuntimeEvent};
         use windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW;
 
-        let event = Box::new(RuntimeEvent::IpcWriteComplete);
-        let raw = Box::into_raw(event);
         let control = self
             .control
             .lock()
-            .map_err(|error| HotkeyStartupError::Other(error.to_string()))?;
+            .unwrap_or_else(|poison| poison.into_inner());
         if !control.alive {
-            drop(unsafe { Box::from_raw(raw) });
-            return Err(HotkeyStartupError::Other(
-                "the wcenter message window is no longer available".into(),
-            ));
+            drop(control);
+            let error = "the wcenter message window is no longer available";
+            self.request_runtime_exit(RuntimeExitReason::CompletionPostFailed(error.into()));
+            return Err(HotkeyStartupError::Other(error.into()));
         }
+        let event = Box::new(RuntimeEvent::IpcWriteComplete);
+        let raw = Box::into_raw(event);
         // SAFETY: the message loop reclaims the one heap pointer from lParam.
         let posted = unsafe {
             PostMessageW(
@@ -516,10 +586,13 @@ impl MessageWindowHandle {
         };
         if posted == 0 {
             drop(unsafe { Box::from_raw(raw) });
-            return Err(HotkeyStartupError::Other(format!(
+            let error = format!(
                 "failed to post IPC write completion: {}",
                 std::io::Error::last_os_error()
-            )));
+            );
+            drop(control);
+            self.request_runtime_exit(RuntimeExitReason::CompletionPostFailed(error.clone()));
+            return Err(HotkeyStartupError::Other(error));
         }
         Ok(())
     }
@@ -530,12 +603,14 @@ impl MessageWindowHandle {
             control: Arc::new(Mutex::new(MessageWindowControlState {
                 hwnd: 0,
                 alive: true,
+                main_thread_id: 0,
+                runtime_exit: Arc::default(),
             })),
             test_hook: Some(std::sync::Arc::new(TestMessageWindowHook {
                 reply: std::sync::Mutex::new(Some(reply)),
                 posted_completions: std::sync::atomic::AtomicUsize::new(0),
                 completion_error: std::sync::atomic::AtomicBool::new(false),
-                stopped_loops: std::sync::atomic::AtomicUsize::new(0),
+                stop_error: std::sync::atomic::AtomicBool::new(false),
             })),
         }
     }
@@ -559,20 +634,20 @@ impl MessageWindowHandle {
     }
 
     #[cfg(test)]
+    pub(crate) fn fail_stop_loops(&self) {
+        self.test_hook
+            .as_ref()
+            .expect("synthetic handle")
+            .stop_error
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
     pub(crate) fn posted_completions(&self) -> usize {
         self.test_hook
             .as_ref()
             .expect("synthetic handle")
             .posted_completions
-            .load(std::sync::atomic::Ordering::SeqCst)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn stopped_loops(&self) -> usize {
-        self.test_hook
-            .as_ref()
-            .expect("synthetic handle")
-            .stopped_loops
             .load(std::sync::atomic::Ordering::SeqCst)
     }
 }
@@ -597,13 +672,24 @@ impl Drop for MessageWindow {
         // SAFETY: this object owns the message-only window and registered class.
         unsafe {
             DestroyWindow(self.hwnd);
-            if self.class_registered {
-                UnregisterClassW(
-                    self.class_name.as_ptr(),
-                    windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(std::ptr::null()),
-                );
-            }
+            UnregisterClassW(
+                self.class_name.as_ptr(),
+                windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(std::ptr::null()),
+            );
         }
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl MessageWindowHandle {
+    pub fn take_runtime_exit(&self) -> Option<RuntimeExitReason> {
+        self.control
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .runtime_exit
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .take()
     }
 }
 
