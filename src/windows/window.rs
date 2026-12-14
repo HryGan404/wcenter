@@ -549,6 +549,7 @@ fn classify_shell_window_class(class: &str, is_shell_window: bool) -> WindowShel
             "Shell_TrayWnd",
             "Shell_SecondaryTrayWnd",
             "NotifyIconOverflowWindow",
+            "Windows.UI.Core.CoreWindow",
             "Windows.UI.Composition.DesktopWindowContentBridge",
         ]
         .iter()
@@ -560,7 +561,7 @@ fn classify_shell_window_class(class: &str, is_shell_window: bool) -> WindowShel
         .any(|candidate| class.eq_ignore_ascii_case(candidate))
     {
         WindowShell::ExplorerFile
-    } else if ["ApplicationFrameWindow", "Windows.UI.Core.CoreWindow"]
+    } else if ["ApplicationFrameWindow"]
         .iter()
         .any(|candidate| class.eq_ignore_ascii_case(candidate))
     {
@@ -976,7 +977,7 @@ mod tests {
             ("CabinetWClass", false, WindowShell::ExplorerFile),
             ("ExploreWClass", false, WindowShell::ExplorerFile),
             ("ApplicationFrameWindow", false, WindowShell::UwpWinUi),
-            ("Windows.UI.Core.CoreWindow", false, WindowShell::UwpWinUi),
+            ("Windows.UI.Core.CoreWindow", false, WindowShell::SystemUi),
             ("Progman", false, WindowShell::SystemUi),
             ("WorkerW", false, WindowShell::SystemUi),
             ("Shell_TrayWnd", false, WindowShell::SystemUi),
