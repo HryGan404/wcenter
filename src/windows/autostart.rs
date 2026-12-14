@@ -197,10 +197,18 @@ impl<R: RegistryEffect> Autostart for WindowsAutostart<R> {
         let Some(command) = self.read_value()? else {
             return Ok(false);
         };
-        Ok(parse_managed_command(&command).is_some_and(|path| path.exists()))
+        let Some(path) = parse_managed_command(&command) else {
+            return Err(AutostartError::UnmanagedValue(VALUE_NAME.into()));
+        };
+        Ok(path.exists())
     }
 
     fn enable(&self) -> Result<(), AutostartError> {
+        if !self.current_executable.is_absolute() {
+            return Err(AutostartError::ExecutableNotAbsolute(
+                self.current_executable.clone(),
+            ));
+        }
         if let Some(command) = self.read_value()? {
             if parse_managed_command(&command).is_none() {
                 return Err(AutostartError::UnmanagedValue(VALUE_NAME.into()));
@@ -263,7 +271,7 @@ fn encode_utf16(value: &str) -> Vec<u16> {
     value.encode_utf16().chain([0]).collect()
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", test))]
 fn decode_utf16(bytes: &[u8]) -> io::Result<String> {
     if bytes.len() % 2 != 0 {
         return Err(io::Error::new(
@@ -275,12 +283,13 @@ fn decode_utf16(bytes: &[u8]) -> io::Result<String> {
         .chunks_exact(2)
         .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
         .collect::<Vec<_>>();
-    String::from_utf16(&units).map_err(|_| {
+    let value = String::from_utf16(&units).map_err(|_| {
         io::Error::new(
             io::ErrorKind::InvalidData,
             "registry REG_SZ value is not valid UTF-16",
         )
-    })
+    })?;
+    Ok(value.strip_suffix('\0').unwrap_or(&value).to_owned())
 }
 
 #[cfg(target_os = "windows")]
@@ -423,6 +432,10 @@ mod tests {
         let autostart = WindowsAutostart::new(registry, executable);
 
         assert!(matches!(
+            autostart.status(),
+            Err(AutostartError::UnmanagedValue(value)) if value == VALUE_NAME
+        ));
+        assert!(matches!(
             autostart.enable(),
             Err(AutostartError::UnmanagedValue(value)) if value == VALUE_NAME
         ));
@@ -447,6 +460,40 @@ mod tests {
                 .expect("registry mutex")
                 .as_deref(),
             Some(original)
+        );
+    }
+
+    #[test]
+    fn enable_rejects_a_non_absolute_current_executable() {
+        let autostart = WindowsAutostart::new(
+            MemoryRegistry::default(),
+            PathBuf::from("relative/wcenter.exe"),
+        );
+
+        assert!(matches!(
+            autostart.enable(),
+            Err(AutostartError::ExecutableNotAbsolute(path))
+                if path == Path::new("relative/wcenter.exe")
+        ));
+        assert_eq!(
+            autostart.registry.read(VALUE_NAME).expect("read registry"),
+            None
+        );
+    }
+
+    #[test]
+    fn registry_utf16_ignores_the_terminating_nul() {
+        let command = managed_command(Path::new(r"C:\Program Files\wcenter.exe"));
+        let bytes = command
+            .encode_utf16()
+            .chain([0])
+            .flat_map(u16::to_le_bytes)
+            .collect::<Vec<_>>();
+
+        assert_eq!(decode_utf16(&bytes).expect("decode REG_SZ"), command);
+        assert!(
+            decode_utf16(&bytes[..bytes.len() - 1]).is_err(),
+            "odd byte lengths are invalid"
         );
     }
 

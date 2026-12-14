@@ -49,6 +49,7 @@ pub trait FileEffect {
     fn rename(&self, from: &Path, to: &Path) -> std::io::Result<()>;
     fn remove_file(&self, path: &Path) -> std::io::Result<()>;
     fn append(&self, path: &Path, bytes: &[u8]) -> std::io::Result<()>;
+    fn list(&self, path: &Path) -> std::io::Result<Option<Vec<PathBuf>>>;
 }
 
 pub struct StdFileEffect;
@@ -82,6 +83,17 @@ impl FileEffect for StdFileEffect {
         let mut file = OpenOptions::new().create(true).append(true).open(path)?;
         file.write_all(bytes)?;
         file.flush()
+    }
+
+    fn list(&self, path: &Path) -> std::io::Result<Option<Vec<PathBuf>>> {
+        match fs::read_dir(path) {
+            Ok(entries) => entries
+                .map(|entry| entry.map(|entry| entry.path()))
+                .collect::<std::io::Result<Vec<_>>>()
+                .map(Some),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
     }
 }
 
@@ -164,8 +176,42 @@ impl<F: FileEffect> WindowsDiagnostics<F> {
         {
             self.files.remove_file(&older)?;
         }
+        remove_extra_archives(&self.files, path, &older)?;
         self.files.append(path, entry.as_bytes())
     }
+}
+
+fn remove_extra_archives<F: FileEffect>(
+    files: &F,
+    current: &Path,
+    older: &Path,
+) -> std::io::Result<()> {
+    let Some(parent) = current.parent() else {
+        return Ok(());
+    };
+    let Some(file_name) = current.file_name().and_then(|name| name.to_str()) else {
+        return Ok(());
+    };
+    let Some(entries) = files.list(parent)? else {
+        return Ok(());
+    };
+    for entry in entries {
+        if entry == older {
+            continue;
+        }
+        let Some(name) = entry.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        if name.starts_with(file_name)
+            && name
+                .strip_prefix(file_name)
+                .is_some_and(|suffix| suffix.starts_with('.'))
+            && name != format!("{file_name}.lock")
+        {
+            files.remove_file(&entry)?;
+        }
+    }
+    Ok(())
 }
 
 impl<F: FileEffect> DiagnosticsEffect for WindowsDiagnostics<F> {
@@ -370,6 +416,18 @@ mod tests {
                 .extend_from_slice(bytes);
             Ok(())
         }
+
+        fn list(&self, path: &Path) -> std::io::Result<Option<Vec<PathBuf>>> {
+            Ok(Some(
+                self.files
+                    .lock()
+                    .expect("file mutex")
+                    .keys()
+                    .filter(|candidate| candidate.parent() == Some(path))
+                    .cloned()
+                    .collect(),
+            ))
+        }
     }
 
     fn recording_fallback() -> (DiagnosticSink, Arc<Mutex<Vec<String>>>) {
@@ -481,14 +539,16 @@ mod tests {
     }
 
     #[test]
-    fn oversized_current_is_bounded_and_an_oversized_archive_is_removed() {
+    fn oversized_current_is_bounded_and_extra_archives_are_removed() {
         let path = PathBuf::from(r"C:\logs\wcenter.log");
         let older = older_path(&path);
+        let extra = PathBuf::from(r"C:\logs\wcenter.log.2");
         let files = MemoryFiles::default();
         {
             let mut files = files.files.lock().expect("file mutex");
             files.insert(path.clone(), b"new\n".to_vec());
             files.insert(older.clone(), vec![b'x'; LOG_LIMIT as usize + 10]);
+            files.insert(extra.clone(), b"extra".to_vec());
         }
         let logger = WindowsDiagnostics::with_effects(
             Some(path.clone()),
@@ -502,6 +562,7 @@ mod tests {
         let files = logger.files.files.lock().expect("file mutex");
         assert_eq!(files.len(), 1);
         assert!(files.get(&older).is_none());
+        assert!(files.get(&extra).is_none());
         assert_eq!(
             files.get(&path).expect("current log"),
             b"new\n[2026-12-14 12:34:56] entry\n"
