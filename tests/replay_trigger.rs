@@ -1,3 +1,5 @@
+#![cfg(target_os = "linux")]
+
 //! Real-binary checks for the settled Trigger replay behavior.
 
 use std::fs::{self, File};

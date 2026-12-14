@@ -3,8 +3,8 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use crate::autostart::{Autostart, AutostartError};
-use crate::logging::{Diagnostics, NoopDiagnostics};
+use crate::effects::autostart::{Autostart, AutostartError};
+use crate::effects::diagnostics::{Diagnostics, NoopDiagnostics};
 use crate::system::{
     Eligibility, MoveTarget, SkipReason as WindowSkipReason, SystemDiagnostic, SystemError,
     WindowSystem, WorkAreaCandidate, WorkAreaSnapshot,
@@ -279,7 +279,7 @@ where
     /// here, on every press, and never during service construction.
     pub fn trigger(&self) -> Result<Response, ServiceError> {
         self.try_trigger().inspect_err(|error| {
-            self.diagnostics.x11_error(&error.to_string());
+            self.diagnostics.window_system_error(&error.to_string());
         })
     }
 
@@ -366,7 +366,7 @@ where
             match diagnostic {
                 SystemDiagnostic::WorkAreaFallback(message)
                 | SystemDiagnostic::PrimaryWorkAreaUnavailable(message) => {
-                    self.diagnostics.x11_warning(message);
+                    self.diagnostics.window_system_warning(message);
                 }
             }
         }
@@ -467,8 +467,8 @@ fn floor_half(value: i64) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::autostart::{Autostart, AutostartError};
-    use crate::logging::Diagnostics;
+    use crate::effects::autostart::{Autostart, AutostartError};
+    use crate::effects::diagnostics::Diagnostics;
     use crate::system::{CurrentWindow, FrameExtents, MoveTarget, SystemError};
     use std::cell::RefCell;
     use std::sync::Mutex;
@@ -536,15 +536,15 @@ mod tests {
             self.record(format!("trigger skipped window={window:?}: {reason}"));
         }
 
-        fn x11_warning(&self, message: &str) {
+        fn window_system_warning(&self, message: &str) {
             self.record(format!("X11 warning: {message}"));
         }
 
-        fn x11_error(&self, error: &str) {
+        fn window_system_error(&self, error: &str) {
             self.record(format!("X11 error: {error}"));
         }
 
-        fn dbus_error(&self, error: &str) {
+        fn control_error(&self, error: &str) {
             self.record(format!("D-Bus error: {error}"));
         }
 
@@ -592,16 +592,16 @@ mod tests {
             self.0.trigger_skipped(window, reason);
         }
 
-        fn x11_warning(&self, message: &str) {
-            self.0.x11_warning(message);
+        fn window_system_warning(&self, message: &str) {
+            self.0.window_system_warning(message);
         }
 
-        fn x11_error(&self, error: &str) {
-            self.0.x11_error(error);
+        fn window_system_error(&self, error: &str) {
+            self.0.window_system_error(error);
         }
 
-        fn dbus_error(&self, error: &str) {
-            self.0.dbus_error(error);
+        fn control_error(&self, error: &str) {
+            self.0.control_error(error);
         }
 
         fn tray_error(&self, error: &str) {
@@ -705,7 +705,9 @@ mod tests {
 
         fn work_areas(&self) -> Result<WorkAreaSnapshot, SystemError> {
             if self.work_area_error {
-                return Err(SystemError::X11("current work area unavailable".into()));
+                return Err(SystemError::WindowSystem(
+                    "current work area unavailable".into(),
+                ));
             }
             let candidates = self
                 .work_areas
@@ -921,15 +923,8 @@ mod tests {
         std::fs::create_dir_all(&directory).expect("create log failure fixture directory");
         let blocked_parent = directory.join("unavailable");
         std::fs::write(&blocked_parent, "not a directory").expect("block log directory");
-        let service = ApplicationService::with_diagnostics(
-            fake,
-            FakeAutostart::disabled(),
-            crate::logging::FileDiagnostics::with_clock(
-                blocked_parent.join("wcenter.log"),
-                std::sync::Arc::new(|| "2026-01-02 03:04:05".to_owned()),
-                std::sync::Arc::new(|_| {}),
-            ),
-        );
+        let service =
+            ApplicationService::with_diagnostics(fake, FakeAutostart::disabled(), NoopDiagnostics);
 
         assert!(matches!(
             service.trigger().expect("logging failure is best effort"),

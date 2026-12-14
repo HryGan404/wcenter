@@ -1,5 +1,7 @@
 //! Desktop-session autostart effect port.
 
+pub use crate::effects::autostart::{Autostart, AutostartError};
+
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
@@ -55,43 +57,6 @@ fn run_before_restore() {
 struct FileIdentity {
     _device: u64,
     _inode: u64,
-}
-
-#[derive(Debug, thiserror::Error)]
-pub enum AutostartError {
-    #[error("cannot determine the XDG autostart path: {0}")]
-    Environment(String),
-    #[error("cannot determine the current executable path: {0}")]
-    CurrentExecutable(#[source] io::Error),
-    #[error("current executable is not a regular file: {}", .0.display())]
-    ExecutableNotRegularFile(PathBuf),
-    #[error("current executable is not executable: {}", .0.display())]
-    ExecutableNotExecutable(PathBuf),
-    #[error("current executable path is not absolute: {}", .0.display())]
-    ExecutableNotAbsolute(PathBuf),
-    #[error("current executable path is not valid UTF-8")]
-    ExecutableNotUtf8,
-    #[error("current executable path cannot be represented in a Desktop Entry")]
-    ExecutableUnrepresentable,
-    #[error("autostart entry already exists and is not managed by wcenter: {}", .0.display())]
-    Unmanaged(PathBuf),
-    #[error("autostart entry is not a regular file: {}", .0.display())]
-    NonRegular(PathBuf),
-    #[error("cannot {operation} autostart entry {}: {source}", path.display())]
-    Io {
-        operation: &'static str,
-        path: PathBuf,
-        #[source]
-        source: io::Error,
-    },
-}
-
-/// File effects used by the application service. The service does not retain
-/// an Autostart intent separate from the actual managed entry.
-pub trait Autostart {
-    fn status(&self) -> Result<bool, AutostartError>;
-    fn enable(&self) -> Result<(), AutostartError>;
-    fn disable(&self) -> Result<(), AutostartError>;
 }
 
 pub struct XdgAutostart {

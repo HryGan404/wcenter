@@ -112,7 +112,7 @@ pub struct MoveTarget {
 #[derive(Debug, thiserror::Error)]
 pub enum SystemError {
     #[error("{0}")]
-    X11(String),
+    WindowSystem(String),
 }
 
 /// The effects needed by the application service. Implementations must not

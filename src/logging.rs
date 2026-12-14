@@ -1,5 +1,7 @@
 //! Bounded diagnostics for the resident application.
 
+pub use crate::effects::diagnostics::{Clock, DiagnosticSink, Diagnostics};
+
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
@@ -46,45 +48,7 @@ fn leave_recoverable_backup() -> bool {
     LEAVE_RECOVERABLE_BACKUP.with(std::cell::Cell::get)
 }
 
-pub type DiagnosticSink = Arc<dyn Fn(&str) + Send + Sync>;
-pub type Clock = Arc<dyn Fn() -> String + Send + Sync>;
-
 const LOG_LIMIT: u64 = 1_048_576;
-
-pub trait Diagnostics {
-    fn diagnostic(&self, _message: &str) {}
-    fn started(&self);
-    fn stopped(&self);
-    fn paused(&self);
-    fn resumed(&self);
-    fn trigger_registered(&self);
-    fn trigger_registration_failed(&self, error: &str);
-    fn trigger_succeeded(&self, outcome: crate::application::TriggerOutcome);
-    fn trigger_skipped(&self, window: Option<u32>, reason: &str);
-    fn x11_warning(&self, message: &str);
-    fn x11_error(&self, error: &str);
-    fn dbus_error(&self, error: &str);
-    fn tray_error(&self, error: &str);
-    fn autostart_error(&self, error: &str);
-}
-
-pub struct NoopDiagnostics;
-
-impl Diagnostics for NoopDiagnostics {
-    fn started(&self) {}
-    fn stopped(&self) {}
-    fn paused(&self) {}
-    fn resumed(&self) {}
-    fn trigger_registered(&self) {}
-    fn trigger_registration_failed(&self, _error: &str) {}
-    fn trigger_succeeded(&self, _outcome: crate::application::TriggerOutcome) {}
-    fn trigger_skipped(&self, _window: Option<u32>, _reason: &str) {}
-    fn x11_warning(&self, _message: &str) {}
-    fn x11_error(&self, _error: &str) {}
-    fn dbus_error(&self, _error: &str) {}
-    fn tray_error(&self, _error: &str) {}
-    fn autostart_error(&self, _error: &str) {}
-}
 
 pub fn log_path() -> Option<PathBuf> {
     resolved_log_path(std::env::var_os("XDG_STATE_HOME"), std::env::var_os("HOME"))
@@ -563,15 +527,15 @@ impl Diagnostics for FileDiagnostics {
         }
     }
 
-    fn x11_warning(&self, message: &str) {
+    fn window_system_warning(&self, message: &str) {
         self.diagnostic(&format!("X11 warning: {message}"));
     }
 
-    fn x11_error(&self, error: &str) {
+    fn window_system_error(&self, error: &str) {
         self.diagnostic(&format!("X11 error: {error}"));
     }
 
-    fn dbus_error(&self, error: &str) {
+    fn control_error(&self, error: &str) {
         self.diagnostic(&format!("D-Bus error: {error}"));
     }
 
@@ -1479,12 +1443,12 @@ mod tests {
             work_area_source_fallback: None,
         });
         logger.trigger_skipped(Some(42), "Hidden");
-        logger.x11_warning("_GTK_WORKAREAS unavailable");
+        logger.window_system_warning("_GTK_WORKAREAS unavailable");
         logger.tray_error("host unavailable");
         logger.paused();
         logger.resumed();
-        logger.x11_error("connection closed");
-        logger.dbus_error("bus unavailable");
+        logger.window_system_error("connection closed");
+        logger.control_error("bus unavailable");
         logger.autostart_error("permission denied");
         logger.stopped();
 

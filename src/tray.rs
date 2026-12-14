@@ -517,9 +517,8 @@ mod tests {
         fn trigger_registration_failed(&self, _error: &str) {}
         fn trigger_succeeded(&self, _outcome: crate::application::TriggerOutcome) {}
         fn trigger_skipped(&self, _window: Option<u32>, _reason: &str) {}
-        fn x11_warning(&self, _message: &str) {}
-        fn x11_error(&self, _error: &str) {}
-        fn dbus_error(&self, _error: &str) {}
+        fn window_system_error(&self, _error: &str) {}
+        fn control_error(&self, _error: &str) {}
         fn tray_error(&self, error: &str) {
             if self.panic_on_error {
                 panic!("fake diagnostics unavailable");
