@@ -62,7 +62,7 @@ pub enum X11Error {
 
 impl From<X11Error> for SystemError {
     fn from(value: X11Error) -> Self {
-        SystemError::X11(value.to_string())
+        SystemError::WindowSystem(value.to_string())
     }
 }
 

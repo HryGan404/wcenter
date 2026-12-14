@@ -101,7 +101,7 @@ pub fn control_call<W: WindowSystem>(
         .to_string();
     let request = request_from_member(&member)?;
     let response = service.request(request).inspect_err(|error| {
-        service.diagnostics().dbus_error(&error.to_string());
+        service.diagnostics().control_error(&error.to_string());
     })?;
     Ok(render_response(message, response))
 }
@@ -253,7 +253,7 @@ mod tests {
 
     impl WindowSystem for NoopWindowSystem {
         fn snapshot_current_window(&self) -> Result<Option<CurrentWindow>, SystemError> {
-            Err(SystemError::X11("unexpected Trigger".into()))
+            Err(SystemError::WindowSystem("unexpected Trigger".into()))
         }
 
         fn work_areas(&self) -> Result<WorkAreaSnapshot, SystemError> {
@@ -279,7 +279,7 @@ mod tests {
             _window: u32,
             _target: MoveTarget,
         ) -> Result<(), SystemError> {
-            Err(SystemError::X11("unexpected move".into()))
+            Err(SystemError::WindowSystem("unexpected move".into()))
         }
     }
 

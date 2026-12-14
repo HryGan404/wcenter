@@ -83,7 +83,7 @@ pub fn start() -> Result<Startup, StartupFailure> {
         Ok(Ownership::AlreadyRunning) => return Ok(Startup::AlreadyRunning),
         Ok(Ownership::Acquired(connection)) => connection,
         Err(error) => {
-            diagnostics.dbus_error(&error.to_string());
+            diagnostics.control_error(&error.to_string());
             return Err(StartupFailure {
                 error: StartupError::Control(error),
                 diagnosed: true,
@@ -96,7 +96,7 @@ pub fn start() -> Result<Startup, StartupFailure> {
             if matches!(error, X11Error::TriggerConflict) {
                 diagnostics.trigger_registration_failed(&error.to_string());
             } else {
-                diagnostics.x11_error(&error.to_string());
+                diagnostics.window_system_error(&error.to_string());
             }
             return Err(StartupFailure {
                 error: StartupError::X11(error),
@@ -171,14 +171,14 @@ pub fn run(resident: Resident) -> Result<(), RuntimeFailure> {
                 .member()
                 .is_some_and(|member| !control::is_control_member(&member))
             {
-                service.diagnostics().dbus_error(&format!(
+                service.diagnostics().control_error(&format!(
                     "unsupported control member {:?}",
                     message.member()
                 ));
             }
             let reply = dispatch_control_message(&service, &message);
             if reply.msg_type() == dbus::MessageType::Error {
-                service.diagnostics().dbus_error(&format!(
+                service.diagnostics().control_error(&format!(
                     "control member {:?} returned an error",
                     message.member()
                 ));
@@ -188,7 +188,7 @@ pub fn run(resident: Resident) -> Result<(), RuntimeFailure> {
             }
             resident.connection.send(reply).map_err(|_| {
                 let error = dbus::Error::new_failed("failed to send control reply");
-                service.diagnostics().dbus_error(&error.to_string());
+                service.diagnostics().control_error(&error.to_string());
                 RuntimeFailure {
                     error: RuntimeError::Control(control::ControlError::Dbus(error)),
                     diagnosed: true,
@@ -261,7 +261,9 @@ fn process_trigger_event<W: WindowSystem>(
     let trigger = match result {
         Ok(trigger) => trigger,
         Err(error) => {
-            service.diagnostics().x11_error(&error.to_string());
+            service
+                .diagnostics()
+                .window_system_error(&error.to_string());
             return;
         }
     };
@@ -440,11 +442,10 @@ mod tests {
         fn trigger_registration_failed(&self, _error: &str) {}
         fn trigger_succeeded(&self, _outcome: crate::application::TriggerOutcome) {}
         fn trigger_skipped(&self, _window: Option<u32>, _reason: &str) {}
-        fn x11_warning(&self, _message: &str) {}
-        fn x11_error(&self, error: &str) {
+        fn window_system_error(&self, error: &str) {
             (self.0)(&format!("trigger processing failed: {error}"));
         }
-        fn dbus_error(&self, _error: &str) {}
+        fn control_error(&self, _error: &str) {}
         fn tray_error(&self, _error: &str) {}
         fn autostart_error(&self, _error: &str) {}
     }

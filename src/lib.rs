@@ -1,11 +1,20 @@
 pub mod application;
-pub mod autostart;
 pub mod cli;
-pub mod control;
-pub mod daemon;
-pub mod logging;
+pub mod effects;
+pub mod platform;
 pub mod system;
+
+#[cfg(target_os = "linux")]
+pub mod autostart;
+#[cfg(target_os = "linux")]
+pub mod control;
+#[cfg(target_os = "linux")]
+pub mod daemon;
+#[cfg(target_os = "linux")]
+pub mod logging;
+#[cfg(target_os = "linux")]
 pub mod tray;
+#[cfg(target_os = "linux")]
 pub mod x11;
 
 pub use application::{

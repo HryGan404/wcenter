@@ -15,11 +15,11 @@ name = "wcenter"
 path = "src/lib.rs"
 
 [dependencies]
-dbus = "0.9"
-libc = "0.2"
 thiserror = "2"
-x11rb = { version = "0.13", features = ["randr"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 appindicator3 = "0.3"
+dbus = "0.9"
 gtk = "0.18"
+libc = "0.2"
+x11rb = { version = "0.13", features = ["randr"] }
