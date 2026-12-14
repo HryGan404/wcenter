@@ -30,6 +30,7 @@ pub enum ControlRuntime {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TrayRuntime {
     StatusNotifier,
+    NativeNotificationArea,
     Placeholder,
 }
 
@@ -146,7 +147,7 @@ pub const fn choose_platform(platform: Platform) -> PlatformComposition {
             window_system: WindowSystemRuntime::Win32,
             process: ProcessRuntime::NamedMutex,
             control: ControlRuntime::NamedPipes,
-            tray: TrayRuntime::Placeholder,
+            tray: TrayRuntime::NativeNotificationArea,
             diagnostics: DiagnosticsRuntime::WindowsFile,
             autostart: AutostartRuntime::WindowsRegistry,
         },
