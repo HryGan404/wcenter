@@ -293,8 +293,8 @@ impl WindowsNative for Win32Native {
     fn foreground_window(&self) -> Result<Option<NativeForegroundWindow>, NativeError> {
         use windows_sys::Win32::UI::WindowsAndMessaging::{
             GA_ROOT, GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetAncestor, GetForegroundWindow,
-            GetWindowLongPtrW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, WS_CHILD,
-            WS_EX_DLGMODALFRAME, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+            GetWindowLongPtrW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, WS_CAPTION,
+            WS_CHILD, WS_EX_DLGMODALFRAME, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
         };
 
         // SAFETY: GetForegroundWindow has no pointer preconditions.
@@ -319,9 +319,9 @@ impl WindowsNative for Win32Native {
             let same_session = process_id != 0 && same_session_as_current(process_id);
             let integrity = process_integrity_relation(process_id);
             let window_rect = query_window_rect(hwnd).ok();
+            let outer_frame = extended_frame_bounds(hwnd).ok();
+            let monitor = monitor_rect(hwnd);
             let maximized = windows_sys::Win32::UI::WindowsAndMessaging::IsZoomed(hwnd) != 0;
-            let fullscreen = !maximized
-                && window_rect.is_some_and(|rect| fullscreen_geometry(hwnd, rect, cloaked));
             let handle = self
                 .handles
                 .lock()
@@ -336,9 +336,11 @@ impl WindowsNative for Win32Native {
                     cloaked,
                     top_level: top_level && style & WS_CHILD == 0,
                     nonzero_size: window_rect.is_some_and(|rect| rect.width > 0 && rect.height > 0),
+                    frameless: style & WS_CAPTION != WS_CAPTION,
                     minimized: IsIconic(hwnd) != 0,
                     maximized,
-                    fullscreen,
+                    outer_frame,
+                    monitor,
                     owned: !owner.is_null(),
                     tool_window: extended_style & WS_EX_TOOLWINDOW != 0,
                     no_activate: extended_style & WS_EX_NOACTIVATE != 0,
@@ -353,33 +355,7 @@ impl WindowsNative for Win32Native {
     }
 
     fn extended_frame_bounds(&self, window: NativeWindowHandle) -> Result<Rect, NativeError> {
-        use std::mem::size_of;
-
-        use windows_sys::Win32::Foundation::RECT;
-        use windows_sys::Win32::Graphics::Dwm::{
-            DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
-        };
-
-        let hwnd = decode_window(window);
-        let mut bounds = RECT::default();
-        // SAFETY: bounds points to a correctly sized RECT and the HWND came
-        // from the current native snapshot.
-        let result = unsafe {
-            DwmGetWindowAttribute(
-                hwnd,
-                DWMWA_EXTENDED_FRAME_BOUNDS as u32,
-                &mut bounds as *mut RECT as *mut _,
-                size_of::<RECT>() as u32,
-            )
-        };
-        if result < 0 {
-            return Err(NativeError(format!(
-                "DWM extended frame bounds unavailable (HRESULT 0x{result:08X})"
-            )));
-        }
-        from_rect(bounds).ok_or_else(|| {
-            NativeError("DWM extended frame bounds are outside the supported range".into())
-        })
+        extended_frame_bounds(decode_window(window))
     }
 
     fn window_rect(&self, window: NativeWindowHandle) -> Result<Rect, NativeError> {
@@ -468,6 +444,34 @@ impl WindowsNative for Win32Native {
         }
         Ok(())
     }
+}
+
+#[cfg(target_os = "windows")]
+fn extended_frame_bounds(hwnd: windows_sys::Win32::Foundation::HWND) -> Result<Rect, NativeError> {
+    use std::mem::size_of;
+
+    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::Graphics::Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
+
+    let mut bounds = RECT::default();
+    // SAFETY: bounds points to a correctly sized RECT and the HWND came
+    // from the current native snapshot.
+    let result = unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_EXTENDED_FRAME_BOUNDS as u32,
+            &mut bounds as *mut RECT as *mut _,
+            size_of::<RECT>() as u32,
+        )
+    };
+    if result < 0 {
+        return Err(NativeError(format!(
+            "DWM extended frame bounds unavailable (HRESULT 0x{result:08X})"
+        )));
+    }
+    from_rect(bounds).ok_or_else(|| {
+        NativeError("DWM extended frame bounds are outside the supported range".into())
+    })
 }
 
 #[cfg(target_os = "windows")]
@@ -571,7 +575,7 @@ fn query_window_rect(hwnd: windows_sys::Win32::Foundation::HWND) -> Result<Rect,
 }
 
 #[cfg(target_os = "windows")]
-fn monitor_info(hwnd: windows_sys::Win32::Foundation::HWND) -> Option<(Rect, Rect)> {
+fn monitor_rect(hwnd: windows_sys::Win32::Foundation::HWND) -> Option<Rect> {
     use windows_sys::Win32::Graphics::Gdi::{
         GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
     };
@@ -585,42 +589,7 @@ fn monitor_info(hwnd: windows_sys::Win32::Foundation::HWND) -> Option<(Rect, Rec
         return None;
     }
     let result = unsafe { GetMonitorInfoW(monitor, &mut info) };
-    (result != 0)
-        .then(|| Some((from_rect(info.rcMonitor)?, from_rect(info.rcWork)?)))
-        .flatten()
-}
-
-#[cfg(target_os = "windows")]
-fn fullscreen_geometry(
-    hwnd: windows_sys::Win32::Foundation::HWND,
-    window: Rect,
-    cloaked: bool,
-) -> bool {
-    !cloaked
-        && window.width > 0
-        && window.height > 0
-        && monitor_info(hwnd).is_some_and(|(monitor, work_area)| {
-            fullscreen_from_rectangles(window, monitor, work_area)
-        })
-}
-
-#[cfg(any(target_os = "windows", test))]
-fn fullscreen_from_rectangles(window: Rect, monitor: Rect, work_area: Rect) -> bool {
-    window.width > 0 && window.height > 0 && {
-        let covers_monitor = window.x <= monitor.x
-            && window.y <= monitor.y
-            && i64::from(window.x) + i64::from(window.width)
-                >= i64::from(monitor.x) + i64::from(monitor.width)
-            && i64::from(window.y) + i64::from(window.height)
-                >= i64::from(monitor.y) + i64::from(monitor.height);
-        let extends_beyond_work_area = window.x < work_area.x
-            || window.y < work_area.y
-            || i64::from(window.x) + i64::from(window.width)
-                > i64::from(work_area.x) + i64::from(work_area.width)
-            || i64::from(window.y) + i64::from(window.height)
-                > i64::from(work_area.y) + i64::from(work_area.height);
-        covers_monitor && extends_beyond_work_area
-    }
+    (result != 0).then(|| from_rect(info.rcMonitor)).flatten()
 }
 
 #[cfg(target_os = "windows")]
@@ -875,7 +844,18 @@ mod tests {
             Case {
                 name: "fullscreen window",
                 facts: NativeWindowFacts {
-                    fullscreen: true,
+                    outer_frame: Some(Rect {
+                        x: 0,
+                        y: 0,
+                        width: 1_920,
+                        height: 1_080,
+                    }),
+                    monitor: Some(Rect {
+                        x: 0,
+                        y: 0,
+                        width: 1_920,
+                        height: 1_080,
+                    }),
                     ..normal_facts()
                 },
                 expected: Eligibility::Ineligible(SkipReason::Fullscreen),
@@ -1051,41 +1031,110 @@ mod tests {
     }
 
     #[test]
-    fn fullscreen_geometry_is_independent_of_a_title_bar() {
-        let monitor = Rect {
-            x: -1_920,
-            y: 0,
-            width: 1_920,
-            height: 1_080,
-        };
-        let work_area = Rect {
-            x: -1_920,
-            y: 0,
-            width: 1_920,
-            height: 1_032,
-        };
+    fn public_window_snapshot_classifies_frameless_fullscreen_and_oversized_facts() {
+        struct Case {
+            name: &'static str,
+            facts: NativeWindowFacts,
+            expected: Eligibility,
+        }
 
-        assert!(fullscreen_from_rectangles(monitor, monitor, work_area));
-        assert!(!fullscreen_from_rectangles(
-            Rect {
-                x: -1_920,
-                y: 0,
-                width: 1_920,
-                height: 1_032,
+        let cases = [
+            Case {
+                name: "frameless normal application",
+                facts: NativeWindowFacts {
+                    frameless: true,
+                    ..normal_facts()
+                },
+                expected: Eligibility::Eligible,
             },
-            monitor,
-            work_area
-        ));
-        assert!(!fullscreen_from_rectangles(
-            Rect {
-                x: -1_940,
-                y: -20,
-                width: 1_920,
-                height: 1_080,
+            Case {
+                name: "display-covering frameless window with an auto-hidden taskbar",
+                facts: NativeWindowFacts {
+                    frameless: true,
+                    outer_frame: Some(Rect {
+                        x: -1_921,
+                        y: -1,
+                        width: 1_920,
+                        height: 1_080,
+                    }),
+                    monitor: Some(Rect {
+                        x: -1_920,
+                        y: 0,
+                        width: 1_920,
+                        height: 1_080,
+                    }),
+                    ..normal_facts()
+                },
+                expected: Eligibility::Ineligible(SkipReason::Fullscreen),
             },
-            monitor,
-            work_area
-        ));
+            Case {
+                name: "fullscreen-sized frameless window with a visible taskbar reservation",
+                facts: NativeWindowFacts {
+                    frameless: true,
+                    outer_frame: Some(Rect {
+                        x: 0,
+                        y: 0,
+                        width: 1_920,
+                        height: 1_080,
+                    }),
+                    monitor: Some(Rect {
+                        x: 0,
+                        y: 0,
+                        width: 1_920,
+                        height: 1_080,
+                    }),
+                    ..normal_facts()
+                },
+                expected: Eligibility::Ineligible(SkipReason::Fullscreen),
+            },
+            Case {
+                name: "oversized or spanning window that does not match a display exactly",
+                facts: NativeWindowFacts {
+                    frameless: true,
+                    outer_frame: Some(Rect {
+                        x: -1_940,
+                        y: -20,
+                        width: 1_920,
+                        height: 1_080,
+                    }),
+                    monitor: Some(Rect {
+                        x: -1_920,
+                        y: 0,
+                        width: 1_920,
+                        height: 1_080,
+                    }),
+                    ..normal_facts()
+                },
+                expected: Eligibility::Eligible,
+            },
+        ];
+
+        for case in cases {
+            let mut native = fake_native(
+                Rect {
+                    x: -1_920,
+                    y: 0,
+                    width: 1_920,
+                    height: 1_080,
+                },
+                Rect {
+                    x: -1_920,
+                    y: 0,
+                    width: 1_920,
+                    height: 1_080,
+                },
+            );
+            native.foreground.as_mut().expect("foreground").state = case.facts;
+            if matches!(case.expected, Eligibility::Ineligible(_)) {
+                native.frame_error = Some("fullscreen facts stop before DWM placement geometry");
+            }
+
+            let snapshot = WindowsWindowSystem::new(native)
+                .snapshot_current_window()
+                .expect("snapshot succeeds")
+                .expect("foreground exists");
+            assert_eq!(snapshot.eligibility, case.expected, "{}", case.name);
+        }
     }
 
     #[test]
@@ -1157,6 +1206,46 @@ mod tests {
     }
 
     #[test]
+    fn snap_like_application_window_has_no_special_eligibility_rejection() {
+        let mut native = fake_native(
+            Rect {
+                x: 0,
+                y: 0,
+                width: 960,
+                height: 1_080,
+            },
+            Rect {
+                x: 0,
+                y: 0,
+                width: 1_920,
+                height: 1_040,
+            },
+        );
+        native.foreground.as_mut().expect("foreground").state = NativeWindowFacts {
+            frameless: false,
+            outer_frame: Some(Rect {
+                x: 0,
+                y: 0,
+                width: 960,
+                height: 1_080,
+            }),
+            monitor: Some(Rect {
+                x: 0,
+                y: 0,
+                width: 1_920,
+                height: 1_080,
+            }),
+            ..normal_facts()
+        };
+
+        let snapshot = WindowsWindowSystem::new(native)
+            .snapshot_current_window()
+            .expect("snapshot succeeds")
+            .expect("foreground exists");
+        assert_eq!(snapshot.eligibility, Eligibility::Eligible);
+    }
+
+    #[test]
     fn pointer_sized_windows_get_stable_u32_diagnostic_ids() {
         let mut handles = WindowHandleMap::default();
         let large = usize::MAX;
@@ -1212,7 +1301,15 @@ mod tests {
             }),
             (SkipReason::Minimized, |facts| facts.minimized = true),
             (SkipReason::Maximized, |facts| facts.maximized = true),
-            (SkipReason::Fullscreen, |facts| facts.fullscreen = true),
+            (SkipReason::Fullscreen, |facts| {
+                facts.outer_frame = Some(Rect {
+                    x: 0,
+                    y: 0,
+                    width: 1_920,
+                    height: 1_080,
+                });
+                facts.monitor = facts.outer_frame;
+            }),
             (SkipReason::Owned, |facts| facts.owned = true),
             (SkipReason::Dialog, |facts| facts.dialog = true),
             (SkipReason::Utility, |facts| facts.tool_window = true),
