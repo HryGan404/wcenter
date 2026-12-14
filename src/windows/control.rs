@@ -1322,14 +1322,13 @@ mod native {
         }
         let mut io = NativeIo { server, stop };
         let mut dispatcher = handle;
-        let result = super::serve_one(
+        super::serve_one(
             &mut io,
             &mut dispatcher,
             quit_completion,
             &mut NativeQuitSignal { handle },
             &mut |message| diagnostics.control_error(message),
-        );
-        result
+        )
     }
 
     fn write_response(
