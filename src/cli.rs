@@ -60,7 +60,7 @@ where
 fn is_windows_managed_marker(argument: &str) -> bool {
     #[cfg(target_os = "windows")]
     {
-        return argument == crate::effects::autostart::WINDOWS_MANAGED_MARKER;
+        argument == crate::effects::autostart::WINDOWS_MANAGED_MARKER
     }
     #[cfg(not(target_os = "windows"))]
     {
