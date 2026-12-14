@@ -15,8 +15,10 @@ pub enum WindowsCliError {
     DaemonUnavailable,
     #[error("{0}")]
     Resident(String),
-    #[error("Windows control runtime is not implemented")]
-    ControlRuntimeUnavailable,
+    #[error("cannot identify the current Windows user session: {0}")]
+    InstanceIdentity(#[source] std::io::Error),
+    #[error(transparent)]
+    Control(#[from] crate::windows::control::ControlClientError),
     #[error("{0}")]
     Service(#[from] ServiceError),
     #[error("autostart request returned an unexpected response")]
@@ -68,11 +70,42 @@ pub fn execute(command: Command) -> Result<Option<String>, WindowsCliError> {
         Command::Start => crate::windows::runtime::run()
             .map(|()| None)
             .map_err(|error| WindowsCliError::Resident(error.to_string())),
-        Command::Status => Err(WindowsCliError::DaemonUnavailable),
-        Command::Pause | Command::Resume | Command::Quit => {
-            Err(WindowsCliError::ControlRuntimeUnavailable)
-        }
+        Command::Pause => control(crate::windows::control::ControlRequest::Pause),
+        Command::Resume => control(crate::windows::control::ControlRequest::Resume),
+        Command::Status => control(crate::windows::control::ControlRequest::Status),
+        Command::Quit => control(crate::windows::control::ControlRequest::Quit),
     }
+}
+
+#[cfg(target_os = "windows")]
+fn control(
+    request: crate::windows::control::ControlRequest,
+) -> Result<Option<String>, WindowsCliError> {
+    let names = crate::windows::control::native_instance_names()
+        .map_err(WindowsCliError::InstanceIdentity)?;
+    let output = crate::windows::control::request(
+        &crate::windows::control::NamedPipeTransport::new(),
+        &names,
+        request,
+    )?;
+    Ok((!output.is_empty()).then_some(output))
+}
+
+#[cfg(not(target_os = "windows"))]
+fn control(
+    _request: crate::windows::control::ControlRequest,
+) -> Result<Option<String>, WindowsCliError> {
+    Err(WindowsCliError::DaemonUnavailable)
+}
+
+#[cfg(any(target_os = "windows", test))]
+pub fn dispatch_control<T: crate::windows::control::ControlTransport>(
+    transport: &T,
+    names: &crate::windows::control::InstanceNames,
+    request: crate::windows::control::ControlRequest,
+) -> Result<Option<String>, WindowsCliError> {
+    let output = crate::windows::control::request(transport, names, request)?;
+    Ok((!output.is_empty()).then_some(output))
 }
 
 pub fn process_autostart<W>(
@@ -201,7 +234,7 @@ mod tests {
     }
 
     #[test]
-    fn resident_start_has_a_dedicated_error_and_control_remains_unavailable() {
+    fn resident_start_has_a_dedicated_error_and_controls_require_a_daemon() {
         assert!(matches!(
             WindowsCliError::Resident("shortcut conflict".into()),
             WindowsCliError::Resident(message) if message == "shortcut conflict"
@@ -209,8 +242,53 @@ mod tests {
         for command in [Command::Pause, Command::Resume, Command::Quit] {
             assert!(matches!(
                 execute(command),
-                Err(WindowsCliError::ControlRuntimeUnavailable)
+                Err(WindowsCliError::DaemonUnavailable)
             ));
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn pipe_control_maps_each_public_command_to_the_internal_request() {
+        use crate::windows::control::{ControlRequest, InstanceNames, NamedPipeTransport};
+
+        let names = InstanceNames {
+            singleton: r"Local\test.mutex".into(),
+            pipe: r"\\.\pipe\Local\test.control".into(),
+        };
+        for (request, wire, response, expected) in [
+            (
+                ControlRequest::Pause,
+                b"pause\n".as_slice(),
+                b"OK\n".as_slice(),
+                Some(String::new()),
+            ),
+            (
+                ControlRequest::Resume,
+                b"resume\n".as_slice(),
+                b"OK\n".as_slice(),
+                Some(String::new()),
+            ),
+            (
+                ControlRequest::Quit,
+                b"quit\n".as_slice(),
+                b"OK\n".as_slice(),
+                Some(String::new()),
+            ),
+            (
+                ControlRequest::Status,
+                b"status\n".as_slice(),
+                b"OK\nrunning (active)\ntrigger: Ctrl+Alt+C\nautostart: on\n",
+                Some("running (active)\ntrigger: Ctrl+Alt+C\nautostart: on\n".to_string()),
+            ),
+        ] {
+            let transport = NamedPipeTransport::with_response(response.to_vec());
+            assert_eq!(
+                super::dispatch_control(&transport, &names, request)
+                    .expect("control command succeeds"),
+                expected
+            );
+            assert_eq!(transport.calls(), [(names.pipe.clone(), wire.to_vec())]);
         }
     }
 

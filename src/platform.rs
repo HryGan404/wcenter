@@ -17,12 +17,14 @@ pub enum WindowSystemRuntime {
 pub enum ProcessRuntime {
     Unix,
     Placeholder,
+    NamedMutex,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ControlRuntime {
     SessionDbus,
     Placeholder,
+    NamedPipes,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -142,8 +144,8 @@ pub const fn choose_platform(platform: Platform) -> PlatformComposition {
         Platform::Windows => PlatformComposition {
             platform,
             window_system: WindowSystemRuntime::Win32,
-            process: ProcessRuntime::Placeholder,
-            control: ControlRuntime::Placeholder,
+            process: ProcessRuntime::NamedMutex,
+            control: ControlRuntime::NamedPipes,
             tray: TrayRuntime::Placeholder,
             diagnostics: DiagnosticsRuntime::WindowsFile,
             autostart: AutostartRuntime::WindowsRegistry,
@@ -194,6 +196,8 @@ mod tests {
     fn windows_composition_selects_windows_state_adapters() {
         let composition = choose_platform(Platform::Windows);
         assert_eq!(composition.window_system, WindowSystemRuntime::Win32);
+        assert_eq!(composition.process, ProcessRuntime::NamedMutex);
+        assert_eq!(composition.control, ControlRuntime::NamedPipes);
         assert_eq!(composition.diagnostics, DiagnosticsRuntime::WindowsFile);
         assert_eq!(composition.autostart, AutostartRuntime::WindowsRegistry);
         assert!(

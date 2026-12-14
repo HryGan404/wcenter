@@ -3,6 +3,7 @@
 use crate::application::{ApplicationService, Request, RunState};
 #[cfg(target_os = "windows")]
 use crate::effects::diagnostics::Diagnostics;
+use std::sync::mpsc;
 
 pub const CONTROL_MESSAGE: u32 = 0x8001;
 const CONTROL_PAUSE: usize = 1;
@@ -15,10 +16,14 @@ pub enum RuntimeError {
     Startup(String),
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Debug)]
 pub enum RuntimeEvent {
     Hotkey,
     Control(Request),
+    ControlBytes {
+        bytes: Vec<u8>,
+        reply: mpsc::Sender<Vec<u8>>,
+    },
 }
 
 /// Runs runtime events on the thread that owns the ApplicationService.
@@ -27,6 +32,8 @@ pub enum RuntimeEvent {
 /// never maintain a second Active/Paused state or touch hotkey registration.
 pub struct MessageLoop<W> {
     service: ApplicationService<W>,
+    #[cfg(target_os = "windows")]
+    message_window: Option<crate::windows::hotkey::MessageWindowHandle>,
 }
 
 impl<W> MessageLoop<W>
@@ -34,7 +41,24 @@ where
     W: crate::system::WindowSystem,
 {
     pub fn new(service: ApplicationService<W>) -> Self {
-        Self { service }
+        Self {
+            service,
+            #[cfg(target_os = "windows")]
+            message_window: None,
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    pub fn with_message_window(
+        service: ApplicationService<W>,
+        message_window: crate::windows::hotkey::MessageWindowHandle,
+    ) -> Self {
+        // This construction seam also exercises status/pause/resume through the
+        // same message window before a real Quit can close it.
+        Self {
+            service,
+            message_window: Some(message_window),
+        }
     }
 
     pub fn service(&self) -> &ApplicationService<W> {
@@ -53,6 +77,21 @@ where
                 let _ = self.service.request(request);
                 !self.service.shutdown().requested()
             }
+            RuntimeEvent::ControlBytes { bytes, reply } => {
+                let response = crate::windows::control::dispatch_bytes(&self.service, &bytes);
+                let _ = reply.send(response);
+                if self.service.shutdown().requested() {
+                    self.stop_message_loop();
+                }
+                !self.service.shutdown().requested()
+            }
+        }
+    }
+
+    fn stop_message_loop(&self) {
+        #[cfg(target_os = "windows")]
+        if let Some(message_window) = &self.message_window {
+            let _ = message_window.stop_loop();
         }
     }
 }
@@ -82,27 +121,101 @@ pub fn control_request(command: usize) -> Option<Request> {
     }
 }
 
+type CleanupEffect<'a, E> = (&'a str, Box<dyn FnMut() -> Result<(), E>>);
+
+pub fn cleanup_effects<E, F>(steps: &mut [CleanupEffect<'_, E>], mut on_error: F)
+where
+    F: FnMut(&str, &E),
+{
+    for (name, effect) in steps {
+        if let Err(error) = effect() {
+            on_error(name, &error);
+        }
+    }
+}
+
+pub trait CleanupStep {
+    fn run(&self) -> std::io::Result<()>;
+}
+
+pub fn cleanup_quit_sequence<H, C, S, F>(
+    hotkey: &H,
+    control: &C,
+    singleton: &S,
+    mut on_error: F,
+) -> Vec<&'static str>
+where
+    H: CleanupStep,
+    C: CleanupStep,
+    S: CleanupStep,
+    F: FnMut(&str, &std::io::Error),
+{
+    let mut attempted = Vec::new();
+    for (name, step) in [
+        ("release hotkey", hotkey as &dyn CleanupStep),
+        ("stop IPC", control as &dyn CleanupStep),
+        ("release singleton", singleton as &dyn CleanupStep),
+    ] {
+        attempted.push(name);
+        if let Err(error) = step.run() {
+            on_error(name, &error);
+        }
+    }
+    attempted
+}
+
 #[cfg(target_os = "windows")]
 pub fn run() -> Result<(), RuntimeError> {
     use std::sync::Arc;
 
     use crate::windows::autostart::{CurrentUserRun, WindowsAutostart};
+    use crate::windows::control::{
+        IpcThread, NativeSingleton, StartError, StartOutcome, native_instance_names,
+        start_with_instance,
+    };
     use crate::windows::diagnostics::WindowsDiagnostics;
     use crate::windows::hotkey::{MessageWindow, register};
     use crate::windows::window::{Win32Native, WindowsWindowSystem};
 
-    let native = Win32Native::new().map_err(|error| RuntimeError::Startup(error.0))?;
     let diagnostics = Arc::new(WindowsDiagnostics::from_environment());
-    let message_window = MessageWindow::create().map_err(|error| {
+    let names = native_instance_names().map_err(|error| {
+        diagnostics.control_error(&error.to_string());
         RuntimeError::Startup(format!(
-            "failed to initialize the Windows message loop: {error}"
+            "failed to identify the current Windows user session: {error}"
         ))
     })?;
+    let (singleton, native, message_window) =
+        match start_with_instance(&NativeSingleton, &names, || {
+            let native = Win32Native::new().map_err(|error| error.0)?;
+            let message_window = MessageWindow::create().map_err(|error| error.to_string())?;
+            Ok((native, message_window))
+        }) {
+            Ok(StartOutcome::AlreadyRunning) => {
+                println!("wcenter is already running");
+                return Ok(());
+            }
+            Ok(StartOutcome::Started {
+                instance,
+                resident: (native, message_window),
+            }) => (instance, native, message_window),
+            Err(StartError::Singleton(error)) => {
+                diagnostics.control_error(&error.to_string());
+                return Err(RuntimeError::Startup(format!(
+                    "failed to acquire the current user session mutex: {error}"
+                )));
+            }
+            Err(StartError::Resident { instance, error }) => {
+                drop(instance);
+                return Err(RuntimeError::Startup(error));
+            }
+        };
     // SAFETY: the message window and its HWND live on this thread for the loop.
     let mut hotkey = match unsafe { register(message_window.handle()) } {
         Ok(hotkey) => hotkey,
         Err(error) => {
             diagnostics.trigger_registration_failed(&error.to_string());
+            drop(message_window);
+            drop(singleton);
             return Err(RuntimeError::Startup(error.to_string()));
         }
     };
@@ -112,11 +225,30 @@ pub fn run() -> Result<(), RuntimeError> {
         diagnostics.clone(),
         Arc::default(),
     );
+    let ipc = match IpcThread::start(names.pipe.clone(), message_window.handle()) {
+        Ok(ipc) => ipc,
+        Err(error) => {
+            hotkey.release();
+            diagnostics.control_error(&format!(
+                "failed to initialize the Windows control channel: {error}"
+            ));
+            drop(message_window);
+            drop(singleton);
+            return Err(RuntimeError::Startup(format!(
+                "failed to initialize the Windows control channel: {error}"
+            )));
+        }
+    };
     service.started();
-    let mut message_loop = MessageLoop::new(service);
+    let mut message_loop = MessageLoop::with_message_window(service, message_window.handle());
     let result = message_window.run(|event| message_loop.dispatch(event));
-    hotkey.release();
+    let ipc = std::sync::Mutex::new(ipc);
+    cleanup_quit_sequence(&hotkey, &ipc, &singleton, |step, error| {
+        diagnostics.control_error(&format!("cleanup step {step} failed: {error}"));
+    });
     message_loop.service().stopped();
+    drop(message_window);
+    drop(singleton);
     result.map_err(|error| RuntimeError::Startup(error.to_string()))
 }
 
@@ -188,7 +320,12 @@ mod tests {
                 .expect("diagnostic mutex")
                 .push(error.into());
         }
-        fn control_error(&self, _error: &str) {}
+        fn control_error(&self, error: &str) {
+            self.messages
+                .lock()
+                .expect("diagnostic mutex")
+                .push(error.into());
+        }
         fn tray_error(&self, _error: &str) {}
         fn autostart_error(&self, _error: &str) {}
     }
@@ -435,6 +572,99 @@ mod tests {
 
         assert!(!message_loop.dispatch(RuntimeEvent::Control(Request::Quit)));
         assert!(message_loop.service().shutdown().requested());
+    }
+
+    #[test]
+    fn quit_reply_is_sent_before_the_message_loop_requests_cleanup() {
+        use std::sync::mpsc;
+
+        let service = crate::application::ApplicationService::new(
+            WindowsWindowSystem::new(CountingNative::new(Arc::default())),
+            DisabledAutostart,
+        );
+        let mut message_loop = MessageLoop::new(service);
+        let (reply, response) = mpsc::channel();
+
+        assert!(!message_loop.dispatch(RuntimeEvent::ControlBytes {
+            bytes: b"quit\n".to_vec(),
+            reply,
+        }));
+        assert_eq!(response.recv().expect("accepted quit reply"), b"OK\n");
+        assert!(message_loop.service().shutdown().requested());
+    }
+
+    #[test]
+    fn quit_cleanup_is_best_effort_and_releases_every_resource() {
+        use std::io;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let released = Arc::new(AtomicUsize::new(0));
+        let diagnostics = CapturedDiagnostics::default();
+        let mut steps = [
+            (
+                "release hotkey",
+                Box::new({
+                    let released = Arc::clone(&released);
+                    move || {
+                        released.fetch_add(1, Ordering::SeqCst);
+                        Err::<(), _>(io::Error::other("hotkey release failed"))
+                    }
+                }) as Box<dyn FnMut() -> io::Result<()>>,
+            ),
+            (
+                "stop IPC",
+                Box::new({
+                    let released = Arc::clone(&released);
+                    move || {
+                        released.fetch_add(1, Ordering::SeqCst);
+                        Ok(())
+                    }
+                }),
+            ),
+            (
+                "release singleton",
+                Box::new({
+                    let released = Arc::clone(&released);
+                    move || {
+                        released.fetch_add(1, Ordering::SeqCst);
+                        Ok(())
+                    }
+                }),
+            ),
+        ];
+
+        super::cleanup_effects(&mut steps, |step, error| {
+            diagnostics.control_error(&format!("{step}: {error}"))
+        });
+
+        assert_eq!(released.load(Ordering::SeqCst), 3);
+        assert_eq!(
+            diagnostics.messages(),
+            ["release hotkey: hotkey release failed"]
+        );
+    }
+
+    #[test]
+    fn quit_cleanup_attempts_hotkey_ipc_and_singleton_in_order() {
+        use crate::windows::control::CloseGateProbe;
+
+        struct Effect;
+        impl super::CleanupStep for Effect {
+            fn run(&self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let hotkey = Effect;
+        let ipc = CloseGateProbe::default();
+        let singleton = Effect;
+        let attempted =
+            super::cleanup_quit_sequence(&hotkey, &ipc, &singleton, |_, _| unreachable!());
+        assert_eq!(
+            attempted,
+            ["release hotkey", "stop IPC", "release singleton"]
+        );
+        assert_eq!(ipc.events(), ["ipc"]);
     }
 
     #[test]

@@ -85,19 +85,40 @@ impl HotkeyRegistration {
 
 impl HotkeyRegistration {
     pub fn release(&mut self) {
+        let _ = self.try_release();
+    }
+
+    pub fn try_release(&mut self) -> std::io::Result<()> {
         if !self.registered {
-            return;
+            return Ok(());
         }
-        #[cfg(target_os = "windows")]
-        {
-            // SAFETY: this registration is released at most once by this owner.
-            unsafe {
-                windows_sys::Win32::UI::Input::KeyboardAndMouse::UnregisterHotKey(
-                    self.hwnd, TRIGGER_ID,
-                );
-            }
-        }
+        let result = self.unregister();
         self.registered = false;
+        result
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    fn unregister(&self) -> std::io::Result<()> {
+        Ok(())
+    }
+
+    #[cfg(target_os = "windows")]
+    fn unregister(&self) -> std::io::Result<()> {
+        // SAFETY: this registration is released at most once by this owner.
+        let released = unsafe {
+            windows_sys::Win32::UI::Input::KeyboardAndMouse::UnregisterHotKey(self.hwnd, TRIGGER_ID)
+        };
+        if released == 0 {
+            Err(std::io::Error::last_os_error())
+        } else {
+            Ok(())
+        }
+    }
+}
+
+impl crate::windows::runtime::CleanupStep for HotkeyRegistration {
+    fn run(&self) -> std::io::Result<()> {
+        self.unregister()
     }
 }
 
@@ -137,7 +158,7 @@ impl MessageWindow {
 
         use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
         use windows_sys::Win32::UI::WindowsAndMessaging::{
-            CreateWindowExW, HWND_MESSAGE, RegisterClassW, WNDCLASSW,
+            CreateWindowExW, HWND_MESSAGE, WNDCLASSW,
         };
 
         unsafe extern "system" fn window_proc(
@@ -176,22 +197,27 @@ impl MessageWindow {
             lpszClassName: class_name.as_ptr(),
             ..Default::default()
         };
-        // SAFETY: the class name survives for the lifetime of this object and
-        // the callback is a valid process-wide WNDPROC.
-        let atom = unsafe { RegisterClassW(&class) };
-        let mut class_registered = false;
-        if atom == 0 {
-            let error = std::io::Error::last_os_error();
-            if error.raw_os_error()
-                != Some(windows_sys::Win32::Foundation::ERROR_CLASS_ALREADY_EXISTS as i32)
-            {
-                return Err(HotkeyStartupError::Other(format!(
-                    "failed to register the wcenter message window class: {error}"
-                )));
-            }
-        } else {
-            class_registered = true;
-        }
+        static CLASS: std::sync::OnceLock<Result<(), String>> = std::sync::OnceLock::new();
+        CLASS
+            .get_or_init(|| {
+                // SAFETY: the class name is a static copy in the executing image
+                // and the callback is a valid process-wide WNDPROC.
+                if unsafe { windows_sys::Win32::UI::WindowsAndMessaging::RegisterClassW(&class) }
+                    == 0
+                {
+                    let error = std::io::Error::last_os_error();
+                    if error.raw_os_error()
+                        != Some(windows_sys::Win32::Foundation::ERROR_CLASS_ALREADY_EXISTS as i32)
+                    {
+                        return Err(format!(
+                            "failed to register the wcenter message window class: {error}"
+                        ));
+                    }
+                }
+                Ok(())
+            })
+            .clone()
+            .map_err(HotkeyStartupError::Other)?;
         // SAFETY: this creates a message-only hidden window on the current
         // thread, with no visible desktop surface.
         let hwnd = unsafe {
@@ -219,7 +245,7 @@ impl MessageWindow {
         Ok(Self {
             hwnd,
             class_name,
-            class_registered,
+            class_registered: false,
             control: Arc::new(Mutex::new(MessageWindowControlState {
                 hwnd: hwnd as usize,
                 alive: true,
@@ -266,6 +292,14 @@ impl MessageWindow {
                 continue;
             }
             if message.message == CONTROL_MESSAGE && message.hwnd == self.hwnd {
+                if message.wParam == usize::MAX {
+                    // SAFETY: post_bytes transferred one Box<RuntimeEvent>.
+                    let event = unsafe { *Box::from_raw(message.lParam as *mut RuntimeEvent) };
+                    if !on_event(event) {
+                        return Ok(());
+                    }
+                    continue;
+                }
                 if let Some(request) = control_request(message.wParam) {
                     if !on_event(RuntimeEvent::Control(request)) {
                         return Ok(());
@@ -329,6 +363,77 @@ impl MessageWindowHandle {
         if posted == 0 {
             return Err(HotkeyStartupError::Other(format!(
                 "failed to post the Windows runtime control: {}",
+                std::io::Error::last_os_error()
+            )));
+        }
+        Ok(())
+    }
+
+    pub fn post_bytes(
+        &self,
+        bytes: Vec<u8>,
+        reply: std::sync::mpsc::Sender<Vec<u8>>,
+    ) -> Result<(), HotkeyStartupError> {
+        use crate::windows::runtime::{CONTROL_MESSAGE, RuntimeEvent};
+        use windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW;
+
+        let event = Box::new(RuntimeEvent::ControlBytes { bytes, reply });
+        let raw = Box::into_raw(event);
+        let control = self
+            .control
+            .lock()
+            .map_err(|error| HotkeyStartupError::Other(error.to_string()))?;
+        if !control.alive {
+            // SAFETY: this call did not hand ownership to the message loop.
+            drop(unsafe { Box::from_raw(raw) });
+            return Err(HotkeyStartupError::Other(
+                "the wcenter message window is no longer available".into(),
+            ));
+        }
+        // SAFETY: the message loop reclaims the one heap pointer from lParam.
+        let posted = unsafe {
+            PostMessageW(
+                control.hwnd as windows_sys::Win32::Foundation::HWND,
+                CONTROL_MESSAGE,
+                usize::MAX,
+                raw as isize,
+            )
+        };
+        if posted == 0 {
+            // SAFETY: PostMessageW failed and did not take pointer ownership.
+            drop(unsafe { Box::from_raw(raw) });
+            return Err(HotkeyStartupError::Other(format!(
+                "failed to post the Windows runtime control: {}",
+                std::io::Error::last_os_error()
+            )));
+        }
+        Ok(())
+    }
+
+    pub fn stop_loop(&self) -> Result<(), HotkeyStartupError> {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE};
+
+        let control = self
+            .control
+            .lock()
+            .map_err(|error| HotkeyStartupError::Other(error.to_string()))?;
+        if !control.alive {
+            return Err(HotkeyStartupError::Other(
+                "the wcenter message window is no longer available".into(),
+            ));
+        }
+        // SAFETY: the liveness mutex excludes destruction until this post returns.
+        let posted = unsafe {
+            PostMessageW(
+                control.hwnd as windows_sys::Win32::Foundation::HWND,
+                WM_CLOSE,
+                0,
+                0,
+            )
+        };
+        if posted == 0 {
+            return Err(HotkeyStartupError::Other(format!(
+                "failed to stop the Windows message loop: {}",
                 std::io::Error::last_os_error()
             )));
         }

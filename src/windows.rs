@@ -2,6 +2,7 @@
 
 pub mod autostart;
 pub mod cli;
+pub mod control;
 pub mod diagnostics;
 pub mod hotkey;
 pub mod path;
