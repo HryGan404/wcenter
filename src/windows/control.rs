@@ -346,6 +346,49 @@ impl crate::windows::runtime::CleanupStep for CloseGateProbe {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ServeOutcome {
+    pub quit: bool,
+}
+
+pub trait ResponseCompletion {
+    fn flush(&mut self) -> std::io::Result<()>;
+    fn disconnect(&mut self) -> std::io::Result<()>;
+}
+
+pub fn complete_response<C, F>(
+    completion: &mut C,
+    quit: bool,
+    write_error: std::io::Result<()>,
+    log: &mut F,
+) -> std::io::Result<ServeOutcome>
+where
+    C: ResponseCompletion,
+    F: FnMut(&str) + ?Sized,
+{
+    let write_error = write_error.err();
+    let flush_error = completion.flush().err();
+    let disconnect_error = completion.disconnect().err();
+    for (step, error) in [
+        ("flush", flush_error.as_ref()),
+        ("disconnect", disconnect_error.as_ref()),
+    ] {
+        if let Some(error) = error {
+            log(&format!("control-response {step} failed: {error}"));
+        }
+    }
+    if !quit {
+        return write_error
+            .or(flush_error)
+            .or(disconnect_error)
+            .map_or(Ok(ServeOutcome::default()), Err);
+    }
+    if let Some(error) = write_error {
+        return Err(error);
+    }
+    Ok(ServeOutcome { quit: true })
+}
+
 #[cfg(target_os = "windows")]
 mod native {
     use std::io;
@@ -384,7 +427,8 @@ mod native {
 
     use super::{
         CloseGate, ControlTransport, InstanceNames, MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES,
-        SingletonAcquisition, SingletonEffect, instance_names_with_suffix,
+        ResponseCompletion, ServeOutcome, SingletonAcquisition, SingletonEffect,
+        instance_names_with_suffix,
     };
 
     const PIPE_TIMEOUT_MS: u32 = 5_000;
@@ -801,6 +845,17 @@ mod native {
             Ok(())
         }
 
+        fn flush_response(&self) -> io::Result<()> {
+            // SAFETY: the server still owns the connected pipe instance.
+            if unsafe { windows_sys::Win32::Storage::FileSystem::FlushFileBuffers(self.handle.0) }
+                == 0
+            {
+                Err(last_error())
+            } else {
+                Ok(())
+            }
+        }
+
         #[cfg(test)]
         pub(crate) fn serve_oversized_for_test(
             &mut self,
@@ -813,10 +868,23 @@ mod native {
             let stop = Arc::new(CloseGate::default());
             let receiver = stop.subscribe();
             self.connect(&receiver)?;
-            serve_one_with(self, &receiver, |bytes| {
-                super::dispatch_bytes(service, &bytes)
-            })
+            serve_one_with(
+                self,
+                &receiver,
+                |bytes| super::dispatch_bytes(service, &bytes),
+                &mut |_| {},
+            )
             .map(|_| ())
+        }
+    }
+
+    impl ResponseCompletion for ControlServer {
+        fn flush(&mut self) -> io::Result<()> {
+            self.flush_response()
+        }
+
+        fn disconnect(&mut self) -> io::Result<()> {
+            self.discard_current_instance()
         }
     }
 
@@ -826,7 +894,11 @@ mod native {
     }
 
     impl IpcThread {
-        pub fn start(pipe_name: String, handle: MessageWindowHandle) -> io::Result<Self> {
+        pub fn start(
+            pipe_name: String,
+            handle: MessageWindowHandle,
+            diagnostics: std::sync::Arc<dyn crate::effects::diagnostics::Diagnostics + Send + Sync>,
+        ) -> io::Result<Self> {
             let mut server = ControlServer::create(&pipe_name)?;
             let gate = Arc::new(CloseGate::default());
             let server_gate = Arc::clone(&gate);
@@ -838,7 +910,11 @@ mod native {
                     if server_gate.is_closed() {
                         break;
                     }
-                    if let Err(error) = serve_one(&mut server, &handle, &stop) {
+                    if let Err(error) = serve_one(&mut server, &handle, &stop, diagnostics.as_ref())
+                    {
+                        diagnostics.control_error(&format!(
+                            "Windows control channel request failed: {error}"
+                        ));
                         if error.kind() == io::ErrorKind::TimedOut {
                             let _ = server.discard_current_instance();
                             continue;
@@ -904,32 +980,34 @@ mod native {
         server: &mut ControlServer,
         handle: &MessageWindowHandle,
         stop: &mpsc::Receiver<()>,
+        diagnostics: &(dyn crate::effects::diagnostics::Diagnostics + Send + Sync),
     ) -> io::Result<()> {
-        let outcome = serve_one_with(server, stop, |bytes| {
-            let (reply, response) = mpsc::channel();
-            if handle.post_bytes(bytes, reply).is_ok() {
-                response.recv_timeout(CONTROL_TIMEOUT).unwrap_or_else(|_| {
+        let outcome = serve_one_with(
+            server,
+            stop,
+            |bytes| {
+                let (reply, response) = mpsc::channel();
+                if handle.post_bytes(bytes, reply).is_ok() {
+                    response.recv_timeout(CONTROL_TIMEOUT).unwrap_or_else(|_| {
+                        super::encode_response(Err(super::ControlError::InvalidRequest))
+                    })
+                } else {
                     super::encode_response(Err(super::ControlError::InvalidRequest))
-                })
-            } else {
-                super::encode_response(Err(super::ControlError::InvalidRequest))
-            }
-        })?;
+                }
+            },
+            &mut |message| diagnostics.control_error(message),
+        )?;
         if outcome.quit {
             let _ = handle.post_ipc_write_complete();
         }
         Ok(())
     }
 
-    #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-    struct ServeOutcome {
-        quit: bool,
-    }
-
     fn serve_one_with<F>(
         server: &mut ControlServer,
         stop: &mpsc::Receiver<()>,
         respond: F,
+        log: &mut dyn FnMut(&str),
     ) -> io::Result<ServeOutcome>
     where
         F: FnOnce(Vec<u8>) -> Vec<u8>,
@@ -962,7 +1040,7 @@ mod native {
             if error.raw_os_error() == Some(ERROR_MORE_DATA as i32) {
                 let response = super::encode_response(Err(super::ControlError::InvalidRequest));
                 let write_error = write_response(server, stop, &response).err();
-                let flush_error = flush_response(server).err();
+                let flush_error = server.flush_response().err();
                 let disconnect_error = server.discard_current_instance().err();
                 return write_error
                     .or(flush_error)
@@ -979,7 +1057,7 @@ mod native {
         if read as usize > MAX_REQUEST_BYTES {
             let response = super::encode_response(Err(super::ControlError::InvalidRequest));
             let write_error = write_response(server, stop, &response).err();
-            let flush_error = flush_response(server).err();
+            let flush_error = server.flush_response().err();
             let disconnect_error = server.discard_current_instance().err();
             return write_error
                 .or(flush_error)
@@ -988,20 +1066,8 @@ mod native {
         }
         let is_quit = super::parse_request(&bytes) == Ok(super::ControlRequest::Quit);
         let response = respond(bytes);
-        let write_error = write_response(server, stop, &response).err();
-        let flush_error = flush_response(server).err();
-        if write_error.as_ref().is_some_and(|error| {
-            error.raw_os_error() == Some(ERROR_BROKEN_PIPE as i32)
-                || error.kind() == io::ErrorKind::BrokenPipe
-        }) {
-            let _ = server.discard_current_instance();
-            return Ok(ServeOutcome { quit: is_quit });
-        }
-        let disconnect_error = server.discard_current_instance().err();
-        write_error
-            .or(flush_error)
-            .or(disconnect_error)
-            .map_or(Ok(ServeOutcome { quit: is_quit }), Err)
+        let write_result = write_response(server, stop, &response);
+        super::complete_response(server, is_quit, write_result, log)
     }
 
     fn write_response(
@@ -1028,17 +1094,6 @@ mod native {
             },
             &mut written,
         )
-    }
-
-    fn flush_response(server: &ControlServer) -> io::Result<()> {
-        // SAFETY: the server still owns the connected pipe instance.
-        if unsafe { windows_sys::Win32::Storage::FileSystem::FlushFileBuffers(server.handle.0) }
-            == 0
-        {
-            Err(last_error())
-        } else {
-            Ok(())
-        }
     }
 
     fn overlapped_io<F, C>(
@@ -1157,6 +1212,103 @@ mod tests {
                 .expect("ERR response"),
             b"ERR\n"
         );
+    }
+
+    #[test]
+    fn accepted_quit_survives_flush_and_disconnect_failures() {
+        struct FailingCompletion {
+            flush: bool,
+            disconnect: bool,
+            attempts: Arc<AtomicUsize>,
+        }
+        impl super::ResponseCompletion for FailingCompletion {
+            fn flush(&mut self) -> io::Result<()> {
+                self.attempts.fetch_add(1, Ordering::SeqCst);
+                if self.flush {
+                    Err(io::Error::other("flush failed"))
+                } else {
+                    Ok(())
+                }
+            }
+            fn disconnect(&mut self) -> io::Result<()> {
+                self.attempts.fetch_add(1, Ordering::SeqCst);
+                if self.disconnect {
+                    Err(io::Error::other("disconnect failed"))
+                } else {
+                    Ok(())
+                }
+            }
+        }
+
+        let mut logs = Vec::new();
+        let mut completion = FailingCompletion {
+            flush: true,
+            disconnect: true,
+            attempts: Arc::new(AtomicUsize::new(0)),
+        };
+        assert_eq!(
+            super::complete_response(&mut completion, true, Ok(()), &mut |line| {
+                logs.push(line.to_owned())
+            })
+            .expect("accepted quit"),
+            super::ServeOutcome { quit: true }
+        );
+        assert_eq!(
+            logs,
+            [
+                "control-response flush failed: flush failed",
+                "control-response disconnect failed: disconnect failed"
+            ]
+        );
+        assert_eq!(completion.attempts.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn accepted_quit_logs_each_cleanup_error_and_does_not_duplicate_shutdown() {
+        struct Completion(Arc<AtomicUsize>);
+        impl super::ResponseCompletion for Completion {
+            fn flush(&mut self) -> io::Result<()> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Err(io::Error::other("flush failed"))
+            }
+            fn disconnect(&mut self) -> io::Result<()> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Err(io::Error::other("disconnect failed"))
+            }
+        }
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let mut logs = Vec::new();
+        let outcome = super::complete_response(
+            &mut Completion(Arc::clone(&attempts)),
+            true,
+            Ok(()),
+            &mut |message| logs.push(message.to_owned()),
+        )
+        .expect("accepted quit");
+        assert_eq!(outcome, super::ServeOutcome { quit: true });
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        assert_eq!(logs.len(), 2);
+    }
+
+    #[test]
+    fn failed_quit_response_write_does_not_signal_shutdown() {
+        struct Completion;
+        impl super::ResponseCompletion for Completion {
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+            fn disconnect(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let error = super::complete_response(
+            &mut Completion,
+            true,
+            Err(io::Error::other("write failed")),
+            &mut |_| {},
+        )
+        .expect_err("failed write");
+        assert_eq!(error.to_string(), "write failed");
     }
 
     #[cfg(target_os = "windows")]

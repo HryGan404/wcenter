@@ -252,7 +252,11 @@ pub fn run() -> Result<(), RuntimeError> {
         diagnostics.clone(),
         Arc::default(),
     );
-    let ipc = match IpcThread::start(names.pipe.clone(), message_window.handle()) {
+    let ipc = match IpcThread::start(
+        names.pipe.clone(),
+        message_window.handle(),
+        diagnostics.clone(),
+    ) {
         Ok(ipc) => ipc,
         Err(error) => {
             if let Some(hotkey) = &mut hotkey {
