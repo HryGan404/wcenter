@@ -4,42 +4,85 @@ on:
   pull_request:
   push:
     branches: [main]
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
-  control-tests:
+  windows-build:
+    name: Native Windows 11 x64 build and tests
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.85.0
         with:
           components: rustfmt, clippy
+      - name: Install pinned WiX 3.14.1
+        shell: pwsh
+        run: ./scripts/install-wix.ps1
       - name: Format
         shell: bash
         run: cargo fmt --all -- --check
       - name: Clippy
         shell: bash
         run: cargo clippy --all-targets --locked -- -D warnings
-      - name: Windows control process tests
+      - name: Shared and Platform-conditional tests
+        shell: bash
+        run: cargo test --all-targets --locked
+      - name: Windows process and control tests
         shell: bash
         run: cargo test --test windows_cli --locked -- --test-threads=1
       - name: Oversized native pipe response
         shell: bash
         run: cargo test --lib oversized_native_pipe_request_receives_err_before_disconnect --locked
-      - name: Windows native client
+      - name: Windows target check
         shell: bash
         run: cargo check --all-targets --locked
-      - name: Windows installer helper tests
+      - name: Windows MSI helper tests
         shell: bash
         run: cargo test --test windows_installer --locked -- --test-threads=1
+      - name: Build Windows executable and MSI
+        shell: bash
+        run: ./scripts/package-windows.sh
       - name: Windows MSI structure
         shell: bash
         run: ./scripts/check-windows-msi.sh
+      - name: Windows artifacts, GUI subsystem, and hashes
+        shell: bash
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
+          dist="$PWD/dist"
+          python3 ./scripts/check-windows-artifacts.py \
+            --dist "$dist" \
+            --version "$version" \
+            --check-cli
       - name: Windows MSI lifecycle
         shell: pwsh
         run: ./scripts/windows-msi-integration.ps1
-      - name: Windows unit tests
+      - name: Windows source and dependency policy
         shell: bash
-        run: cargo test --lib --locked
+        run: python3 ./scripts/check-windows-policy.py --target x86_64-pc-windows-msvc
+      - name: Tracked files contain no Unix artifacts or generated files
+        shell: bash
+        run: |
+          if git ls-files | grep -E '(^|/)(__pycache__|.*\.pyc)$'; then
+            echo "generated Python files are tracked" >&2
+            exit 1
+          fi
+      - name: Windows script tests
+        shell: bash
+        run: PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s scripts/tests -p 'test_*.py' -v
+      - name: Release checks
+        shell: bash
+        run: PYTHONDONTWRITEBYTECODE=1 python3 ./scripts/check-windows-msi.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-build-internal
+          path: |
+            dist/wcenter-*-windows-x64.exe
+            dist/wcenter-*-windows-x64.msi
+            dist/windows-x64-SHA256SUMS
+            dist/windows-x64-build.json
+            target/windows-msi-integration/*.log
+          if-no-files-found: error

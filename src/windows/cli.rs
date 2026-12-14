@@ -39,6 +39,7 @@ fn windows_runtime_unavailable() -> SystemError {
 pub fn execute(command: Command) -> Result<Option<String>, WindowsCliError> {
     match command {
         Command::Version => Ok(Some(format!("wcenter {}\n", env!("CARGO_PKG_VERSION")))),
+        Command::Help => Ok(Some(format!("{}\n", crate::cli::USAGE))),
         Command::Autostart(operation) => control(match operation {
             AutostartCommand::On => {
                 crate::windows::control::ControlRequest::Autostart(AutostartRequest::On)

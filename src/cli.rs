@@ -12,6 +12,7 @@ pub enum AutostartCommand {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Command {
     Version,
+    Help,
     Start,
     Pause,
     Resume,
@@ -38,6 +39,7 @@ where
         .collect();
     match args.as_slice() {
         [flag] if flag == "--version" => Ok(Command::Version),
+        [flag] if flag == "--help" || flag == "-h" => Ok(Command::Help),
         [flag] if is_windows_managed_marker(flag) => Ok(Command::Start),
         [] => Ok(Command::Start),
         [command] => match command.as_str() {
@@ -85,8 +87,7 @@ fn on_off(value: bool) -> &'static str {
     if value { "on" } else { "off" }
 }
 
-pub const USAGE: &str =
-    "usage: wcenter [--version|pause|resume|status|quit] | wcenter autostart on|off|status";
+pub const USAGE: &str = "usage: wcenter [--help|-h|--version|pause|resume|status|quit] | wcenter autostart on|off|status";
 
 #[cfg(test)]
 mod tests {
@@ -95,6 +96,8 @@ mod tests {
     #[test]
     fn public_cli_accepts_only_supported_entry_forms() {
         assert_eq!(parse(["wcenter", "--version"]), Ok(Command::Version));
+        assert_eq!(parse(["wcenter", "--help"]), Ok(Command::Help));
+        assert_eq!(parse(["wcenter", "-h"]), Ok(Command::Help));
         assert_eq!(parse(["wcenter"]), Ok(Command::Start));
         assert_eq!(parse(["wcenter", "pause"]), Ok(Command::Pause));
         assert_eq!(parse(["wcenter", "resume"]), Ok(Command::Resume));

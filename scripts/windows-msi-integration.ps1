@@ -15,7 +15,6 @@ New-Item -ItemType Directory -Force $dist | Out-Null
 New-Item -ItemType Directory -Force $logs | Out-Null
 
 function Build-Msi([string]$productCode, [string]$name) {
-    Get-ChildItem $dist -Filter "wcenter-*-windows-x64.msi" -ErrorAction SilentlyContinue | Remove-Item -Force
     $env:WCENTER_PRODUCT_CODE = $productCode
     bash ./scripts/package-windows.sh
     $msi = Get-ChildItem $dist -Filter "wcenter-*-windows-x64.msi" |
@@ -25,7 +24,7 @@ function Build-Msi([string]$productCode, [string]$name) {
         throw "package script did not produce an MSI"
     }
     $destination = Join-Path $dist "$name.msi"
-    Move-Item -Force $msi.FullName $destination
+    Copy-Item -Force $msi.FullName $destination
     return $destination
 }
 

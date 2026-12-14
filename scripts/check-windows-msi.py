@@ -264,6 +264,8 @@ def main() -> None:
     for expected in (
         "wcenter-${version}-windows-x64.exe",
         "wcenter-${version}-windows-x64.msi",
+        "windows-x64-SHA256SUMS",
+        "check-windows-artifacts.py",
         "wcenter-installer.exe",
         "candle.exe",
         "light.exe",
@@ -278,6 +280,44 @@ def main() -> None:
         fail("Windows CI must run the real MSI lifecycle test")
     if workflow.count("shell: bash") < 7:
         fail("Windows CI scripts that depend on bash must declare shell: bash explicitly")
+    for action in ("actions/checkout@v4", "dtolnay/rust-toolchain@1.85.0"):
+        if action not in workflow:
+            fail(f"Windows CI is missing {action}")
+    if workflow.count("runs-on: windows-latest") != 1:
+        fail("Windows CI must run on the native windows-latest runner")
+    for step in (
+        "Format",
+        "Clippy",
+        "Shared and Platform-conditional tests",
+        "Build Windows executable and MSI",
+        "Windows artifacts, GUI subsystem, and hashes",
+        "Windows source and dependency policy",
+        "Windows script tests",
+        "Release checks",
+    ):
+        marker = f"- name: {step}"
+        start = workflow.find(marker)
+        if start == -1:
+            fail(f"Windows CI is missing the {step} step")
+        end = workflow.find("\n      - ", start + len(marker))
+        block = workflow[start : end if end != -1 else len(workflow)]
+        if "shell: bash" not in block:
+            fail(f"Windows CI step {step} must declare shell: bash")
+    release_workflow = (repo / ".github/workflows/release.yml").read_text(encoding="utf-8")
+    for expected in (
+        "windows_11_physical_acceptance_passed",
+        "windows_11_acceptance_record",
+        "python3 ./scripts/windows-release.py gate --github-output",
+        "needs.build.outputs.windows_acceptance_passed == 'true'",
+        "blocked-notes dist/release-notes.md",
+        "accepted Windows artifacts require an explicit workflow_dispatch",
+    ):
+        if expected not in release_workflow:
+            fail(f"Release workflow is missing Windows gate fragment: {expected}")
+    if "runs-on: windows-latest" not in release_workflow:
+        fail("Release workflow must run the Windows build on windows-latest")
+    if "scripts/install-wix.ps1" not in release_workflow:
+        fail("Release workflow must install the pinned WiX toolchain")
 
     integration = (repo / "scripts/windows-msi-integration.ps1").read_text(encoding="utf-8")
     for expected in ("msiexec", "/l*v", "/qn", "upgrade", "uninstall", "Start-Process $installed"):
