@@ -196,6 +196,8 @@ pub trait ShellEffect {
     fn add_icon(&mut self, icon: &Self::Icon, callback_message: u32) -> std::io::Result<()>;
     fn update_menu(&mut self, menu: &MenuModel) -> std::io::Result<()>;
     fn remove_icon(&mut self);
+
+    fn update_icon_after_taskbar_created(&mut self) -> std::io::Result<()>;
 }
 
 impl<T> ShellEffect for &mut T
@@ -222,6 +224,10 @@ where
 
     fn remove_icon(&mut self) {
         (**self).remove_icon();
+    }
+
+    fn update_icon_after_taskbar_created(&mut self) -> std::io::Result<()> {
+        (**self).update_icon_after_taskbar_created()
     }
 }
 
@@ -637,6 +643,10 @@ impl ShellEffect for WindowsTray {
     fn remove_icon(&mut self) {
         Self::remove_icon(self);
     }
+
+    fn update_icon_after_taskbar_created(&mut self) -> std::io::Result<()> {
+        self.rebuild_icon()
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -690,6 +700,7 @@ mod tests {
         registration_error: bool,
         menu_error: bool,
         icon_error_on_add: bool,
+        recovery_error: bool,
     }
 
     impl FakeShell {
@@ -700,6 +711,7 @@ mod tests {
                 registration_error: false,
                 menu_error: false,
                 icon_error_on_add: false,
+                recovery_error: false,
             }
         }
     }
@@ -747,6 +759,14 @@ mod tests {
 
         fn remove_icon(&mut self) {
             self.events.borrow_mut().remove_icon += 1;
+        }
+
+        fn update_icon_after_taskbar_created(&mut self) -> std::io::Result<()> {
+            if self.recovery_error {
+                Err(std::io::Error::other("shell unavailable"))
+            } else {
+                Ok(())
+            }
         }
     }
 
