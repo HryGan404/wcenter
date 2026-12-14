@@ -9,6 +9,7 @@ pub enum Platform {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum WindowSystemRuntime {
     X11,
+    Win32,
     Placeholder,
 }
 
@@ -140,7 +141,7 @@ pub const fn choose_platform(platform: Platform) -> PlatformComposition {
         },
         Platform::Windows => PlatformComposition {
             platform,
-            window_system: WindowSystemRuntime::Placeholder,
+            window_system: WindowSystemRuntime::Win32,
             process: ProcessRuntime::Placeholder,
             control: ControlRuntime::Placeholder,
             tray: TrayRuntime::Placeholder,
@@ -153,7 +154,7 @@ pub const fn choose_platform(platform: Platform) -> PlatformComposition {
 pub const fn startup_capability(platform: Platform) -> StartupCapability {
     match platform {
         Platform::Linux => StartupCapability::ResidentDaemon,
-        Platform::Windows => StartupCapability::PlaceholderOnly,
+        Platform::Windows => StartupCapability::ResidentDaemon,
     }
 }
 
@@ -192,6 +193,7 @@ mod tests {
     #[test]
     fn windows_composition_selects_windows_state_adapters() {
         let composition = choose_platform(Platform::Windows);
+        assert_eq!(composition.window_system, WindowSystemRuntime::Win32);
         assert_eq!(composition.diagnostics, DiagnosticsRuntime::WindowsFile);
         assert_eq!(composition.autostart, AutostartRuntime::WindowsRegistry);
         assert!(

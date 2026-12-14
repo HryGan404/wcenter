@@ -26,7 +26,7 @@ fn windows_state_adapters_replace_only_the_implemented_placeholders() {
         choose_platform(Platform::Windows),
         PlatformComposition {
             platform: Platform::Windows,
-            window_system: WindowSystemRuntime::Placeholder,
+            window_system: WindowSystemRuntime::Win32,
             process: ProcessRuntime::Placeholder,
             control: ControlRuntime::Placeholder,
             tray: TrayRuntime::Placeholder,
@@ -63,18 +63,22 @@ fn linux_and_windows_start_only_their_selected_components() {
             .filter(|component| !component.is_placeholder())
             .map(|component| component.kind)
             .collect::<Vec<_>>(),
-        [ComponentKind::Diagnostics, ComponentKind::Autostart]
+        [
+            ComponentKind::WindowSystem,
+            ComponentKind::Diagnostics,
+            ComponentKind::Autostart,
+        ]
     );
 }
 
 #[test]
-fn windows_placeholder_reports_the_bounded_runtime_capability() {
+fn windows_composition_reports_the_resident_runtime_capability() {
     assert_eq!(
         startup_capability(Platform::Linux),
         StartupCapability::ResidentDaemon
     );
     assert_eq!(
         startup_capability(Platform::Windows),
-        StartupCapability::PlaceholderOnly
+        StartupCapability::ResidentDaemon
     );
 }
