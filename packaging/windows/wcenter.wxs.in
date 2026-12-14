@@ -2,7 +2,7 @@
 <Wix xmlns="http://schemas.microsoft.com/wix/2006/wi"
      xmlns:util="http://schemas.microsoft.com/wix/UtilExtension">
   <Product
-      Id="*"
+      Id="@WCENTER_PRODUCT_CODE@"
       Name="wcenter"
       Language="1033"
       Version="@WCENTER_VERSION@"
@@ -17,7 +17,9 @@
         Platform="x64"
         Description="wcenter #{WindowsBuild}" />
 
-    <MajorUpgrade DowngradeErrorMessage="A newer wcenter version is already installed." />
+    <MajorUpgrade
+        DowngradeErrorMessage="A newer wcenter version is already installed."
+        AllowSameVersionUpgrades="yes" />
     <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
 
     <Property Id="ARPPRODUCTICON" Value="WcenterIcon" />
@@ -25,9 +27,9 @@
     <Property Id="WIXUI_INSTALLDIR" Value="INSTALLFOLDER" />
     <Property Id="WIX_UPGRADE_DETECTED" Secure="yes" />
     <Property Id="UPGRADINGPRODUCTCODE" Secure="yes" />
-    <Property Id="WixQuietExecCmdLine" />
 
     <Icon Id="WcenterIcon" SourceFile="@WCENTER_EXE@" />
+    <Binary Id="WcenterInstallerExe" SourceFile="@WCENTER_INSTALLER_HELPER@" />
 
     <Directory Id="TARGETDIR" Name="SourceDir">
       <Directory Id="LocalAppDataFolder">
@@ -75,51 +77,21 @@
     </Feature>
 
     <CustomAction
-        Id="SetStopResidentCommand"
-        Property="WixQuietExecCmdLine"
-        Value="&quot;[SystemFolder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand [WCENTER_INSTALLER_HELPER_BASE64]" />
-    <CustomAction
-        Id="SetStopResidentAction"
-        Property="WCENTER_INSTALLER_ACTION"
-        Value="stop-daemon" />
-    <CustomAction
         Id="StopResidentBeforeInstall"
-        BinaryKey="WixCA"
-        DllEntry="WixQuietExec"
-        Execute="deferred"
-        Impersonate="yes"
+        BinaryKey="WcenterInstallerExe"
+        ExeCommand="--action stop-daemon --install-dir &quot;[INSTALLFOLDER]&quot;"
+        Execute="immediate"
         Return="check" />
     <CustomAction
-        Id="SetCleanManagedAutostartCommand"
-        Property="WixQuietExecCmdLine"
-        Value="&quot;[SystemFolder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand [WCENTER_INSTALLER_HELPER_BASE64]" />
-    <CustomAction
-        Id="SetCleanManagedAutostartAction"
-        Property="WCENTER_INSTALLER_ACTION"
-        Value="clean-autostart" />
-    <CustomAction
         Id="CleanManagedAutostart"
-        BinaryKey="WixCA"
-        DllEntry="WixQuietExec"
-        Execute="deferred"
-        Impersonate="yes"
+        BinaryKey="WcenterInstallerExe"
+        ExeCommand="--action clean-autostart --install-dir &quot;[INSTALLFOLDER]&quot;"
+        Execute="immediate"
         Return="check" />
 
     <InstallExecuteSequence>
-      <Custom Action="SetStopResidentAction" Before="SetStopResidentCommand">
-        <Condition><![CDATA[REMOVE = "" OR UPGRADINGPRODUCTCODE OR WIX_UPGRADE_DETECTED]]></Condition>
-      </Custom>
-      <Custom Action="SetCleanManagedAutostartCommand" Before="CleanManagedAutostart">
-        <Condition><![CDATA[REMOVE = "ALL" AND NOT UPGRADINGPRODUCTCODE]]></Condition>
-      </Custom>
-      <Custom Action="SetCleanManagedAutostartAction" Before="SetCleanManagedAutostartCommand">
-        <Condition><![CDATA[REMOVE = "ALL" AND NOT UPGRADINGPRODUCTCODE]]></Condition>
-      </Custom>
-      <Custom Action="SetStopResidentCommand" Before="StopResidentBeforeInstall">
-        <Condition><![CDATA[REMOVE = "" OR UPGRADINGPRODUCTCODE OR WIX_UPGRADE_DETECTED]]></Condition>
-      </Custom>
-      <Custom Action="StopResidentBeforeInstall" Before="InstallFiles">
-        <Condition><![CDATA[REMOVE = "" OR UPGRADINGPRODUCTCODE OR WIX_UPGRADE_DETECTED]]></Condition>
+      <Custom Action="StopResidentBeforeInstall" Before="InstallValidate">
+        <Condition><![CDATA[REMOVE = "" OR REMOVE = "ALL" OR UPGRADINGPRODUCTCODE OR WIX_UPGRADE_DETECTED]]></Condition>
       </Custom>
       <Custom Action="CleanManagedAutostart" Before="RemoveFiles">
         <Condition><![CDATA[REMOVE = "ALL" AND NOT UPGRADINGPRODUCTCODE]]></Condition>

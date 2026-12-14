@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import base64
 import re
 import struct
 import sys
@@ -24,19 +23,19 @@ def fail(message: str) -> None:
 def main() -> None:
     repo = Path(__file__).resolve().parent.parent
     wix_source = repo / "packaging/windows/wcenter.wxs.in"
-    helper = repo / "packaging/windows/Invoke-WcenterInstaller.ps1"
     pin = repo / "packaging/windows/WIX_VERSION"
     package_script = repo / "scripts/package-windows.sh"
     rust_source = repo / "src/windows/installer.rs"
     autostart_source = repo / "src/windows/autostart.rs"
+    helper_executable = repo / "src/bin/wcenter-installer.rs"
 
     for required in (
         wix_source,
-        helper,
         pin,
         package_script,
         rust_source,
         autostart_source,
+        helper_executable,
     ):
         if not required.exists():
             fail(f"missing {required.relative_to(repo)}")
@@ -70,12 +69,11 @@ def main() -> None:
         # Minimal PE32+ placeholder lets candle/light validate the package even
         # though this job is structural rather than an artifact build.
         stub.write_bytes(b"MZ" + bytes(0x3C - 2) + struct.pack("<I", 0x40) + bytes(0x40 - 0x40))
-        helper_source = helper.read_text(encoding="utf-8")
         source_text = source_text.replace(
-            "@WCENTER_INSTALLER_HELPER_BASE64@",
-            base64.b64encode(helper_source.encode("utf-16le")).decode(),
+            "@WCENTER_INSTALLER_HELPER@", str(stub)
         )
         source_text = source_text.replace("@WCENTER_VERSION@", "0.1.0")
+        source_text = source_text.replace("@WCENTER_PRODUCT_CODE@", "*")
         source_text = source_text.replace(
             "@WCENTER_EXE@",
             str(stub),
@@ -109,9 +107,10 @@ def main() -> None:
         helper_type = "Built MSI with WiX 3.14.1"
     else:
         source_text = source_text.replace(
-            "@WCENTER_INSTALLER_HELPER_BASE64@", base64.b64encode(b"placeholder").decode()
+            "@WCENTER_INSTALLER_HELPER@", "wcenter-installer.exe"
         )
         source_text = source_text.replace("@WCENTER_VERSION@", "0.1.0")
+        source_text = source_text.replace("@WCENTER_PRODUCT_CODE@", "*")
     try:
         root = ET.fromstring(source_text)
     except ET.ParseError as error:
@@ -139,6 +138,8 @@ def main() -> None:
     ):
         if root.find(path, NS) is None:
             fail(f"missing {path}")
+    if root.find("wix:Product/wix:MajorUpgrade", NS).get("AllowSameVersionUpgrades") != "yes":
+        fail("same-version upgrades must be testable with distinct ProductCodes")
 
     install_folder = root.find(
         "wix:Product/wix:Directory[@Id='TARGETDIR']/wix:Directory[@Id='LocalAppDataFolder']"
@@ -160,6 +161,8 @@ def main() -> None:
     sequence = root.find("wix:Product/wix:InstallExecuteSequence", NS)
     if sequence is None:
         fail("missing InstallExecuteSequence")
+    if root.find("wix:Product/wix:InstallUISequence", NS) is not None:
+        fail("installer lifecycle actions must be in the execute sequence")
     scheduled = {
         action.get("Action"): (
             action.get("Before") or action.get("After"),
@@ -167,18 +170,20 @@ def main() -> None:
         )
         for action in sequence.findall("wix:Custom", NS)
     }
-    stop_setup = scheduled.get("SetStopResidentCommand")
-    if stop_setup is None or stop_setup[0] != "StopResidentBeforeInstall":
-        fail("resident stop command must be set before the deferred action")
     stop = scheduled.get("StopResidentBeforeInstall")
-    if stop is None or stop[0] != "InstallFiles":
-        fail("resident stop custom action must run before InstallFiles")
+    if stop is None or stop[0] != "InstallValidate":
+        fail("resident stop action must run before InstallValidate")
+    for token in (
+        "REMOVE",
+        "ALL",
+        "UPGRADINGPRODUCTCODE",
+        "WIX_UPGRADE_DETECTED",
+    ):
+        if token not in (stop[1] or ""):
+            fail(f"resident stop must cover install, upgrade, and uninstall: {token}")
     cleanup = scheduled.get("CleanManagedAutostart")
     if cleanup is None or cleanup[0] != "RemoveFiles":
-        fail("managed Autostart cleanup must run before RemoveFiles")
-    set_cleanup = scheduled.get("SetCleanManagedAutostartCommand")
-    if set_cleanup is None or set_cleanup[0] != "CleanManagedAutostart":
-        fail("managed Autostart setup must run before CleanManagedAutostart")
+        fail("managed Autostart cleanup must run before file removal")
     condition = cleanup[1] or ""
     for token in ("REMOVE", "ALL", "UPGRADINGPRODUCTCODE", "NOT"):
         if token not in condition:
@@ -196,47 +201,36 @@ def main() -> None:
     ):
         if action is None:
             fail(f"missing {name} custom action")
-        if action.get("Execute") != "deferred" or action.get("Impersonate") != "yes":
-            fail(f"{name} must be deferred and impersonate the current user")
+        if action.get("Execute") != "immediate" or action.get("Impersonate") is not None:
+            fail(f"{name} must run in the per-user immediate execute sequence")
+        if action.get("ExeCommand") is None:
+            fail(f"{name} must receive explicit command arguments from Type 18 custom action")
         if action.get("Return") != "check":
             fail(f"{name} must abort the MSI on failure")
-        if action.get("BinaryKey") != "WixCA" or action.get("DllEntry") != "WixQuietExec":
-            fail(f"{name} must use the pinned WixQuietExec helper")
+        if action.get("BinaryKey") != "WcenterInstallerExe":
+            fail(f"{name} must execute the embedded wcenter-installer binary")
 
-    set_actions = root.findall("wix:Product/wix:CustomAction", NS)
-    command_values = [
-        action.get("Value", "")
-        for action in set_actions
-        if action.get("Property") == "WixQuietExecCmdLine"
-    ]
-    if len(command_values) != 2:
-        fail("expected exactly two WixQuietExec command setup actions")
-    joined_commands = "\n".join(command_values)
-    if "powershell.exe" not in joined_commands or "-EncodedCommand" not in joined_commands:
-        fail("custom actions must invoke the encoded PowerShell helper")
-    if "[WCENTER_INSTALLER_HELPER_BASE64]" not in joined_commands:
-        fail("custom actions must use the embedded helper payload")
-    actions = " ".join(
-        action.get("Value", "")
-        for action in set_actions
-        if action.get("Property") == "WCENTER_INSTALLER_ACTION"
-    )
-    for action in ("stop-daemon", "clean-autostart"):
-        if action not in actions:
-            fail(f"custom actions must set the {action} helper action")
+    for name, action, executable_action in (
+        ("resident stop", stop_action, "stop-daemon"),
+        ("managed Autostart cleanup", cleanup_action, "clean-autostart"),
+    ):
+        value = action.get("ExeCommand", "")
+        if executable_action not in value or "[INSTALLFOLDER]" not in value:
+            fail(f"{name} must pass an explicit action and install dir")
+    if "WixQuietExec" in source_text or "WCENTER_INSTALLER_HELPER_BASE64" in source_text:
+        fail("MSI must not use the invalid deferred PowerShell helper design")
 
-    helper_text = helper.read_text(encoding="utf-8")
-    required_helper_fragments = (
-        "stop-daemon",
-        "clean-autostart",
-        "WCENTER_INSTALLER_ACTION",
-        "param(",
-    )
-    for fragment in required_helper_fragments:
-        if fragment not in helper_text:
-            fail(f"installer helper is missing {fragment}")
+    binaries = {
+        binary.get("Id"): binary.get("SourceFile")
+        for binary in root.findall("wix:Product/wix:Binary", NS)
+    }
+    if binaries.get("WcenterInstallerExe") is None:
+        fail("MSI must carry wcenter-installer.exe as a Binary stream")
+    if any("placeholder" in (path or "").lower() for path in binaries.values()):
+        fail("MSI helper binary must not be a placeholder")
+
     forbidden = re.compile(r"(?i)(taskkill|stop-process|terminateprocess|kill\s+-9)")
-    if forbidden.search(helper_text) or forbidden.search(source_text):
+    if forbidden.search(source_text):
         fail("installer sources must never force-kill a resident process")
 
     installer_text = rust_source.read_text(encoding="utf-8")
@@ -245,11 +239,16 @@ def main() -> None:
         "ControlRequest::Quit",
         "STOP_TIMEOUT",
         "ResidentProbe",
+        "parse_helper_args",
         "HELPER_CLEAN_AUTOSTART",
         "HELPER_STOP",
     ):
         if fragment not in installer_text:
             fail(f"installer helper is missing {fragment}")
+    if "pub(crate) fn current_user_sid" not in (
+        repo / "src/windows/control.rs"
+    ).read_text(encoding="utf-8"):
+        fail("installer helper must use the current-user SID for session-scoped IPC")
     if "remove_managed_value" not in autostart_text:
         fail("uninstall cleanup must use the managed-only Autostart path")
 
@@ -257,6 +256,7 @@ def main() -> None:
     for expected in (
         "wcenter-${version}-windows-x64.exe",
         "wcenter-${version}-windows-x64.msi",
+        "wcenter-installer.exe",
         "candle.exe",
         "light.exe",
         "$wix_version",
@@ -264,6 +264,24 @@ def main() -> None:
     ):
         if expected not in package_text:
             fail(f"package script is missing {expected}")
+
+    workflow = (repo / ".github/workflows/windows-control.yml").read_text(encoding="utf-8")
+    if "windows-msi-integration.ps1" not in workflow:
+        fail("Windows CI must run the real MSI lifecycle test")
+    if workflow.count("shell: bash") < 7:
+        fail("Windows CI scripts that depend on bash must declare shell: bash explicitly")
+
+    integration = (repo / "scripts/windows-msi-integration.ps1").read_text(encoding="utf-8")
+    for expected in ("msiexec", "/l*v", "/qn", "upgrade", "uninstall", "Start-Process $installed"):
+        if expected not in integration:
+            fail(f"Windows MSI integration test is missing {expected}")
+    if "Expand-Archive" in integration:
+        fail("Windows MSI integration test must build and run real MSI files")
+    if "Start-Process $installed" not in integration or "WaitForExit" not in integration:
+        fail("Windows MSI integration test must exercise a running resident")
+    for action in ("StopResidentBeforeInstall", "CleanManagedAutostart"):
+        if action not in integration:
+            fail(f"Windows MSI integration test must verify {action} in msiexec logs")
 
     print(f"Windows MSI structural checks passed{': ' + helper_type if helper_type else ''}")
 

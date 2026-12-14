@@ -392,7 +392,7 @@ impl<R: RegistryEffect> WindowsAutostart<R> {
         let Some(managed_path) = decode_managed_command(&previous) else {
             return Ok(ManagedCleanup::PreservedUnmanaged);
         };
-        if managed_path != self.current_executable_path()? {
+        if !same_path(&managed_path, &self.current_executable_path()?) {
             return Ok(ManagedCleanup::PreservedOtherManagedPath);
         }
         let deleted = self
@@ -426,6 +426,19 @@ pub enum ManagedCleanup {
     PreservedUnmanaged,
     PreservedOtherManagedPath,
     PreservedBecauseChanged,
+}
+
+fn same_path(left: &Path, right: &Path) -> bool {
+    let left = path::path_units(left);
+    let right = path::path_units(right);
+    left.len() == right.len()
+        && left
+            .iter()
+            .zip(right)
+            .all(|(left, right)| {
+                *left == right
+                    || matches!((u8::try_from(*left), u8::try_from(right)), (Ok(left), Ok(right)) if left.eq_ignore_ascii_case(&right))
+            })
 }
 
 #[cfg(any(target_os = "windows", test))]
@@ -1109,6 +1122,24 @@ mod tests {
                 .expect("registry mutex")
                 .as_deref(),
             Some(path_command(&other_user).as_slice())
+        );
+    }
+
+    #[test]
+    fn uninstall_cleanup_recognizes_windows_path_case_variants_as_the_same_install() {
+        let executable =
+            PathBuf::from(r"C:\Users\Alice\AppData\Local\Programs\wcenter\wcenter.exe");
+        let stored = PathBuf::from(r"c:\users\alice\appdata\local\programs\wcenter\wcenter.exe");
+        let registry = MemoryRegistry {
+            value: Mutex::new(Some(path_command(&stored))),
+        };
+        let autostart = WindowsAutostart::new(registry, executable);
+
+        assert_eq!(
+            autostart
+                .remove_managed_value()
+                .expect("remove case-equivalent managed value"),
+            ManagedCleanup::Removed
         );
     }
 
