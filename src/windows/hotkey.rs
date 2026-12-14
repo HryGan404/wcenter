@@ -149,6 +149,8 @@ pub struct MessageWindowHandle {
 pub struct TestMessageWindowHook {
     pub reply: std::sync::Mutex<Option<crate::windows::control::DispatchOutcome>>,
     pub posted_completions: std::sync::atomic::AtomicUsize,
+    pub completion_error: std::sync::atomic::AtomicBool,
+    pub stopped_loops: std::sync::atomic::AtomicUsize,
 }
 
 #[cfg(target_os = "windows")]
@@ -437,6 +439,12 @@ impl MessageWindowHandle {
     }
 
     pub fn stop_loop(&self) -> Result<(), HotkeyStartupError> {
+        #[cfg(test)]
+        if let Some(hook) = &self.test_hook {
+            hook.stopped_loops
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            return Ok(());
+        }
         use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE};
 
         let control = self
@@ -467,6 +475,15 @@ impl MessageWindowHandle {
     }
 
     pub fn post_ipc_write_complete(&self) -> Result<(), HotkeyStartupError> {
+        #[cfg(test)]
+        if self.test_hook.as_ref().is_some_and(|hook| {
+            hook.completion_error
+                .load(std::sync::atomic::Ordering::SeqCst)
+        }) {
+            return Err(HotkeyStartupError::Other(
+                "synthetic completion post failed".into(),
+            ));
+        }
         #[cfg(test)]
         if let Some(hook) = &self.test_hook {
             hook.posted_completions
@@ -517,8 +534,28 @@ impl MessageWindowHandle {
             test_hook: Some(std::sync::Arc::new(TestMessageWindowHook {
                 reply: std::sync::Mutex::new(Some(reply)),
                 posted_completions: std::sync::atomic::AtomicUsize::new(0),
+                completion_error: std::sync::atomic::AtomicBool::new(false),
+                stopped_loops: std::sync::atomic::AtomicUsize::new(0),
             })),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fail_completion_posts(&self) {
+        self.test_hook
+            .as_ref()
+            .expect("synthetic handle")
+            .completion_error
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn allow_completion_posts(&self) {
+        self.test_hook
+            .as_ref()
+            .expect("synthetic handle")
+            .completion_error
+            .store(false, std::sync::atomic::Ordering::SeqCst);
     }
 
     #[cfg(test)]
@@ -527,6 +564,15 @@ impl MessageWindowHandle {
             .as_ref()
             .expect("synthetic handle")
             .posted_completions
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stopped_loops(&self) -> usize {
+        self.test_hook
+            .as_ref()
+            .expect("synthetic handle")
+            .stopped_loops
             .load(std::sync::atomic::Ordering::SeqCst)
     }
 }

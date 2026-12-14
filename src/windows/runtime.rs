@@ -35,6 +35,7 @@ pub enum RuntimeEvent {
 /// never maintain a second Active/Paused state or touch hotkey registration.
 pub struct MessageLoop<W> {
     service: ApplicationService<W>,
+    accepted_quit: bool,
     #[cfg(target_os = "windows")]
     message_window: Option<crate::windows::hotkey::MessageWindowHandle>,
 }
@@ -46,6 +47,7 @@ where
     pub fn new(service: ApplicationService<W>) -> Self {
         Self {
             service,
+            accepted_quit: false,
             #[cfg(target_os = "windows")]
             message_window: None,
         }
@@ -60,6 +62,7 @@ where
         // same message window before a real Quit can close it.
         Self {
             service,
+            accepted_quit: false,
             message_window: Some(message_window),
         }
     }
@@ -71,6 +74,9 @@ where
     pub fn dispatch(&mut self, event: RuntimeEvent) -> bool {
         match event {
             RuntimeEvent::Hotkey => {
+                if self.service.shutdown().requested() {
+                    return false;
+                }
                 if self.service.state() == RunState::Active {
                     dispatch_trigger(&self.service);
                 }
@@ -82,6 +88,7 @@ where
             }
             RuntimeEvent::ControlBytes { bytes, reply } => {
                 let outcome = crate::windows::control::dispatch_bytes(&self.service, &bytes);
+                self.accepted_quit |= outcome.quit_accepted;
                 let _ = reply.send(outcome);
                 true
             }
@@ -99,6 +106,10 @@ where
         if let Some(message_window) = &self.message_window {
             let _ = message_window.stop_loop();
         }
+    }
+
+    pub fn accepted_quit(&self) -> bool {
+        self.accepted_quit
     }
 }
 
@@ -632,14 +643,14 @@ mod tests {
         let response = response.recv().expect("accepted quit reply");
         assert_eq!(response.response, b"OK\n");
         assert!(response.quit_accepted);
+        assert!(message_loop.accepted_quit());
         assert!(message_loop.service().shutdown().requested());
-        assert!(message_loop.dispatch(RuntimeEvent::Hotkey));
         assert!(!message_loop.dispatch(RuntimeEvent::IpcWriteComplete));
         assert!(message_loop.service().shutdown().requested());
     }
 
     #[test]
-    fn quit_waits_for_ipc_write_completion_before_requesting_shutdown() {
+    fn accepted_quit_keeps_message_window_alive_for_response_and_completion() {
         use std::sync::mpsc;
         let service = crate::application::ApplicationService::new(
             WindowsWindowSystem::new(CountingNative::new(Arc::default())),
@@ -653,13 +664,11 @@ mod tests {
             reply: reply_tx,
         });
 
-        assert!(
-            keep_running,
-            "Quit must stay resident until reply is written"
-        );
+        assert!(keep_running, "response and completion must still be posted");
         let response = reply_rx.recv().expect("quit response");
         assert_eq!(response.response, b"OK\n");
         assert!(response.quit_accepted);
+        assert!(message_loop.accepted_quit());
         assert!(!message_loop.dispatch(RuntimeEvent::IpcWriteComplete));
         assert!(message_loop.service().shutdown().requested());
     }

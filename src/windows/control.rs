@@ -389,6 +389,7 @@ impl DispatchOutcome {
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct ServeOutcome {
     pub quit: bool,
+    pub quit_notified: bool,
 }
 
 pub trait ResponseCompletion {
@@ -415,7 +416,8 @@ trait QuitCompletionSignal {
 #[cfg(any(target_os = "windows", test))]
 #[derive(Debug, Default)]
 struct QuitCompletionGate {
-    completed: std::sync::atomic::AtomicBool,
+    notification_succeeded: std::sync::atomic::AtomicBool,
+    claim: std::sync::Mutex<()>,
 }
 
 #[cfg(any(target_os = "windows", test))]
@@ -424,20 +426,33 @@ impl QuitCompletionGate {
     where
         F: FnOnce() -> io::Result<()>,
     {
+        let _claim = self.claim.lock().expect("quit completion claim");
         if self
-            .completed
-            .compare_exchange(
-                false,
-                true,
-                std::sync::atomic::Ordering::AcqRel,
-                std::sync::atomic::Ordering::Acquire,
-            )
-            .is_err()
+            .notification_succeeded
+            .load(std::sync::atomic::Ordering::Acquire)
         {
             return Ok(false);
         }
         complete()?;
+        self.notification_succeeded
+            .store(true, std::sync::atomic::Ordering::Release);
         Ok(true)
+    }
+
+    fn notification_succeeded(&self) -> bool {
+        self.notification_succeeded
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
+#[cfg(test)]
+struct TestFallbackStop(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+#[cfg(test)]
+impl FallbackStop for TestFallbackStop {
+    fn stop(&self) -> Result<(), String> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
     }
 }
 
@@ -476,21 +491,61 @@ where
         }
     }
 
-    if outcome.quit_accepted {
+    let quit_notified = if outcome.quit_accepted {
         match quit_completion.complete_once(|| signal.signal()) {
-            Ok(true) => return Ok(ServeOutcome { quit: true }),
-            Ok(false) => return Ok(ServeOutcome::default()),
+            Ok(_) => quit_completion.notification_succeeded(),
             Err(error) => {
                 log(&format!("control-quit completion failed: {error}"));
-                return Ok(ServeOutcome { quit: true });
+                false
             }
         }
+    } else {
+        false
+    };
+
+    if outcome.quit_accepted {
+        return Ok(ServeOutcome {
+            quit: true,
+            quit_notified,
+        });
     }
 
     write_error
         .or(flush_error)
         .or(disconnect_error)
         .map_or(Ok(ServeOutcome::default()), Err)
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn serve_one_with<I, D, S, F, H>(
+    io: &mut I,
+    dispatcher: &mut D,
+    quit_completion: &QuitCompletionGate,
+    signal: &mut S,
+    log: &mut F,
+    fallback_stop: &H,
+) -> io::Result<ServeOutcome>
+where
+    I: ControlIo,
+    D: ControlDispatcher,
+    S: QuitCompletionSignal,
+    F: FnMut(&str) + ?Sized,
+    H: FallbackStop,
+{
+    let outcome = serve_one(io, dispatcher, quit_completion, signal, log)?;
+    if outcome.quit && !outcome.quit_notified {
+        let _ = fallback_stop.stop().inspect_err(|error| {
+            log(&format!(
+                "fallback Windows message-loop stop failed: {error}"
+            ));
+        });
+    }
+    Ok(outcome)
+}
+
+#[cfg(any(target_os = "windows", test))]
+trait FallbackStop {
+    fn stop(&self) -> std::result::Result<(), String>;
 }
 
 #[cfg(target_os = "windows")]
@@ -1023,19 +1078,23 @@ mod native {
                         diagnostics.as_ref(),
                         &quit_completion,
                     );
-                    if let Err(error) = served {
-                        diagnostics.control_error(&format!(
-                            "Windows control channel request failed: {error}"
-                        ));
-                        if error.kind() == io::ErrorKind::TimedOut {
+                    match served {
+                        Ok(outcome) if outcome.quit => break,
+                        Ok(_) => {}
+                        Err(error) => {
+                            diagnostics.control_error(&format!(
+                                "Windows control channel request failed: {error}"
+                            ));
+                            if error.kind() == io::ErrorKind::TimedOut {
+                                let _ = server.discard_current_instance();
+                                continue;
+                            }
+                            if server_gate.is_closed() {
+                                break;
+                            }
                             let _ = server.discard_current_instance();
                             continue;
                         }
-                        if server_gate.is_closed() {
-                            break;
-                        }
-                        let _ = server.discard_current_instance();
-                        continue;
                     }
                 }
             });
@@ -1124,6 +1183,12 @@ mod native {
         }
     }
 
+    impl super::FallbackStop for MessageWindowHandle {
+        fn stop(&self) -> Result<(), String> {
+            self.stop_loop().map_err(|error| error.to_string())
+        }
+    }
+
     struct NativeIo<'a> {
         server: &'a mut ControlServer,
         stop: &'a mpsc::Receiver<()>,
@@ -1185,7 +1250,7 @@ mod native {
         stop: &mpsc::Receiver<()>,
         diagnostics: &(dyn crate::effects::diagnostics::Diagnostics + Send + Sync),
         quit_completion: &super::QuitCompletionGate,
-    ) -> io::Result<()> {
+    ) -> io::Result<super::ServeOutcome> {
         match server.connect(stop) {
             Ok(connected) if connected => {}
             Ok(_) => return Err(io::Error::new(io::ErrorKind::TimedOut, "pipe stopped")),
@@ -1194,14 +1259,14 @@ mod native {
         let mut io = NativeIo { server, stop };
         let mut dispatcher = handle;
         let mut signal = NativeQuitSignal { handle };
-        super::serve_one(
+        super::serve_one_with(
             &mut io,
             &mut dispatcher,
             quit_completion,
             &mut signal,
             &mut |message| diagnostics.control_error(message),
+            handle,
         )
-        .map(|_| ())
     }
 
     fn write_response(
@@ -1260,6 +1325,10 @@ mod native {
 
         pub(super) fn reset_request(&mut self, request: Vec<u8>) {
             self.request = Some(request);
+        }
+
+        pub(super) fn allow_response_writes(&mut self) {
+            self.write_error = None;
         }
     }
 
@@ -1520,7 +1589,13 @@ mod tests {
         )
         .expect("accepted quit");
 
-        assert_eq!(outcome, super::ServeOutcome { quit: true });
+        assert_eq!(
+            outcome,
+            super::ServeOutcome {
+                quit: true,
+                quit_notified: true
+            }
+        );
         assert_eq!(signal.0.load(Ordering::SeqCst), 1);
         assert_eq!(io.attempts, ["read", "write", "flush", "disconnect"]);
         assert_eq!(logs, ["control-response write failed: write failed"]);
@@ -1553,7 +1628,13 @@ mod tests {
         )
         .expect("accepted quit");
 
-        assert_eq!(outcome, super::ServeOutcome { quit: true });
+        assert_eq!(
+            outcome,
+            super::ServeOutcome {
+                quit: true,
+                quit_notified: true
+            }
+        );
         assert_eq!(signal.0.load(Ordering::SeqCst), 1);
         assert_eq!(logs.len(), 2);
     }
@@ -1581,6 +1662,54 @@ mod tests {
         assert_eq!(signal.0.load(Ordering::SeqCst), 1);
     }
 
+    #[test]
+    fn concurrent_successful_quit_notification_happens_once() {
+        struct ConcurrentSignal {
+            successes: Arc<AtomicUsize>,
+        }
+        impl super::QuitCompletionSignal for ConcurrentSignal {
+            fn signal(&mut self) -> io::Result<()> {
+                self.successes.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+
+        let gate = Arc::new(super::QuitCompletionGate::default());
+        let successes = Arc::new(AtomicUsize::new(0));
+        let threads = (0..8)
+            .map(|_| {
+                let gate = Arc::clone(&gate);
+                let successes = Arc::clone(&successes);
+                std::thread::spawn(move || {
+                    let mut dispatcher = StaticDispatcher(
+                        ApplicationService::new(TestWindow, TestAutostart),
+                        DispatchOutcome::rejected(),
+                    );
+                    assert!(matches!(
+                        dispatcher.0.request(Request::Quit),
+                        Ok(Response::Quit)
+                    ));
+                    let mut io = ScriptedIo::accepted_quit();
+                    super::serve_one(
+                        &mut io,
+                        &mut dispatcher,
+                        &gate,
+                        &mut ConcurrentSignal {
+                            successes: Arc::clone(&successes),
+                        },
+                        &mut |_| {},
+                    )
+                    .expect("accepted quit");
+                })
+            })
+            .collect::<Vec<_>>();
+
+        for thread in threads {
+            thread.join().expect("quit thread");
+        }
+        assert_eq!(successes.load(Ordering::SeqCst), 1);
+    }
+
     #[cfg(target_os = "windows")]
     #[test]
     fn real_serve_one_quit_write_failure_posts_one_completion() {
@@ -1598,15 +1727,59 @@ mod tests {
         let mut dispatcher = &handle;
 
         let mut signal = NativeQuitSignal::new(&handle);
+        io.allow_response_writes();
         let first = super::serve_one(&mut io, &mut dispatcher, &gate, &mut signal, &mut |_| {})
             .expect("accepted quit");
         io.reset_request(b"quit\n".to_vec());
         let second = super::serve_one(&mut io, &mut dispatcher, &gate, &mut signal, &mut |_| {})
             .expect("duplicate accepted quit");
 
-        assert_eq!(first, super::ServeOutcome { quit: true });
-        assert_eq!(second, super::ServeOutcome::default());
+        assert_eq!(
+            first,
+            super::ServeOutcome {
+                quit: true,
+                quit_notified: true
+            }
+        );
+        assert_eq!(
+            second,
+            super::ServeOutcome {
+                quit: true,
+                quit_notified: true
+            }
+        );
         assert_eq!(handle.posted_completions(), 1);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn native_adapter_propagates_quit_when_notification_fails() {
+        let service = ApplicationService::new(TestWindow, TestAutostart);
+        let reply = dispatch_bytes(&service, b"quit\n");
+        let handle = MessageWindowHandle::synthetic(reply);
+        handle.fail_completion_posts();
+        let gate = super::QuitCompletionGate::default();
+        let mut io = SyntheticIo::new(b"quit\n".to_vec(), None, None, None, None);
+        let mut dispatcher = &handle;
+
+        let served = super::serve_one_with(
+            &mut io,
+            &mut dispatcher,
+            &gate,
+            &mut NativeQuitSignal::new(&handle),
+            &mut |_| {},
+            &handle,
+        )
+        .expect("accepted quit with notification fallback");
+
+        assert_eq!(
+            served,
+            super::ServeOutcome {
+                quit: true,
+                quit_notified: false
+            }
+        );
+        assert_eq!(handle.stopped_loops(), 1);
     }
 
     #[cfg(target_os = "windows")]
@@ -1635,9 +1808,75 @@ mod tests {
         )
         .expect("accepted quit");
 
-        assert_eq!(served, super::ServeOutcome { quit: true });
+        assert_eq!(
+            served,
+            super::ServeOutcome {
+                quit: true,
+                quit_notified: true
+            }
+        );
         assert_eq!(*written.lock().expect("written response"), b"OK\n");
         assert_eq!(handle.posted_completions(), 1);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn real_serve_one_stops_loop_when_completion_notification_fails() {
+        let service = ApplicationService::new(TestWindow, TestAutostart);
+        let reply = dispatch_bytes(&service, b"quit\n");
+        let handle = MessageWindowHandle::synthetic(reply);
+        handle.fail_completion_posts();
+        let gate = super::QuitCompletionGate::default();
+        let mut io = SyntheticIo::new(b"quit\n".to_vec(), None, None, None, None);
+        let mut dispatcher = &handle;
+        let mut logs = Vec::new();
+        let mut attempt = 0;
+
+        let first = super::serve_one(
+            &mut io,
+            &mut dispatcher,
+            &gate,
+            &mut NativeQuitSignal::new(&handle),
+            &mut |message| {
+                attempt += 1;
+                logs.push(message.to_owned())
+            },
+        )
+        .expect("accepted quit with completion fallback");
+        io.reset_request(b"quit\n".to_vec());
+        let second = super::serve_one(
+            &mut io,
+            &mut dispatcher,
+            &gate,
+            &mut NativeQuitSignal::new(&handle),
+            &mut |message| {
+                attempt += 1;
+                logs.push(message.to_owned())
+            },
+        )
+        .expect("retry accepted quit");
+
+        assert_eq!(
+            first,
+            super::ServeOutcome {
+                quit: true,
+                quit_notified: true
+            }
+        );
+        assert_eq!(
+            second,
+            super::ServeOutcome {
+                quit: true,
+                quit_notified: true
+            }
+        );
+        assert_eq!(handle.posted_completions(), 0);
+        assert_eq!(handle.stopped_loops(), 1);
+        assert_eq!(attempt, 1);
+        assert_eq!(
+            logs,
+            ["control-quit completion failed: synthetic completion post failed"]
+        );
     }
 
     #[cfg(target_os = "windows")]
@@ -1662,6 +1901,134 @@ mod tests {
         assert_eq!(served, super::ServeOutcome::default());
         assert_eq!(handle.posted_completions(), 0);
         assert!(!call.shutdown().requested());
+    }
+
+    #[test]
+    fn accepted_quit_outcome_distinguishes_failed_notification() {
+        struct FailingSignal;
+        impl super::QuitCompletionSignal for FailingSignal {
+            fn signal(&mut self) -> io::Result<()> {
+                Err(io::Error::other("completion post failed"))
+            }
+        }
+
+        let service = ApplicationService::new(TestWindow, TestAutostart);
+        assert!(matches!(service.request(Request::Quit), Ok(Response::Quit)));
+        let mut dispatcher = StaticDispatcher(
+            service,
+            DispatchOutcome {
+                response: b"OK\n".to_vec(),
+                quit_accepted: true,
+            },
+        );
+        let gate = super::QuitCompletionGate::default();
+        let mut io = ScriptedIo::accepted_quit();
+
+        let served = super::serve_one(
+            &mut io,
+            &mut dispatcher,
+            &gate,
+            &mut FailingSignal,
+            &mut |_| {},
+        )
+        .expect("accepted quit");
+
+        assert_eq!(
+            served,
+            super::ServeOutcome {
+                quit: true,
+                quit_notified: false
+            }
+        );
+    }
+
+    #[test]
+    fn accepted_quit_with_failed_notification_stops_through_fallback() {
+        struct FailingSignal;
+        impl super::QuitCompletionSignal for FailingSignal {
+            fn signal(&mut self) -> io::Result<()> {
+                Err(io::Error::other("completion post failed"))
+            }
+        }
+
+        let service = ApplicationService::new(TestWindow, TestAutostart);
+        assert!(matches!(service.request(Request::Quit), Ok(Response::Quit)));
+        let mut dispatcher = StaticDispatcher(
+            service,
+            DispatchOutcome {
+                response: b"OK\n".to_vec(),
+                quit_accepted: true,
+            },
+        );
+        let gate = super::QuitCompletionGate::default();
+        let mut io = ScriptedIo::accepted_quit();
+        let stops = Arc::new(AtomicUsize::new(0));
+        let mut logs = Vec::new();
+
+        let served = super::serve_one_with(
+            &mut io,
+            &mut dispatcher,
+            &gate,
+            &mut FailingSignal,
+            &mut |message| logs.push(message.to_owned()),
+            &TestFallbackStop(Arc::clone(&stops)),
+        )
+        .expect("accepted quit with fallback stop");
+
+        assert_eq!(
+            served,
+            super::ServeOutcome {
+                quit: true,
+                quit_notified: false
+            }
+        );
+        assert_eq!(stops.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            logs.first().map(String::as_str),
+            Some("control-quit completion failed: completion post failed")
+        );
+    }
+
+    #[test]
+    fn accepted_quit_with_failed_notification_propagates_quit_to_loop() {
+        struct FailingSignal;
+        impl super::QuitCompletionSignal for FailingSignal {
+            fn signal(&mut self) -> io::Result<()> {
+                Err(io::Error::other("completion post failed"))
+            }
+        }
+
+        let service = ApplicationService::new(TestWindow, TestAutostart);
+        assert!(matches!(service.request(Request::Quit), Ok(Response::Quit)));
+        let mut dispatcher = StaticDispatcher(
+            service,
+            DispatchOutcome {
+                response: b"OK\n".to_vec(),
+                quit_accepted: true,
+            },
+        );
+        let mut io = ScriptedIo::accepted_quit();
+        let gate = super::QuitCompletionGate::default();
+        let stops = Arc::new(AtomicUsize::new(0));
+
+        let served = super::serve_one_with(
+            &mut io,
+            &mut dispatcher,
+            &gate,
+            &mut FailingSignal,
+            &mut |_| {},
+            &TestFallbackStop(Arc::clone(&stops)),
+        )
+        .expect("control loop handles one accepted quit");
+
+        assert_eq!(
+            served,
+            super::ServeOutcome {
+                quit: true,
+                quit_notified: false
+            }
+        );
+        assert_eq!(stops.load(Ordering::SeqCst), 1);
     }
 
     #[test]
@@ -1805,12 +2172,119 @@ mod tests {
         )
         .expect("accepted quit");
 
-        assert_eq!(outcome, super::ServeOutcome { quit: true });
+        assert_eq!(
+            outcome,
+            super::ServeOutcome {
+                quit: true,
+                quit_notified: false
+            }
+        );
         assert_eq!(attempts.load(Ordering::SeqCst), 1);
         assert_eq!(
             logs,
             ["control-quit completion failed: completion post failed"]
         );
+    }
+
+    #[test]
+    fn failed_quit_completion_notification_can_be_retried() {
+        struct FlakySignal {
+            calls: Arc<AtomicUsize>,
+            successes: Arc<AtomicUsize>,
+            fail_next: bool,
+        }
+        impl super::QuitCompletionSignal for FlakySignal {
+            fn signal(&mut self) -> io::Result<()> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                if self.fail_next {
+                    self.fail_next = false;
+                    Err(io::Error::other("completion post failed"))
+                } else {
+                    self.successes.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                }
+            }
+        }
+
+        let service = ApplicationService::new(TestWindow, TestAutostart);
+        let mut dispatcher = StaticDispatcher(
+            service,
+            DispatchOutcome {
+                response: b"OK\n".to_vec(),
+                quit_accepted: true,
+            },
+        );
+        let gate = super::QuitCompletionGate::default();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let successes = Arc::new(AtomicUsize::new(0));
+        let mut signal = FlakySignal {
+            calls: Arc::clone(&calls),
+            successes: Arc::clone(&successes),
+            fail_next: true,
+        };
+
+        let mut first_io = ScriptedIo::accepted_quit();
+        let first = super::serve_one(
+            &mut first_io,
+            &mut dispatcher,
+            &gate,
+            &mut signal,
+            &mut |_| {},
+        )
+        .expect("accepted quit with failed notification");
+        let mut second_io = ScriptedIo::accepted_quit();
+        let second = super::serve_one(
+            &mut second_io,
+            &mut dispatcher,
+            &gate,
+            &mut signal,
+            &mut |_| {},
+        )
+        .expect("retry accepted quit notification");
+
+        assert_eq!(
+            first,
+            super::ServeOutcome {
+                quit: true,
+                quit_notified: false
+            }
+        );
+        assert_eq!(
+            second,
+            super::ServeOutcome {
+                quit: true,
+                quit_notified: true
+            }
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(successes.load(Ordering::SeqCst), 1);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn second_quit_notifies_after_prior_completion_post_failure() {
+        let service = ApplicationService::new(TestWindow, TestAutostart);
+        let reply = dispatch_bytes(&service, b"quit\n");
+        let handle = MessageWindowHandle::synthetic(reply);
+        handle.fail_completion_posts();
+        let gate = super::QuitCompletionGate::default();
+        let mut io = SyntheticIo::new(b"quit\n".to_vec(), None, None, None, None);
+        let mut dispatcher = &handle;
+        let mut signal = NativeQuitSignal::new(&handle);
+
+        let first = super::serve_one(&mut io, &mut dispatcher, &gate, &mut signal, &mut |_| {})
+            .expect("accepted quit with completion fallback");
+        assert_eq!(first.quit, true);
+        assert!(!first.quit_notified);
+        assert_eq!(handle.stopped_loops(), 1);
+
+        handle.allow_completion_posts();
+        io.reset_request(b"quit\n".to_vec());
+        let second = super::serve_one(&mut io, &mut dispatcher, &gate, &mut signal, &mut |_| {})
+            .expect("retried accepted quit");
+        assert_eq!(second.quit, true);
+        assert!(second.quit_notified);
+        assert_eq!(handle.posted_completions(), 1);
     }
 
     #[test]
