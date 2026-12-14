@@ -22,6 +22,8 @@ jobs:
       - run: cargo clippy --all-targets --locked -- -D warnings
       - name: Check Windows shared-core compilation boundary
         run: ./scripts/check-windows-shared.sh
+      - name: Check Windows MSI structure
+        run: ./scripts/check-windows-msi.sh
       - name: Build release binary
         run: cargo build --release --locked
       - name: Run tests
