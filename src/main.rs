@@ -14,11 +14,6 @@ use wcenter::platform;
 
 fn main() -> ExitCode {
     #[cfg(target_os = "windows")]
-    if std::env::var_os(wcenter::windows::installer::HELPER_ACTION_ENV).is_some() {
-        return ExitCode::from(wcenter::windows::installer::helper_main() as u8);
-    }
-
-    #[cfg(target_os = "windows")]
     attach_parent_console();
 
     match run() {

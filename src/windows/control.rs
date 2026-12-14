@@ -698,7 +698,7 @@ mod native {
         )
     }
 
-    fn current_user_sid() -> io::Result<String> {
+    pub(crate) fn current_user_sid() -> io::Result<String> {
         let mut token: HANDLE = ptr::null_mut();
         // SAFETY: this is the current-process pseudohandle and `token` is output.
         if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {

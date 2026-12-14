@@ -38,6 +38,10 @@ fn wait_until_control_ready(child: &mut Child, instance: &str) {
     panic!("control channel did not become ready");
 }
 
+fn helper_binary() -> std::path::PathBuf {
+    std::path::PathBuf::from(env!("CARGO_BIN_EXE_wcenter-installer"))
+}
+
 fn wait_with_deadline(child: &mut Child, context: &str) -> std::process::ExitStatus {
     let deadline = Instant::now() + Duration::from_secs(5);
     while Instant::now() < deadline {
@@ -67,13 +71,16 @@ fn installer_stop_action_quits_the_running_daemon_and_then_returns_success() {
     let instance = test_instance_id();
     let mut resident = spawn_resident(&instance);
     wait_until_control_ready(&mut resident, &instance);
+    let install_dir = std::env::temp_dir().display().to_string();
 
-    let helper = Command::new(env!("CARGO_BIN_EXE_wcenter"))
-        .env(
-            "WCENTER_INSTALLER_ACTION",
-            wcenter::windows::installer::HELPER_STOP,
-        )
+    let helper = Command::new(helper_binary())
         .env("WCENTER_WINDOWS_CONTROL_STATE", &instance)
+        .args([
+            "--action",
+            wcenter::windows::installer::HELPER_STOP,
+            "--install-dir",
+            &install_dir,
+        ])
         .status()
         .expect("run installer stop helper");
 
@@ -88,12 +95,15 @@ fn installer_stop_action_quits_the_running_daemon_and_then_returns_success() {
 #[test]
 fn installer_stop_action_accepts_an_already_stopped_daemon() {
     let instance = test_instance_id();
-    let helper = Command::new(env!("CARGO_BIN_EXE_wcenter"))
-        .env(
-            "WCENTER_INSTALLER_ACTION",
-            wcenter::windows::installer::HELPER_STOP,
-        )
+    let install_dir = std::env::temp_dir().display().to_string();
+    let helper = Command::new(helper_binary())
         .env("WCENTER_WINDOWS_CONTROL_STATE", &instance)
+        .args([
+            "--action",
+            wcenter::windows::installer::HELPER_STOP,
+            "--install-dir",
+            &install_dir,
+        ])
         .status()
         .expect("run installer stop helper");
 

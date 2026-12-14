@@ -1,6 +1,7 @@
 //! Bounded installer handshake with an existing Windows resident process.
 
 use std::io;
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use crate::windows::control::{
@@ -9,9 +10,97 @@ use crate::windows::control::{
 
 pub const STOP_TIMEOUT: Duration = Duration::from_secs(10);
 pub const POLL_INTERVAL: Duration = Duration::from_millis(50);
-pub const HELPER_ACTION_ENV: &str = "WCENTER_INSTALLER_ACTION";
 pub const HELPER_STOP: &str = "stop-daemon";
 pub const HELPER_CLEAN_AUTOSTART: &str = "clean-autostart";
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum HelperRequest {
+    StopDaemon { install_dir: PathBuf },
+    CleanAutostart { install_dir: PathBuf },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum HelperUsageError {
+    MissingAction,
+    UnknownAction,
+    MissingInstallDir,
+    InstallDirNotAbsolute,
+    UnexpectedArgument,
+}
+
+impl HelperUsageError {
+    pub const fn exit_code(self) -> u32 {
+        1601
+    }
+}
+
+pub fn parse_helper_args<I, S>(args: I) -> Result<HelperRequest, HelperUsageError>
+where
+    I: IntoIterator<Item = S>,
+    S: Into<String>,
+{
+    let mut args = args.into_iter().map(Into::into).skip(1);
+    let Some(action_flag) = args.next() else {
+        return Err(HelperUsageError::MissingAction);
+    };
+    let action = if action_flag == "--action" {
+        args.next().ok_or(HelperUsageError::MissingAction)?
+    } else {
+        action_flag
+            .strip_prefix("--action=")
+            .ok_or(HelperUsageError::UnknownAction)?
+            .to_owned()
+    };
+    let action = match action.as_str() {
+        HELPER_STOP => Ok(HelperAction::Stop),
+        HELPER_CLEAN_AUTOSTART => Ok(HelperAction::Clean),
+        _ => Err(HelperUsageError::UnknownAction),
+    }?;
+    let install_dir = match args.next() {
+        Some(value) if value.starts_with("--install-dir=") => {
+            value["--install-dir=".len()..].to_owned()
+        }
+        Some(value) if value == "--install-dir" => {
+            args.next().ok_or(HelperUsageError::MissingInstallDir)?
+        }
+        Some(_) => return Err(HelperUsageError::UnexpectedArgument),
+        None => return Err(HelperUsageError::MissingInstallDir),
+    };
+    if args.next().is_some() {
+        return Err(HelperUsageError::UnexpectedArgument);
+    }
+    let install_dir = PathBuf::from(install_dir);
+    if !crate::windows::path::is_absolute(&install_dir) {
+        return Err(HelperUsageError::InstallDirNotAbsolute);
+    }
+    Ok(match action {
+        HelperAction::Stop => HelperRequest::StopDaemon { install_dir },
+        HelperAction::Clean => HelperRequest::CleanAutostart { install_dir },
+    })
+}
+
+/// Runs the helper after the MSI has supplied an explicit action and install
+/// directory through its custom-action data.
+pub fn helper_main_with_args<I, S>(args: I) -> u32
+where
+    I: IntoIterator<Item = S>,
+    S: Into<String>,
+{
+    match parse_helper_args(args) {
+        Ok(HelperRequest::StopDaemon { .. }) => helper_stop_daemon(),
+        Ok(HelperRequest::CleanAutostart { install_dir }) => helper_clean_autostart(install_dir),
+        Err(error) => {
+            eprintln!("invalid Windows installer helper arguments: {error:?}");
+            error.exit_code()
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum HelperAction {
+    Stop,
+    Clean,
+}
 
 pub trait ResidentProbe {
     /// Returns whether the resident process still owns its user-session instance.
@@ -65,29 +154,7 @@ pub enum HandshakeOutcome {
     Stopped,
 }
 
-/// Runs one MSI custom action through the same executable as portable and
-/// installed wcenter. The environment variable is set only by the MSI action,
-/// not exposed in the public CLI vocabulary.
-pub fn helper_main() -> u32 {
-    match std::env::var(HELPER_ACTION_ENV).as_deref() {
-        Ok(HELPER_STOP) => helper_stop_daemon(),
-        Ok(HELPER_CLEAN_AUTOSTART) => helper_clean_autostart(),
-        Ok(action) => {
-            eprintln!("unknown Windows installer action: {action}");
-            1601
-        }
-        Err(_) => {
-            eprintln!("missing Windows installer action");
-            1601
-        }
-    }
-}
-
-#[cfg(target_os = "windows")]
-pub fn current_executable_path() -> io::Result<std::path::PathBuf> {
-    std::env::current_exe()?.canonicalize()
-}
-
+/// Runs one MSI custom action through the dedicated installer helper.
 #[cfg(target_os = "windows")]
 fn helper_stop_daemon() -> u32 {
     use crate::windows::control::{NamedPipeTransport, installer_instance_names};
@@ -121,16 +188,17 @@ fn helper_stop_daemon() -> u32 {
 }
 
 #[cfg(target_os = "windows")]
-fn helper_clean_autostart() -> u32 {
+fn helper_clean_autostart(install_dir: PathBuf) -> u32 {
     use crate::windows::autostart::{CurrentUserRun, WindowsAutostart};
 
-    let executable = match current_executable_path() {
-        Ok(executable) => executable,
+    let install_dir = match install_dir.canonicalize() {
+        Ok(path) => path,
         Err(error) => {
-            eprintln!("cannot determine the installed wcenter executable: {error}");
-            return 1601;
+            eprintln!("cannot resolve the installed wcenter directory: {error}");
+            return 1603;
         }
     };
+    let executable = install_dir.join("wcenter.exe");
     let autostart = WindowsAutostart::<CurrentUserRun>::new(CurrentUserRun, executable);
     match autostart.remove_managed_value() {
         Ok(outcome) => {
@@ -145,7 +213,7 @@ fn helper_clean_autostart() -> u32 {
 }
 
 #[cfg(not(target_os = "windows"))]
-fn helper_clean_autostart() -> u32 {
+fn helper_clean_autostart(_install_dir: PathBuf) -> u32 {
     eprintln!("wcenter installer clean-autostart is only available on Windows");
     1601
 }
@@ -192,6 +260,13 @@ where
     P: ResidentProbe,
     C: Clock,
 {
+    let mutex_present = probe
+        .is_running(names)
+        .map_err(|error| InstallerHandshakeError::Probe(error.to_string()))?;
+    if !mutex_present {
+        return Ok(HandshakeOutcome::NotRunning);
+    }
+
     match request_with(transport, names, ControlRequest::Quit) {
         Ok(output) if output.is_empty() => {}
         Ok(_) => {
@@ -199,7 +274,11 @@ where
                 "control daemon returned an unexpected Quit response".into(),
             ));
         }
-        Err(ControlClientError::DaemonUnavailable) => return Ok(HandshakeOutcome::NotRunning),
+        Err(ControlClientError::DaemonUnavailable) => {
+            return Err(InstallerHandshakeError::QuitRequest(
+                "the resident mutex exists but its control pipe is unavailable".into(),
+            ));
+        }
         Err(error) => {
             return Err(InstallerHandshakeError::QuitRequest(error.to_string()));
         }
@@ -227,13 +306,14 @@ mod tests {
     use std::cell::RefCell;
     use std::collections::VecDeque;
     use std::io;
+    use std::path::PathBuf;
     use std::time::{Duration, Instant};
 
     use crate::windows::control::{ControlTransport, InstanceNames};
 
     use super::{
-        HandshakeOutcome, InstallerHandshakeError, ResidentProbe, STOP_TIMEOUT,
-        stop_existing_resident,
+        HandshakeOutcome, HelperRequest, HelperUsageError, InstallerHandshakeError, ResidentProbe,
+        STOP_TIMEOUT, parse_helper_args, stop_existing_resident,
     };
 
     struct FakeTransport(io::Result<Vec<u8>>);
@@ -250,19 +330,20 @@ mod tests {
         }
     }
 
-    struct Probe;
+    struct ScriptedProbe(RefCell<VecDeque<io::Result<bool>>>);
 
-    impl ResidentProbe for Probe {
-        fn is_running(&self, _names: &InstanceNames) -> io::Result<bool> {
-            unreachable!()
+    impl ScriptedProbe {
+        fn new(results: impl IntoIterator<Item = io::Result<bool>>) -> Self {
+            Self(RefCell::new(results.into_iter().collect()))
         }
     }
 
-    struct MutableProbe(RefCell<VecDeque<io::Result<bool>>>);
-
-    impl ResidentProbe for MutableProbe {
+    impl ResidentProbe for ScriptedProbe {
         fn is_running(&self, _names: &InstanceNames) -> io::Result<bool> {
-            self.0.borrow_mut().pop_front().expect("probe result")
+            self.0
+                .borrow_mut()
+                .pop_front()
+                .expect("enough scripted mutex probe results")
         }
     }
 
@@ -299,9 +380,57 @@ mod tests {
     }
 
     #[test]
+    fn helper_accepts_explicit_action_and_install_dir() {
+        assert_eq!(
+            parse_helper_args([
+                "wcenter-installer.exe",
+                "--action",
+                "stop-daemon",
+                "--install-dir",
+                r"C:\Users\alice\AppData\Local\Programs\wcenter",
+            ]),
+            Ok(HelperRequest::StopDaemon {
+                install_dir: PathBuf::from(r"C:\Users\alice\AppData\Local\Programs\wcenter"),
+            })
+        );
+        assert_eq!(
+            parse_helper_args([
+                "wcenter-installer.exe",
+                "--action=clean-autostart",
+                r"--install-dir=D:\wcenter",
+            ]),
+            Ok(HelperRequest::CleanAutostart {
+                install_dir: PathBuf::from(r"D:\wcenter"),
+            })
+        );
+    }
+
+    #[test]
+    fn helper_rejects_missing_or_untrusted_arguments() {
+        assert_eq!(
+            parse_helper_args(["wcenter-installer.exe"]),
+            Err(HelperUsageError::MissingAction)
+        );
+        assert_eq!(
+            parse_helper_args(["wcenter-installer.exe", "--action", "stop-daemon"]),
+            Err(HelperUsageError::MissingInstallDir)
+        );
+        assert_eq!(
+            parse_helper_args([
+                "wcenter-installer.exe",
+                "--action",
+                "stop-daemon",
+                "--install-dir",
+                r"relative\wcenter",
+            ]),
+            Err(HelperUsageError::InstallDirNotAbsolute)
+        );
+    }
+
+    #[test]
     fn a_stopped_daemon_requires_no_wait() {
         let transport = FakeTransport(Err(io::Error::from_raw_os_error(2)));
-        let probe = Probe;
+        let probe = ScriptedProbe::new([Ok(false)]);
         let clock = FakeClock::new();
 
         assert_eq!(
@@ -314,26 +443,20 @@ mod tests {
     #[test]
     fn a_running_daemon_is_allowed_a_bounded_interval_to_exit() {
         let transport = FakeTransport(Ok(b"OK\n".to_vec()));
-        let probe = MutableProbe(RefCell::new(VecDeque::from([
-            Ok(true),
-            Ok(true),
-            Ok(false),
-        ])));
+        let probe = ScriptedProbe::new([Ok(true), Ok(true), Ok(false)]);
         let clock = FakeClock::new();
 
         assert_eq!(
             stop_existing_resident(&transport, &probe, &clock, &names()),
             Ok(HandshakeOutcome::Stopped)
         );
-        assert_eq!(clock.sleeps.borrow().len(), 2);
+        assert_eq!(clock.sleeps.borrow().len(), 1);
     }
 
     #[test]
     fn a_daemon_that_does_not_exit_aborts_installation() {
         let transport = FakeTransport(Ok(b"OK\n".to_vec()));
-        let probe = MutableProbe(RefCell::new(
-            std::iter::repeat_with(|| Ok(true)).take(256).collect(),
-        ));
+        let probe = ScriptedProbe::new(std::iter::repeat_with(|| Ok(true)).take(257));
         let clock = FakeClock::new();
 
         assert_eq!(
@@ -347,12 +470,25 @@ mod tests {
     #[test]
     fn a_quit_error_aborts_without_trusting_process_disappearance() {
         let transport = FakeTransport(Err(io::Error::other("access denied")));
-        let probe = Probe;
+        let probe = ScriptedProbe::new([Ok(true)]);
         let clock = FakeClock::new();
 
         assert!(matches!(
             stop_existing_resident(&transport, &probe, &clock, &names()),
             Err(InstallerHandshakeError::QuitRequest(_))
         ));
+    }
+
+    #[test]
+    fn a_live_mutex_without_a_control_pipe_aborts_installation() {
+        let transport = FakeTransport(Err(io::Error::from_raw_os_error(2)));
+        let probe = ScriptedProbe::new([Ok(true)]);
+        let clock = FakeClock::new();
+
+        assert!(matches!(
+            stop_existing_resident(&transport, &probe, &clock, &names()),
+            Err(InstallerHandshakeError::QuitRequest(_))
+        ));
+        assert!(clock.sleeps.borrow().is_empty());
     }
 }

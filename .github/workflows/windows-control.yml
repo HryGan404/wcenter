@@ -17,18 +17,29 @@ jobs:
         with:
           components: rustfmt, clippy
       - name: Format
+        shell: bash
         run: cargo fmt --all -- --check
       - name: Clippy
+        shell: bash
         run: cargo clippy --all-targets --locked -- -D warnings
       - name: Windows control process tests
+        shell: bash
         run: cargo test --test windows_cli --locked -- --test-threads=1
       - name: Oversized native pipe response
+        shell: bash
         run: cargo test --lib oversized_native_pipe_request_receives_err_before_disconnect --locked
       - name: Windows native client
+        shell: bash
         run: cargo check --all-targets --locked
       - name: Windows installer helper tests
+        shell: bash
         run: cargo test --test windows_installer --locked -- --test-threads=1
       - name: Windows MSI structure
+        shell: bash
         run: ./scripts/check-windows-msi.sh
+      - name: Windows MSI lifecycle
+        shell: pwsh
+        run: ./scripts/windows-msi-integration.ps1
       - name: Windows unit tests
+        shell: bash
         run: cargo test --lib --locked
