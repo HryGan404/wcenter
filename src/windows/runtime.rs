@@ -6,6 +6,8 @@ use crate::effects::diagnostics::Diagnostics;
 use std::sync::mpsc;
 
 pub const CONTROL_MESSAGE: u32 = 0x8001;
+pub const CONTROL_ONLY_ENV: &str = "WCENTER_WINDOWS_CONTROL_ONLY";
+pub const CONTROL_STATE_ENV: &str = "WCENTER_WINDOWS_CONTROL_STATE";
 const CONTROL_PAUSE: usize = 1;
 const CONTROL_RESUME: usize = 2;
 const CONTROL_QUIT: usize = 3;
@@ -24,6 +26,7 @@ pub enum RuntimeEvent {
         bytes: Vec<u8>,
         reply: mpsc::Sender<Vec<u8>>,
     },
+    IpcWriteComplete,
 }
 
 /// Runs runtime events on the thread that owns the ApplicationService.
@@ -80,6 +83,9 @@ where
             RuntimeEvent::ControlBytes { bytes, reply } => {
                 let response = crate::windows::control::dispatch_bytes(&self.service, &bytes);
                 let _ = reply.send(response);
+                true
+            }
+            RuntimeEvent::IpcWriteComplete => {
                 if self.service.shutdown().requested() {
                     self.stop_message_loop();
                 }
@@ -170,25 +176,40 @@ pub fn run() -> Result<(), RuntimeError> {
 
     use crate::windows::autostart::{CurrentUserRun, WindowsAutostart};
     use crate::windows::control::{
-        IpcThread, NativeSingleton, StartError, StartOutcome, native_instance_names,
+        IpcThread, NativeSingleton, StartError, StartOutcome, native_instance_names_with_suffix,
         start_with_instance,
     };
     use crate::windows::diagnostics::WindowsDiagnostics;
     use crate::windows::hotkey::{MessageWindow, register};
-    use crate::windows::window::{Win32Native, WindowsWindowSystem};
+    use crate::windows::window::{RuntimeNative, WindowsWindowSystem};
 
     let diagnostics = Arc::new(WindowsDiagnostics::from_environment());
-    let names = native_instance_names().map_err(|error| {
+    let control_only_token = std::env::var(CONTROL_ONLY_ENV).ok();
+    let control_only = control_only_token.is_some();
+    let suffix = std::env::var(CONTROL_STATE_ENV).ok().or_else(|| {
+        control_only_token
+            .as_deref()
+            .map(|token| {
+                if token == "1" {
+                    "public-behavior-test"
+                } else {
+                    token
+                }
+            })
+            .map(str::to_owned)
+    });
+    let names = native_instance_names_with_suffix(suffix.as_deref()).map_err(|error| {
         diagnostics.control_error(&error.to_string());
         RuntimeError::Startup(format!(
             "failed to identify the current Windows user session: {error}"
         ))
     })?;
-    let (mut singleton, native, message_window) =
+    let (mut singleton, message_window) =
         match start_with_instance(&NativeSingleton, &names, || {
-            let native = Win32Native::new().map_err(|error| error.0)?;
-            let message_window = MessageWindow::create().map_err(|error| error.to_string())?;
-            Ok((native, message_window))
+            let message_window =
+                MessageWindow::create_with_suffix(suffix.as_deref().unwrap_or("prod"))
+                    .map_err(|error| error.to_string())?;
+            Ok(message_window)
         }) {
             Ok(StartOutcome::AlreadyRunning) => {
                 println!("wcenter is already running");
@@ -196,8 +217,8 @@ pub fn run() -> Result<(), RuntimeError> {
             }
             Ok(StartOutcome::Started {
                 instance,
-                resident: (native, message_window),
-            }) => (instance, native, message_window),
+                resident: message_window,
+            }) => (instance, message_window),
             Err(StartError::Singleton(error)) => {
                 diagnostics.control_error(&error.to_string());
                 return Err(RuntimeError::Startup(format!(
@@ -210,15 +231,21 @@ pub fn run() -> Result<(), RuntimeError> {
             }
         };
     // SAFETY: the message window and its HWND live on this thread for the loop.
-    let mut hotkey = match unsafe { register(message_window.handle()) } {
-        Ok(hotkey) => hotkey,
-        Err(error) => {
-            diagnostics.trigger_registration_failed(&error.to_string());
-            drop(message_window);
-            drop(singleton);
-            return Err(RuntimeError::Startup(error.to_string()));
-        }
+    let mut hotkey = if control_only {
+        None
+    } else {
+        Some(match unsafe { register(message_window.handle()) } {
+            Ok(hotkey) => hotkey,
+            Err(error) => {
+                diagnostics.trigger_registration_failed(&error.to_string());
+                drop(message_window);
+                drop(singleton);
+                return Err(RuntimeError::Startup(error.to_string()));
+            }
+        })
     };
+    let native =
+        RuntimeNative::new(control_only).map_err(|error| RuntimeError::Startup(error.0))?;
     let service = ApplicationService::with_effects(
         WindowsWindowSystem::new(native),
         WindowsAutostart::<CurrentUserRun>::from_environment(),
@@ -228,7 +255,9 @@ pub fn run() -> Result<(), RuntimeError> {
     let ipc = match IpcThread::start(names.pipe.clone(), message_window.handle()) {
         Ok(ipc) => ipc,
         Err(error) => {
-            hotkey.release();
+            if let Some(hotkey) = &mut hotkey {
+                hotkey.release();
+            }
             diagnostics.control_error(&format!(
                 "failed to initialize the Windows control channel: {error}"
             ));
@@ -243,13 +272,30 @@ pub fn run() -> Result<(), RuntimeError> {
     let mut message_loop = MessageLoop::with_message_window(service, message_window.handle());
     let result = message_window.run(|event| message_loop.dispatch(event));
     let mut ipc = std::sync::Mutex::new(ipc);
-    cleanup_quit_sequence(&mut hotkey, &mut ipc, &mut singleton, |step, error| {
-        diagnostics.control_error(&format!("cleanup step {step} failed: {error}"));
-    });
+    if let Some(hotkey) = &mut hotkey {
+        cleanup_quit_sequence(hotkey, &mut ipc, &mut singleton, |step, error| {
+            diagnostics.control_error(&format!("cleanup step {step} failed: {error}"));
+        });
+    } else {
+        let mut no_hotkey = NoopCleanup;
+        cleanup_quit_sequence(&mut no_hotkey, &mut ipc, &mut singleton, |step, error| {
+            diagnostics.control_error(&format!("cleanup step {step} failed: {error}"));
+        });
+    }
     message_loop.service().stopped();
     drop(message_window);
     drop(singleton);
     result.map_err(|error| RuntimeError::Startup(error.to_string()))
+}
+
+#[cfg(target_os = "windows")]
+struct NoopCleanup;
+
+#[cfg(target_os = "windows")]
+impl CleanupStep for NoopCleanup {
+    fn run(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -565,7 +611,7 @@ mod tests {
     }
 
     #[test]
-    fn quit_reply_is_sent_before_the_message_loop_requests_cleanup() {
+    fn quit_reply_is_sent_before_the_message_loop_observes_write_completion() {
         use std::sync::mpsc;
 
         let service = crate::application::ApplicationService::new(
@@ -575,11 +621,38 @@ mod tests {
         let mut message_loop = MessageLoop::new(service);
         let (reply, response) = mpsc::channel();
 
-        assert!(!message_loop.dispatch(RuntimeEvent::ControlBytes {
+        assert!(message_loop.dispatch(RuntimeEvent::ControlBytes {
             bytes: b"quit\n".to_vec(),
             reply,
         }));
         assert_eq!(response.recv().expect("accepted quit reply"), b"OK\n");
+        assert!(message_loop.service().shutdown().requested());
+        assert!(message_loop.dispatch(RuntimeEvent::Hotkey));
+        assert!(!message_loop.dispatch(RuntimeEvent::IpcWriteComplete));
+        assert!(message_loop.service().shutdown().requested());
+    }
+
+    #[test]
+    fn quit_waits_for_ipc_write_completion_before_requesting_shutdown() {
+        use std::sync::mpsc;
+        let service = crate::application::ApplicationService::new(
+            WindowsWindowSystem::new(CountingNative::new(Arc::default())),
+            DisabledAutostart,
+        );
+        let mut message_loop = MessageLoop::new(service);
+        let (reply_tx, reply_rx) = mpsc::channel();
+
+        let keep_running = message_loop.dispatch(RuntimeEvent::ControlBytes {
+            bytes: b"quit\n".to_vec(),
+            reply: reply_tx,
+        });
+
+        assert!(
+            keep_running,
+            "Quit must stay resident until reply is written"
+        );
+        assert_eq!(reply_rx.recv().expect("quit response"), b"OK\n");
+        assert!(!message_loop.dispatch(RuntimeEvent::IpcWriteComplete));
         assert!(message_loop.service().shutdown().requested());
     }
 

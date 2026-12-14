@@ -30,6 +30,14 @@ impl std::fmt::Display for NamingError {
 impl std::error::Error for NamingError {}
 
 pub fn instance_names(sid: &str, session_id: u32) -> Result<InstanceNames, NamingError> {
+    instance_names_with_suffix(sid, session_id, None)
+}
+
+pub fn instance_names_with_suffix(
+    sid: &str,
+    session_id: u32,
+    suffix: Option<&str>,
+) -> Result<InstanceNames, NamingError> {
     let valid_sid = sid.starts_with("S-")
         && sid.len() <= 184
         && sid.strip_prefix("S-").is_some_and(|sid| {
@@ -43,10 +51,25 @@ pub fn instance_names(sid: &str, session_id: u32) -> Result<InstanceNames, Namin
     if session_id == u32::MAX {
         return Err(NamingError::InvalidSession);
     }
+    let suffix = suffix.map_or_else(String::new, |suffix| format!(".{suffix}"));
     Ok(InstanceNames {
-        singleton: format!(r"Local\wcenter.{sid}.session-{session_id}.mutex"),
-        pipe: format!(r"\\.\pipe\Local\wcenter.{sid}.session-{session_id}.control"),
+        singleton: format!(r"Local\wcenter.{sid}.session-{session_id}{suffix}.mutex"),
+        pipe: format!(r"\\.\pipe\Local\wcenter.{sid}.session-{session_id}{suffix}.control"),
     })
+}
+
+pub fn user_only_sddl(sid: &str) -> Result<String, NamingError> {
+    let valid = sid.starts_with("S-")
+        && sid.len() <= 184
+        && sid.strip_prefix("S-").is_some_and(|sid| {
+            sid.split('-').all(|component| {
+                !component.is_empty() && component.bytes().all(|byte| byte.is_ascii_digit())
+            })
+        });
+    if !valid {
+        return Err(NamingError::InvalidSid);
+    }
+    Ok(format!("D:P(A;;GA;;;{sid})"))
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -97,6 +120,7 @@ pub enum ControlRequest {
     Pause,
     Resume,
     Status,
+    Autostart(crate::application::AutostartRequest),
     Quit,
 }
 
@@ -137,6 +161,11 @@ pub fn parse_request(bytes: &[u8]) -> Result<ControlRequest, ControlProtocolErro
         b"pause\n" => ControlRequest::Pause,
         b"resume\n" => ControlRequest::Resume,
         b"status\n" => ControlRequest::Status,
+        b"autostart on\n" => ControlRequest::Autostart(crate::application::AutostartRequest::On),
+        b"autostart off\n" => ControlRequest::Autostart(crate::application::AutostartRequest::Off),
+        b"autostart status\n" => {
+            ControlRequest::Autostart(crate::application::AutostartRequest::Status)
+        }
         b"quit\n" => ControlRequest::Quit,
         _ => return Err(ControlProtocolError::Malformed),
     };
@@ -149,6 +178,7 @@ impl ControlRequest {
             Self::Pause => Request::Pause,
             Self::Resume => Request::Resume,
             Self::Status => Request::Status,
+            Self::Autostart(request) => Request::Autostart(request),
             Self::Quit => Request::Quit,
         }
     }
@@ -158,6 +188,9 @@ impl ControlRequest {
             Self::Pause => b"pause\n",
             Self::Resume => b"resume\n",
             Self::Status => b"status\n",
+            Self::Autostart(crate::application::AutostartRequest::On) => b"autostart on\n",
+            Self::Autostart(crate::application::AutostartRequest::Off) => b"autostart off\n",
+            Self::Autostart(crate::application::AutostartRequest::Status) => b"autostart status\n",
             Self::Quit => b"quit\n",
         }
     }
@@ -166,6 +199,7 @@ impl ControlRequest {
 pub fn format_response(response: Response) -> Result<String, ControlProtocolError> {
     match response {
         Response::Paused | Response::Resumed | Response::Quit => Ok(String::new()),
+        Response::Autostart(enabled) => Ok(cli::format_autostart(enabled)),
         Response::Status { state, autostart } => Ok(cli::format_status(
             match state {
                 RunState::Active => "active",
@@ -173,9 +207,7 @@ pub fn format_response(response: Response) -> Result<String, ControlProtocolErro
             },
             autostart,
         )),
-        Response::Autostart(_) | Response::Centered(_) | Response::Skipped(_) => {
-            Err(ControlProtocolError::Malformed)
-        }
+        Response::Centered(_) | Response::Skipped(_) => Err(ControlProtocolError::Malformed),
     }
 }
 
@@ -323,12 +355,16 @@ mod native {
     use std::time::Duration;
 
     use windows_sys::Win32::Foundation::{
-        CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, ERROR_ALREADY_EXISTS,
-        ERROR_BROKEN_PIPE, ERROR_IO_PENDING, ERROR_MORE_DATA, ERROR_PIPE_BUSY,
-        ERROR_PIPE_CONNECTED, GENERIC_READ, GENERIC_WRITE, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+        CloseHandle, ERROR_ALREADY_EXISTS, ERROR_BROKEN_PIPE, ERROR_IO_PENDING, ERROR_MORE_DATA,
+        ERROR_OPERATION_ABORTED, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, GENERIC_READ,
+        GENERIC_WRITE, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT,
     };
-    use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
-    use windows_sys::Win32::Security::{TOKEN_QUERY, TOKEN_USER, TokenUser};
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+    };
+    use windows_sys::Win32::Security::{
+        PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER, TokenUser,
+    };
     use windows_sys::Win32::Storage::FileSystem::{
         CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, FILE_SHARE_READ,
         FILE_SHARE_WRITE, OPEN_EXISTING, PIPE_ACCESS_DUPLEX, ReadFile, WriteFile,
@@ -348,7 +384,7 @@ mod native {
 
     use super::{
         CloseGate, ControlTransport, InstanceNames, MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES,
-        SingletonAcquisition, SingletonEffect, instance_names,
+        SingletonAcquisition, SingletonEffect, instance_names_with_suffix,
     };
 
     const PIPE_TIMEOUT_MS: u32 = 5_000;
@@ -365,6 +401,47 @@ mod native {
         }
     }
 
+    struct SecurityDescriptor(PSECURITY_DESCRIPTOR);
+
+    impl Drop for SecurityDescriptor {
+        fn drop(&mut self) {
+            // SAFETY: the descriptor is allocated by the SDDL conversion API.
+            unsafe {
+                windows_sys::Win32::Foundation::LocalFree(self.0.cast());
+            }
+        }
+    }
+
+    impl SecurityDescriptor {
+        fn for_sid(sid: &str) -> io::Result<Self> {
+            let sddl = super::user_only_sddl(sid)
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+            let sddl = wide(&sddl);
+            let mut descriptor = ptr::null_mut();
+            // SAFETY: `sddl` is NUL-terminated and the output pointer is valid.
+            if unsafe {
+                ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    sddl.as_ptr(),
+                    1,
+                    &mut descriptor,
+                    ptr::null_mut(),
+                )
+            } == 0
+            {
+                return Err(last_error());
+            }
+            Ok(Self(descriptor))
+        }
+
+        fn attributes(&mut self) -> SECURITY_ATTRIBUTES {
+            SECURITY_ATTRIBUTES {
+                nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+                lpSecurityDescriptor: self.0,
+                bInheritHandle: 0,
+            }
+        }
+    }
+
     fn wide(value: &str) -> Vec<u16> {
         value.encode_utf16().chain([0]).collect()
     }
@@ -374,6 +451,10 @@ mod native {
     }
 
     pub fn native_instance_names() -> io::Result<InstanceNames> {
+        native_instance_names_with_suffix(None)
+    }
+
+    pub fn native_instance_names_with_suffix(suffix: Option<&str>) -> io::Result<InstanceNames> {
         let sid = current_user_sid()?;
         // SAFETY: no pointer arguments are involved.
         let process = unsafe { GetCurrentProcessId() };
@@ -382,7 +463,7 @@ mod native {
         if unsafe { ProcessIdToSessionId(process, &mut session) } == 0 {
             return Err(last_error());
         }
-        instance_names(&sid, session)
+        instance_names_with_suffix(&sid, session, suffix)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))
     }
 
@@ -450,8 +531,11 @@ mod native {
 
         fn acquire(&self, name: &str) -> io::Result<SingletonAcquisition<Self::Guard>> {
             let name = wide(name);
+            let sid = current_user_sid()?;
+            let mut descriptor = SecurityDescriptor::for_sid(&sid)?;
+            let attributes = descriptor.attributes();
             // SAFETY: `name` is NUL-terminated UTF-16.
-            let handle = unsafe { CreateMutexW(ptr::null(), 0, name.as_ptr()) };
+            let handle = unsafe { CreateMutexW(&attributes, 0, name.as_ptr()) };
             if handle.is_null() {
                 return Err(last_error());
             }
@@ -545,13 +629,16 @@ mod native {
             let handle = OwnedHandle(handle);
             let mode = PIPE_READMODE_MESSAGE;
             // SAFETY: the connected pipe can be switched to message reads.
-            unsafe {
+            if unsafe {
                 windows_sys::Win32::System::Pipes::SetNamedPipeHandleState(
                     handle.0,
                     &mode,
                     ptr::null(),
                     ptr::null(),
-                );
+                )
+            } == 0
+            {
+                return Err(last_error());
             }
             let mut written = 0;
             // SAFETY: `request` covers `request.len()` readable bytes.
@@ -597,6 +684,9 @@ mod native {
 
     impl ControlServer {
         pub fn create(pipe_name: &str) -> io::Result<Self> {
+            let sid = current_user_sid()?;
+            let mut descriptor = SecurityDescriptor::for_sid(&sid)?;
+            let attributes = descriptor.attributes();
             let name = wide(pipe_name);
             // SAFETY: the name is NUL-terminated and all mode flags are constants.
             let handle = unsafe {
@@ -611,7 +701,7 @@ mod native {
                     4096,
                     4096,
                     PIPE_TIMEOUT_MS,
-                    ptr::null(),
+                    &attributes,
                 )
             };
             if handle as isize == -1 {
@@ -642,73 +732,81 @@ mod native {
                 ..Default::default()
             };
             // SAFETY: handle and overlapped remain alive until completion.
-            if unsafe { ConnectNamedPipe(self.handle.0, &mut overlapped) } == 0 {
+            let pending = if unsafe { ConnectNamedPipe(self.handle.0, &mut overlapped) } == 0 {
                 let error = last_error();
                 match error.raw_os_error().map(|code| code as u32) {
                     Some(ERROR_PIPE_CONNECTED) => return Ok(true),
-                    Some(ERROR_IO_PENDING) => {}
+                    Some(ERROR_IO_PENDING) => true,
                     _ => return Err(error),
                 }
-            }
-            let deadline =
-                std::time::Instant::now() + Duration::from_millis(PIPE_TIMEOUT_MS.into());
-            loop {
-                // SAFETY: the event handle remains valid for this wait.
-                let wait = unsafe { WaitForSingleObject(event.0, 50) };
-                if wait == WAIT_OBJECT_0 {
-                    break;
+            } else {
+                false
+            };
+            if pending {
+                let deadline =
+                    std::time::Instant::now() + Duration::from_millis(PIPE_TIMEOUT_MS.into());
+                loop {
+                    // SAFETY: the event handle remains valid for this wait.
+                    let wait = unsafe { WaitForSingleObject(event.0, 50) };
+                    if wait == WAIT_OBJECT_0 {
+                        break;
+                    }
+                    if wait != WAIT_TIMEOUT {
+                        return Err(last_error());
+                    }
+                    if stop.try_recv().is_ok() || std::time::Instant::now() >= deadline {
+                        self.cancel_pending(&mut overlapped)?;
+                        // SAFETY: cancellation does not release OVERLAPPED/event
+                        // until the kernel has completed the operation.
+                        if unsafe { WaitForSingleObject(event.0, PIPE_TIMEOUT_MS) } != WAIT_OBJECT_0
+                        {
+                            return Err(last_error());
+                        }
+                        let mut transferred = 0;
+                        if unsafe {
+                            GetOverlappedResult(self.handle.0, &overlapped, &mut transferred, 0)
+                        } == 0
+                        {
+                            let error = last_error();
+                            if error.raw_os_error() != Some(ERROR_OPERATION_ABORTED as i32) {
+                                return Err(error);
+                            }
+                        }
+                        return Ok(false);
+                    }
                 }
-                if wait != WAIT_TIMEOUT {
+                let mut transferred = 0;
+                if unsafe { GetOverlappedResult(self.handle.0, &overlapped, &mut transferred, 0) }
+                    == 0
+                {
                     return Err(last_error());
                 }
-                if stop.try_recv().is_ok() {
-                    return Ok(false);
-                }
-                if std::time::Instant::now() >= deadline {
-                    return Ok(false);
-                }
-            }
-            let mut transferred = 0;
-            // SAFETY: `overlapped` initialized this operation.
-            if unsafe { GetOverlappedResult(self.handle.0, &overlapped, &mut transferred, 0) } == 0
-            {
-                return Err(last_error());
             }
             Ok(true)
         }
 
-        fn duplicate_handle(&self) -> io::Result<OwnedHandle> {
-            let process = unsafe { GetCurrentProcess() };
-            let mut duplicate = ptr::null_mut();
-            // SAFETY: both process pseudo-handles are valid and the output is writable.
-            if unsafe {
-                DuplicateHandle(
-                    process,
-                    self.handle.0,
-                    process,
-                    &mut duplicate,
-                    0,
-                    0,
-                    DUPLICATE_SAME_ACCESS,
-                )
-            } == 0
-            {
-                return Err(last_error());
+        fn cancel_pending(&self, overlapped: *mut OVERLAPPED) -> io::Result<()> {
+            // SAFETY: `overlapped` identifies one operation started on this handle.
+            if unsafe { CancelIoEx(self.handle.0, overlapped) } == 0 {
+                let error = last_error();
+                if error.raw_os_error()
+                    != Some(windows_sys::Win32::Foundation::ERROR_NOT_FOUND as i32)
+                {
+                    return Err(error);
+                }
             }
-            Ok(OwnedHandle(duplicate))
+            Ok(())
         }
     }
 
     pub struct IpcThread {
         gate: Arc<CloseGate>,
-        cancel: OwnedHandle,
         join: Option<std::thread::JoinHandle<()>>,
     }
 
     impl IpcThread {
         pub fn start(pipe_name: String, handle: MessageWindowHandle) -> io::Result<Self> {
             let mut server = ControlServer::create(&pipe_name)?;
-            let cancel = server.duplicate_handle()?;
             let gate = Arc::new(CloseGate::default());
             let server_gate = Arc::clone(&gate);
             let (visible, visibility) = mpsc::channel();
@@ -724,7 +822,11 @@ mod native {
                             let _ = server.discard_current_instance();
                             continue;
                         }
-                        break;
+                        if server_gate.is_closed() {
+                            break;
+                        }
+                        let _ = server.discard_current_instance();
+                        continue;
                     }
                 }
             });
@@ -738,24 +840,12 @@ mod native {
             }
             Ok(Self {
                 gate,
-                cancel,
                 join: Some(join),
             })
         }
 
         pub fn stop(&mut self) -> io::Result<()> {
             self.gate.close();
-            let mut cancel_error = None;
-            // SAFETY: `cancel` duplicates the live server handle. CancelIoEx
-            // wakes ConnectNamedPipe or ReadFile so joining cannot wait forever.
-            if unsafe { CancelIoEx(self.cancel.0, ptr::null()) } == 0 {
-                let error = last_error();
-                if error.raw_os_error()
-                    != Some(windows_sys::Win32::Foundation::ERROR_NOT_FOUND as i32)
-                {
-                    cancel_error = Some(error);
-                }
-            }
             let join_error = if let Some(join) = self.join.take() {
                 join.join()
                     .err()
@@ -763,7 +853,7 @@ mod native {
             } else {
                 None
             };
-            cancel_error.or(join_error).map_or(Ok(()), Err)
+            join_error.map_or(Ok(()), Err)
         }
     }
 
@@ -803,6 +893,8 @@ mod native {
         let mut read = 0;
         if let Err(error) = overlapped_io(
             server.handle.0,
+            Some(stop),
+            |overlapped| server.cancel_pending(overlapped),
             |event, bytes_read| {
                 // SAFETY: server owns the connected handle and `bytes` is writable.
                 unsafe {
@@ -823,6 +915,8 @@ mod native {
                 let mut written = 0;
                 let _ = overlapped_io(
                     server.handle.0,
+                    Some(stop),
+                    |overlapped| server.cancel_pending(overlapped),
                     |event, bytes_written| {
                         // SAFETY: the server handle and response bytes are valid.
                         unsafe {
@@ -850,6 +944,8 @@ mod native {
             let mut written = 0;
             let _ = overlapped_io(
                 server.handle.0,
+                None,
+                |_| Ok(()),
                 |event, bytes_written| {
                     // SAFETY: the server handle and response bytes are valid.
                     unsafe {
@@ -867,6 +963,7 @@ mod native {
             return server.discard_current_instance();
         }
         let (reply, response) = mpsc::channel();
+        let is_quit = super::parse_request(&bytes) == Ok(super::ControlRequest::Quit);
         let response = if handle.post_bytes(bytes, reply).is_ok() {
             response.recv_timeout(CONTROL_TIMEOUT).unwrap_or_else(|_| {
                 super::encode_response(Err(super::ControlError::InvalidRequest))
@@ -877,6 +974,8 @@ mod native {
         let mut written = 0;
         let write_error = overlapped_io(
             server.handle.0,
+            Some(stop),
+            |overlapped| server.cancel_pending(overlapped),
             |event, bytes_written| {
                 // SAFETY: the server handle and response bytes are valid.
                 unsafe {
@@ -892,13 +991,30 @@ mod native {
             &mut written,
         )
         .err();
+        if is_quit {
+            let _ = handle.post_ipc_write_complete();
+        }
+        if write_error.as_ref().is_some_and(|error| {
+            error.raw_os_error() == Some(ERROR_BROKEN_PIPE as i32)
+                || error.kind() == io::ErrorKind::BrokenPipe
+        }) {
+            let _ = server.discard_current_instance();
+            return Ok(());
+        }
         let disconnect_error = server.discard_current_instance().err();
         write_error.or(disconnect_error).map_or(Ok(()), Err)
     }
 
-    fn overlapped_io<F>(handle: HANDLE, start: F, transferred: &mut u32) -> io::Result<()>
+    fn overlapped_io<F, C>(
+        handle: HANDLE,
+        stop: Option<&mpsc::Receiver<()>>,
+        cancel: C,
+        start: F,
+        transferred: &mut u32,
+    ) -> io::Result<()>
     where
         F: FnOnce(*mut OVERLAPPED, *mut u32) -> i32,
+        C: Fn(*mut OVERLAPPED) -> io::Result<()>,
     {
         // SAFETY: valid default event attributes and a named output handle.
         let event = unsafe { CreateEventW(ptr::null(), 1, 0, ptr::null()) };
@@ -917,21 +1033,54 @@ mod native {
             if error.raw_os_error() != Some(ERROR_IO_PENDING as i32) {
                 return Err(error);
             }
-            // SAFETY: `event` remains alive for this wait.
-            if unsafe { WaitForSingleObject(event.0, PIPE_TIMEOUT_MS) } != WAIT_OBJECT_0 {
-                return Err(last_error());
+            let deadline =
+                std::time::Instant::now() + Duration::from_millis(PIPE_TIMEOUT_MS.into());
+            loop {
+                // SAFETY: `event` remains alive for this wait.
+                let wait = unsafe { WaitForSingleObject(event.0, 50) };
+                if wait == WAIT_OBJECT_0 {
+                    break;
+                }
+                if wait != WAIT_TIMEOUT {
+                    return Err(last_error());
+                }
+                if stop.is_some_and(|stop| stop.try_recv().is_ok()) {
+                    cancel(&mut overlapped)?;
+                    // SAFETY: cancellation still requires waiting for completion
+                    // before OVERLAPPED, event, and caller buffers leave scope.
+                    if unsafe { WaitForSingleObject(event.0, PIPE_TIMEOUT_MS) } != WAIT_OBJECT_0 {
+                        return Err(last_error());
+                    }
+                    break;
+                }
+                if std::time::Instant::now() >= deadline {
+                    cancel(&mut overlapped)?;
+                    if unsafe { WaitForSingleObject(event.0, PIPE_TIMEOUT_MS) } != WAIT_OBJECT_0 {
+                        return Err(last_error());
+                    }
+                    break;
+                }
             }
-        }
-        // SAFETY: `overlapped` initialized this operation.
-        if unsafe { GetOverlappedResult(handle, &overlapped, transferred, 0) } == 0 {
-            return Err(last_error());
+            // SAFETY: `overlapped` initialized this operation and is complete.
+            if unsafe { GetOverlappedResult(handle, &overlapped, transferred, 0) } == 0 {
+                let error = last_error();
+                if error.raw_os_error() != Some(ERROR_OPERATION_ABORTED as i32) {
+                    return Err(error);
+                }
+            }
+        } else {
+            // SAFETY: a synchronous completion populated the byte count.
+            *transferred = ignored;
         }
         Ok(())
     }
 }
 
 #[cfg(target_os = "windows")]
-pub use native::{IpcThread, NamedPipeTransport, NativeSingleton, native_instance_names};
+pub use native::{
+    IpcThread, NamedPipeTransport, NativeSingleton, native_instance_names,
+    native_instance_names_with_suffix,
+};
 
 pub fn request<T: ControlTransport>(
     transport: &T,
@@ -950,12 +1099,70 @@ mod tests {
     use super::*;
     use crate::system::WindowSystem;
 
+    #[derive(Default)]
+    struct TestWindow;
+
+    impl WindowSystem for TestWindow {
+        fn snapshot_current_window(
+            &self,
+        ) -> Result<Option<crate::system::CurrentWindow>, crate::system::SystemError> {
+            unreachable!()
+        }
+
+        fn work_areas(
+            &self,
+        ) -> Result<crate::system::WorkAreaSnapshot, crate::system::SystemError> {
+            unreachable!()
+        }
+
+        fn move_window_keep_size(
+            &self,
+            _: u32,
+            _: crate::system::MoveTarget,
+        ) -> Result<(), crate::system::SystemError> {
+            unreachable!()
+        }
+    }
+
+    #[derive(Default)]
+    struct TestAutostart;
+
+    impl crate::effects::autostart::Autostart for TestAutostart {
+        fn status(&self) -> Result<bool, crate::effects::autostart::AutostartError> {
+            Ok(false)
+        }
+        fn enable(&self) -> Result<(), crate::effects::autostart::AutostartError> {
+            Ok(())
+        }
+        fn disable(&self) -> Result<(), crate::effects::autostart::AutostartError> {
+            Ok(())
+        }
+    }
+
     #[test]
-    fn wire_protocol_accepts_only_four_complete_control_requests() {
+    fn wire_protocol_accepts_only_complete_control_requests() {
         assert_eq!(parse_request(b"pause\n"), Ok(ControlRequest::Pause));
         assert_eq!(parse_request(b"resume\n"), Ok(ControlRequest::Resume));
         assert_eq!(parse_request(b"status\n"), Ok(ControlRequest::Status));
         assert_eq!(parse_request(b"quit\n"), Ok(ControlRequest::Quit));
+        assert_eq!(
+            parse_request(b"autostart on\n"),
+            Ok(ControlRequest::Autostart(
+                crate::application::AutostartRequest::On
+            ))
+        );
+        assert_eq!(
+            parse_request(b"autostart off\n"),
+            Ok(ControlRequest::Autostart(
+                crate::application::AutostartRequest::Off
+            ))
+        );
+        assert_eq!(
+            parse_request(b"autostart status\n"),
+            Ok(ControlRequest::Autostart(
+                crate::application::AutostartRequest::Status
+            ))
+        );
 
         for malformed in [
             b"".as_slice(),
@@ -979,6 +1186,11 @@ mod tests {
         assert_eq!(ControlRequest::Resume.service_request(), Request::Resume);
         assert_eq!(ControlRequest::Status.service_request(), Request::Status);
         assert_eq!(ControlRequest::Quit.service_request(), Request::Quit);
+        assert_eq!(
+            ControlRequest::Autostart(crate::application::AutostartRequest::Status)
+                .service_request(),
+            Request::Autostart(crate::application::AutostartRequest::Status)
+        );
     }
 
     #[test]
@@ -1096,6 +1308,16 @@ mod tests {
         assert!(first.singleton.contains("S-1-5-21-100-200-300-1001"));
         assert!(first.pipe.contains(r"\pipe\Local\"));
         assert!(first.pipe.contains("session-2"));
+        let isolated =
+            instance_names_with_suffix("S-1-5-21-1", 1, Some("test-42")).expect("test names");
+        assert_eq!(
+            isolated.pipe,
+            r"\\.\pipe\Local\wcenter.S-1-5-21-1.session-1.test-42.control"
+        );
+        assert_eq!(
+            super::user_only_sddl("S-1-5-21-100-200-300-1001"),
+            Ok("D:P(A;;GA;;;S-1-5-21-100-200-300-1001)".into())
+        );
     }
 
     struct HoldingSingleton {
@@ -1275,6 +1497,69 @@ mod tests {
         let service = crate::application::ApplicationService::new(Window, AutostartState);
         assert_eq!(dispatch_bytes(&service, b"pause\n"), b"OK\n");
         assert_eq!(dispatch_bytes(&service, b"pause\r\n"), b"ERR\n");
+        assert_eq!(
+            dispatch_bytes(&service, b"status\n"),
+            b"OK\nrunning (paused)\ntrigger: Ctrl+Alt+C\nautostart: off\n"
+        );
+    }
+
+    #[test]
+    fn autostart_wire_controls_use_the_service_and_preserve_state() {
+        let service =
+            crate::application::ApplicationService::new(TestWindow, ToggleAutostart::default());
+        assert_eq!(
+            dispatch_bytes(&service, b"autostart status\n"),
+            b"OK\nautostart: off\n"
+        );
+        assert_eq!(
+            dispatch_bytes(&service, b"autostart on\n"),
+            b"OK\nautostart: on\n"
+        );
+        assert_eq!(
+            dispatch_bytes(&service, b"autostart status\n"),
+            b"OK\nautostart: on\n"
+        );
+        assert_eq!(
+            dispatch_bytes(&service, b"autostart off\n"),
+            b"OK\nautostart: off\n"
+        );
+        assert_eq!(service.state(), RunState::Active);
+        assert!(!service.shutdown().requested());
+    }
+
+    #[derive(Default)]
+    struct ToggleAutostart {
+        enabled: std::sync::atomic::AtomicBool,
+    }
+
+    impl crate::effects::autostart::Autostart for ToggleAutostart {
+        fn status(&self) -> Result<bool, crate::effects::autostart::AutostartError> {
+            Ok(self.enabled.load(Ordering::SeqCst))
+        }
+        fn enable(&self) -> Result<(), crate::effects::autostart::AutostartError> {
+            self.enabled.store(true, Ordering::SeqCst);
+            Ok(())
+        }
+        fn disable(&self) -> Result<(), crate::effects::autostart::AutostartError> {
+            self.enabled.store(false, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn malformed_utf8_and_overlong_frames_are_rejected_without_state_change() {
+        let service = crate::application::ApplicationService::new(TestWindow, TestAutostart);
+        assert_eq!(dispatch_bytes(&service, b"pause\n"), b"OK\n");
+
+        for malformed in [
+            b"\xFF\n".as_slice(),
+            b"status\n\xFF".as_slice(),
+            vec![b'x'; MAX_REQUEST_BYTES + 1].as_slice(),
+        ] {
+            assert_eq!(dispatch_bytes(&service, malformed), b"ERR\n");
+            assert_eq!(service.state(), RunState::Paused);
+            assert!(!service.shutdown().requested());
+        }
         assert_eq!(
             dispatch_bytes(&service, b"status\n"),
             b"OK\nrunning (paused)\ntrigger: Ctrl+Alt+C\nautostart: off\n"

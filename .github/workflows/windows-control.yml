@@ -1,0 +1,28 @@
+name: Windows control
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  control-tests:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.85.0
+        with:
+          components: rustfmt, clippy
+      - name: Format
+        run: cargo fmt --all -- --check
+      - name: Clippy
+        run: cargo clippy --all-targets --locked -- -D warnings
+      - name: Windows control process tests
+        run: cargo test --test windows_cli --locked -- --test-threads=1
+      - name: Windows native client
+        run: cargo check --all-targets --locked
+      - name: Windows unit tests
+        run: cargo test --lib --locked

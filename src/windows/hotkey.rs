@@ -154,6 +154,10 @@ struct MessageWindowControlState {
 #[cfg(target_os = "windows")]
 impl MessageWindow {
     pub fn create() -> Result<Self, HotkeyStartupError> {
+        Self::create_with_suffix("prod")
+    }
+
+    pub fn create_with_suffix(suffix: &str) -> Result<Self, HotkeyStartupError> {
         use std::ptr;
 
         use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -180,7 +184,7 @@ impl MessageWindow {
             }
         }
 
-        let class_name = "wcenter-message-window\0"
+        let class_name = format!("wcenter-message-window-{suffix}\0")
             .encode_utf16()
             .collect::<Vec<_>>();
         // SAFETY: null requests the current executable's module handle.
@@ -434,6 +438,41 @@ impl MessageWindowHandle {
         if posted == 0 {
             return Err(HotkeyStartupError::Other(format!(
                 "failed to stop the Windows message loop: {}",
+                std::io::Error::last_os_error()
+            )));
+        }
+        Ok(())
+    }
+
+    pub fn post_ipc_write_complete(&self) -> Result<(), HotkeyStartupError> {
+        use crate::windows::runtime::{CONTROL_MESSAGE, RuntimeEvent};
+        use windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW;
+
+        let event = Box::new(RuntimeEvent::IpcWriteComplete);
+        let raw = Box::into_raw(event);
+        let control = self
+            .control
+            .lock()
+            .map_err(|error| HotkeyStartupError::Other(error.to_string()))?;
+        if !control.alive {
+            drop(unsafe { Box::from_raw(raw) });
+            return Err(HotkeyStartupError::Other(
+                "the wcenter message window is no longer available".into(),
+            ));
+        }
+        // SAFETY: the message loop reclaims the one heap pointer from lParam.
+        let posted = unsafe {
+            PostMessageW(
+                control.hwnd as windows_sys::Win32::Foundation::HWND,
+                CONTROL_MESSAGE,
+                usize::MAX,
+                raw as isize,
+            )
+        };
+        if posted == 0 {
+            drop(unsafe { Box::from_raw(raw) });
+            return Err(HotkeyStartupError::Other(format!(
+                "failed to post IPC write completion: {}",
                 std::io::Error::last_os_error()
             )));
         }
