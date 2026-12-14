@@ -147,7 +147,8 @@ def write_acceptance_record(
     exe: Path,
     msi: Path,
     *,
-    release_sha: str = "a" * 40,
+    release_tag: str = "v0.1.0",
+    release_commit: str = "a" * 40,
     version: str = "0.1.0",
 ) -> None:
     module = importlib.util.spec_from_file_location(
@@ -161,13 +162,26 @@ def write_acceptance_record(
     checks = "\n".join(
         f"  - id: {check_id}\n"
         '    result: "[passed]"\n'
-        f"    evidence: evidence-{check_id}"
+        f"    evidence: https://evidence.invalid/{check_id}.md\n"
+        f"    command: wcenter-acceptance {check_id}\n"
+        "    output_summary: observed pass"
+        + (
+            "\n    geometry:\n"
+            "      original: {x: 10, y: 20, width: 800, height: 600}\n"
+            "      target: {x: 560, y: 240, width: 800, height: 600}\n"
+            "      display: DISPLAY1\n"
+            "      work_area: {x: 0, y: 0, width: 1920, height: 1080}\n"
+            "      scale_percent: 150"
+            if check_id == "geometry-two-pixel-and-state"
+            else ""
+        )
         for check_id in record_module.REQUIRED_CHECK_IDS
     )
     path.write_text(
         "status: passed\n"
+        f"release_tag: {release_tag}\n"
         "platform: Windows 11 x64\n"
-        f"release_sha: {release_sha}\n"
+        f"release_commit: {release_commit}\n"
         "tested_at: 2026-12-15T00:00:00Z\n"
         "tester: Tester\n"
         "windows:\n"
@@ -177,6 +191,7 @@ def write_acceptance_record(
         "  physical_hardware: documented laptop\n"
         "artifact:\n"
         f"  version: {version}\n"
+        "  manifest: windows-x64-SHA256SUMS\n"
         f"  exe_sha256: \"{hashlib.sha256(exe.read_bytes()).hexdigest()}\"\n"
         f"  msi_sha256: \"{hashlib.sha256(msi.read_bytes()).hexdigest()}\"\n"
         "displays:\n"
@@ -189,11 +204,27 @@ def write_acceptance_record(
         "linux_regression:\n"
         "  - id: linux-x11-acceptance\n"
         '    result: "[passed]"\n'
-        "    evidence: linux-x11-acceptance.log\n"
+        "    evidence: https://evidence.invalid/linux-x11-acceptance.log\n"
+        "    command: cargo test --all-targets --locked\n"
+        "    output_summary: Linux X11 acceptance passed\n"
         f"    sha256: \"{'2' * 64}\"\n"
         "notes: []\n",
         encoding="utf-8",
     )
+
+
+def write_internal_dist(dist: Path) -> tuple[Path, Path, Path]:
+    exe, msi, sums = write_dist(dist)
+    module = load_module()
+    module.verify_artifacts(dist, "0.1.0", write_manifest=True)
+    return exe, msi, sums
+
+
+def tamper_internal_manifest(dist: Path) -> None:
+    manifest_path = dist / "windows-x64-build.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["artifacts"] = {}
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
 
 
 class ArtifactChecksTest(unittest.TestCase):
@@ -459,14 +490,15 @@ class ArtifactChecksTest(unittest.TestCase):
                 {exe.name, msi.name},
             )
 
-            exe, msi, sums = write_dist(dist)
+            exe, msi, sums = write_internal_dist(dist)
             write_acceptance_record(dist / "acceptance.md", exe, msi)
             module.verify_artifacts(
                 dist,
                 "0.1.0",
                 write_manifest=True,
                 acceptance_record=dist / "acceptance.md",
-                release_sha="a" * 40,
+                release_tag="v0.1.0",
+                release_commit="a" * 40,
             )
             accepted = json.loads(
                 (dist / "windows-x64-build.json").read_text(encoding="utf-8")
@@ -477,7 +509,7 @@ class ArtifactChecksTest(unittest.TestCase):
             self.assertTrue(accepted["release_artifact"])
             self.assertEqual(
                 accepted["physical_acceptance"],
-                "acceptance.md@" + "a" * 40,
+                "acceptance.md@v0.1.0@" + "a" * 40,
             )
 
             sums.write_text(
@@ -485,19 +517,20 @@ class ArtifactChecksTest(unittest.TestCase):
                 f"{hashlib.sha256(msi.read_bytes()).hexdigest()}  {msi.name}\n",
                 encoding="utf-8",
             )
-            with self.assertRaisesRegex(module.ArtifactError, "hash"):
+            with self.assertRaisesRegex(module.ArtifactError, "hash|manifest"):
                 module.verify_artifacts(
                     dist,
                     "0.1.0",
                     acceptance_record=dist / "acceptance.md",
-                    release_sha="a" * 40,
+                    release_tag="v0.1.0",
+                    release_commit="a" * 40,
                 )
 
     def test_supported_label_requires_exact_record_hashes(self) -> None:
         module = load_module()
         with tempfile.TemporaryDirectory() as directory:
             dist = Path(directory)
-            exe, msi, _sums = write_dist(dist)
+            exe, msi, _sums = write_internal_dist(dist)
             record = dist / "acceptance.md"
             write_acceptance_record(record, exe, msi)
             original = record.read_text(encoding="utf-8")
@@ -527,7 +560,8 @@ class ArtifactChecksTest(unittest.TestCase):
                             "0.1.0",
                             write_manifest=True,
                             acceptance_record=record,
-                            release_sha="a" * 40,
+                            release_tag="v0.1.0",
+                            release_commit="a" * 40,
                         )
             record.write_text(original, encoding="utf-8")
             module.verify_artifacts(
@@ -535,14 +569,15 @@ class ArtifactChecksTest(unittest.TestCase):
                 "0.1.0",
                 write_manifest=True,
                 acceptance_record=record,
-                release_sha="a" * 40,
+                release_tag="v0.1.0",
+                release_commit="a" * 40,
             )
 
     def test_manual_acceptance_label_is_rejected(self) -> None:
         module = load_module()
         with tempfile.TemporaryDirectory() as directory:
             dist = Path(directory)
-            write_dist(dist)
+            write_internal_dist(dist)
             with self.assertRaisesRegex(module.ArtifactError, "validated acceptance"):
                 module.verify_artifacts(
                     dist,
@@ -555,7 +590,7 @@ class ArtifactChecksTest(unittest.TestCase):
         module = load_module()
         with tempfile.TemporaryDirectory() as directory:
             dist = Path(directory)
-            write_dist(dist)
+            write_internal_dist(dist)
             record = dist / "acceptance.md"
             record.write_text("status: passed\n", encoding="utf-8")
             with self.assertRaisesRegex(module.ArtifactError, "record"):
@@ -564,23 +599,42 @@ class ArtifactChecksTest(unittest.TestCase):
                     "0.1.0",
                     write_manifest=True,
                     acceptance_record=record,
-                    release_sha="a" * 40,
+                    release_tag="v0.1.0",
+                    release_commit="a" * 40,
                 )
 
-    def test_record_from_another_release_sha_is_rejected(self) -> None:
+    def test_record_from_another_release_tag_is_rejected(self) -> None:
         module = load_module()
         with tempfile.TemporaryDirectory() as directory:
             dist = Path(directory)
-            exe, msi, _sums = write_dist(dist)
+            exe, msi, _sums = write_internal_dist(dist)
             record = dist / "acceptance.md"
-            write_acceptance_record(record, exe, msi, release_sha="b" * 40)
-            with self.assertRaisesRegex(module.ArtifactError, "release_sha"):
+            write_acceptance_record(record, exe, msi, release_tag="v0.2.0")
+            with self.assertRaisesRegex(module.ArtifactError, "release_tag"):
                 module.verify_artifacts(
                     dist,
                     "0.1.0",
                     write_manifest=True,
                     acceptance_record=record,
-                    release_sha="a" * 40,
+                    release_tag="v0.1.0",
+                    release_commit="a" * 40,
+                )
+
+    def test_record_from_another_release_commit_is_rejected(self) -> None:
+        module = load_module()
+        with tempfile.TemporaryDirectory() as directory:
+            dist = Path(directory)
+            exe, msi, _sums = write_internal_dist(dist)
+            record = dist / "acceptance.md"
+            write_acceptance_record(record, exe, msi, release_commit="b" * 40)
+            with self.assertRaisesRegex(module.ArtifactError, "release_commit"):
+                module.verify_artifacts(
+                    dist,
+                    "0.1.0",
+                    write_manifest=True,
+                    acceptance_record=record,
+                    release_tag="v0.1.0",
+                    release_commit="a" * 40,
                 )
 
     def test_msi_with_missing_win_stream_is_rejected(self) -> None:
@@ -599,17 +653,366 @@ class ArtifactChecksTest(unittest.TestCase):
             with self.assertRaisesRegex(module.ArtifactError, "Win|database"):
                 module.inspect_msi(path)
 
-    def test_acceptance_record_requires_release_sha(self) -> None:
+    def test_acceptance_record_requires_release_tag_and_commit(self) -> None:
         module = load_module()
         with tempfile.TemporaryDirectory() as directory:
             dist = Path(directory)
-            write_dist(dist)
-            with self.assertRaisesRegex(module.ArtifactError, "release SHA"):
+            write_internal_dist(dist)
+            with self.assertRaisesRegex(module.ArtifactError, "release tag and commit"):
                 module.verify_artifacts(
                     dist,
                     "0.1.0",
                     write_manifest=True,
                     acceptance_record=dist / "acceptance.md",
+                )
+
+    def test_promotion_accepts_record_commit_after_tag_commit(self) -> None:
+        module = load_module()
+        with tempfile.TemporaryDirectory() as directory:
+            dist = Path(directory)
+            exe, msi, _sums = write_internal_dist(dist)
+            record = dist / "acceptance.md"
+            tag_commit = "a" * 40
+            record_commit = "b" * 40
+            write_acceptance_record(record, exe, msi, release_commit=tag_commit)
+            module.verify_artifacts(
+                dist,
+                "0.1.0",
+                write_manifest=True,
+                acceptance_record=record,
+                release_tag="v0.1.0",
+                release_commit=tag_commit,
+            )
+            manifest = json.loads(
+                (dist / "windows-x64-build.json").read_text(encoding="utf-8")
+            )
+            self.assertIn(tag_commit, manifest["physical_acceptance"])
+            self.assertNotIn(record_commit, manifest["physical_acceptance"])
+            self.assertEqual(manifest["label"], "Windows 11 x64 (Supported)")
+            self.assertTrue(manifest["release_artifact"])
+
+    def test_promotion_rejects_mismatched_internal_manifest(self) -> None:
+        module = load_module()
+        with tempfile.TemporaryDirectory() as directory:
+            dist = Path(directory)
+            exe, msi, _sums = write_internal_dist(dist)
+            record = dist / "acceptance.md"
+            write_acceptance_record(record, exe, msi)
+            tamper_internal_manifest(dist)
+            with self.assertRaisesRegex(
+                module.ArtifactError, "manifest|stale|mislabeled"
+            ):
+                module.verify_artifacts(
+                    dist,
+                    "0.1.0",
+                    write_manifest=False,
+                    acceptance_record=record,
+                    release_tag="v0.1.0",
+                    release_commit="a" * 40,
+                )
+
+    def test_promotion_rejects_presupported_internal_manifest(self) -> None:
+        module = load_module()
+        with tempfile.TemporaryDirectory() as directory:
+            dist = Path(directory)
+            exe, msi, _sums = write_internal_dist(dist)
+            record = dist / "acceptance.md"
+            write_acceptance_record(record, exe, msi)
+            manifest_path = dist / "windows-x64-build.json"
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            manifest["label"] = "Windows 11 x64 (Supported)"
+            manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+            with self.assertRaisesRegex(module.ArtifactError, "internal Windows"):
+                module.verify_artifacts(
+                    dist,
+                    "0.1.0",
+                    write_manifest=True,
+                    acceptance_record=record,
+                    release_tag="v0.1.0",
+                    release_commit="a" * 40,
+                )
+
+    def test_promotion_requires_tag_commit_match_in_manifest(self) -> None:
+        module = load_module()
+        with tempfile.TemporaryDirectory() as directory:
+            dist = Path(directory)
+            exe, msi, _sums = write_internal_dist(dist)
+            record = dist / "acceptance.md"
+            write_acceptance_record(record, exe, msi)
+            manifest_path = dist / "windows-x64-build.json"
+            original = manifest_path.read_text(encoding="utf-8")
+            for field, value in (
+                ("physical_acceptance", "acceptance.md@v0.1.0@" + "b" * 40),
+                ("artifacts", {}),
+            ):
+                with self.subTest(field=field):
+                    manifest = json.loads(original)
+                    manifest[field] = value
+                    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+                    with self.assertRaisesRegex(module.ArtifactError, "manifest"):
+                        module.verify_artifacts(
+                            dist,
+                            "0.1.0",
+                            acceptance_record=record,
+                            release_tag="v0.1.0",
+                            release_commit="a" * 40,
+                        )
+
+    def test_internal_build_requires_internal_display_name(self) -> None:
+        module = load_module()
+        with tempfile.TemporaryDirectory() as directory:
+            dist = Path(directory)
+            write_internal_dist(dist)
+            manifest_path = dist / "windows-x64-build.json"
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            manifest["label"] = "Windows build"
+            manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+            with self.assertRaisesRegex(module.ArtifactError, "manifest"):
+                module.verify_artifacts(
+                    dist,
+                    "0.1.0",
+                    write_manifest=False,
+                )
+
+    def test_internal_manifest_version_must_match(self) -> None:
+        module = load_module()
+        with tempfile.TemporaryDirectory() as directory:
+            dist = Path(directory)
+            write_internal_dist(dist)
+            manifest_path = dist / "windows-x64-build.json"
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            manifest["version"] = "9.9.9"
+            manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+            with self.assertRaisesRegex(module.ArtifactError, "version is stale"):
+                module.verify_artifacts(
+                    dist,
+                    "0.1.0",
+                    write_manifest=False,
+                )
+
+    def test_internal_manifest_wix_version_must_match(self) -> None:
+        module = load_module()
+        with tempfile.TemporaryDirectory() as directory:
+            dist = Path(directory)
+            write_internal_dist(dist)
+            manifest_path = dist / "windows-x64-build.json"
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            manifest["wix_version"] = "4.0.0"
+            manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+            with self.assertRaisesRegex(module.ArtifactError, "stale|mislabeled"):
+                module.verify_artifacts(
+                    dist,
+                    "0.1.0",
+                    write_manifest=False,
+                )
+
+    def test_internal_manifest_must_name_verification_file(self) -> None:
+        module = load_module()
+        with tempfile.TemporaryDirectory() as directory:
+            dist = Path(directory)
+            write_internal_dist(dist)
+            manifest_path = dist / "windows-x64-build.json"
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            manifest["verification_manifest"] = "SHA256SUMS"
+            manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+            with self.assertRaisesRegex(module.ArtifactError, "stale|mislabeled"):
+                module.verify_artifacts(
+                    dist,
+                    "0.1.0",
+                    write_manifest=False,
+                )
+
+    def test_promotion_requires_checksum_manifest_file(self) -> None:
+        module = load_module()
+        with tempfile.TemporaryDirectory() as directory:
+            dist = Path(directory)
+            exe, msi, sums = write_internal_dist(dist)
+            sums.unlink()
+            record = dist / "acceptance.md"
+            write_acceptance_record(record, exe, msi)
+            with self.assertRaisesRegex(
+                module.ArtifactError, "checksum manifest|SHA256SUMS"
+            ):
+                module.verify_artifacts(
+                    dist,
+                    "0.1.0",
+                    acceptance_record=record,
+                    release_tag="v0.1.0",
+                    release_commit="a" * 40,
+                )
+
+    def test_internal_rebuild_cannot_downgrade_supported_manifest(self) -> None:
+        module = load_module()
+        with tempfile.TemporaryDirectory() as directory:
+            dist = Path(directory)
+            exe, msi, _sums = write_internal_dist(dist)
+            record = dist / "acceptance.md"
+            write_acceptance_record(record, exe, msi)
+            module.verify_artifacts(
+                dist,
+                "0.1.0",
+                write_manifest=True,
+                acceptance_record=record,
+                release_tag="v0.1.0",
+                release_commit="a" * 40,
+            )
+            write_dist(dist)
+            exe.write_bytes(pe_bytes(2) + b"new-build")
+            sums = dist / "windows-x64-SHA256SUMS"
+            sums.write_text(
+                f"{hashlib.sha256(exe.read_bytes()).hexdigest()}  {exe.name}\n"
+                f"{hashlib.sha256((dist / 'wcenter-0.1.0-windows-x64.msi').read_bytes()).hexdigest()}  wcenter-0.1.0-windows-x64.msi\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(module.ArtifactError, "Supported artifacts"):
+                module.verify_artifacts(dist, "0.1.0", write_manifest=True)
+
+    def test_internal_rebuild_over_other_hashes_requires_internal_manifest(self) -> None:
+        module = load_module()
+        with tempfile.TemporaryDirectory() as directory:
+            dist = Path(directory)
+            exe, msi, _sums = write_internal_dist(dist)
+            record = dist / "acceptance.md"
+            write_acceptance_record(record, exe, msi)
+            module.verify_artifacts(
+                dist,
+                "0.1.0",
+                write_manifest=True,
+                acceptance_record=record,
+                release_tag="v0.1.0",
+                release_commit="a" * 40,
+            )
+            manifest_path = dist / "windows-x64-build.json"
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            manifest["supported"] = False
+            manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+            write_dist(dist)
+            exe.write_bytes(pe_bytes(2) + b"new-build")
+            sums = dist / "windows-x64-SHA256SUMS"
+            sums.write_text(
+                f"{hashlib.sha256(exe.read_bytes()).hexdigest()}  {exe.name}\n"
+                f"{hashlib.sha256((dist / 'wcenter-0.1.0-windows-x64.msi').read_bytes()).hexdigest()}  wcenter-0.1.0-windows-x64.msi\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(module.ArtifactError, "artifact hashes|manifest"):
+                module.verify_artifacts(dist, "0.1.0", write_manifest=True)
+
+    def test_internal_rebuild_with_internal_manifest_can_update(self) -> None:
+        module = load_module()
+        with tempfile.TemporaryDirectory() as directory:
+            dist = Path(directory)
+            write_internal_dist(dist)
+            exe = dist / "wcenter-0.1.0-windows-x64.exe"
+            exe.write_bytes(pe_bytes(2) + b"rebuilt")
+            write_dist(dist)
+            module.verify_artifacts(dist, "0.1.0", write_manifest=True)
+
+    def test_internal_rebuild_cannot_reset_equivalent_promoted_manifest(self) -> None:
+        module = load_module()
+        with tempfile.TemporaryDirectory() as directory:
+            dist = Path(directory)
+            exe, msi, _sums = write_internal_dist(dist)
+            record = dist / "acceptance.md"
+            write_acceptance_record(record, exe, msi)
+            module.verify_artifacts(
+                dist,
+                "0.1.0",
+                write_manifest=True,
+                acceptance_record=record,
+                release_tag="v0.1.0",
+                release_commit="a" * 40,
+            )
+            with self.assertRaisesRegex(module.ArtifactError, "Supported artifacts"):
+                module.verify_artifacts(dist, "0.1.0", write_manifest=True)
+
+    def test_promotion_can_repeat_for_same_tag_and_record(self) -> None:
+        module = load_module()
+        with tempfile.TemporaryDirectory() as directory:
+            dist = Path(directory)
+            exe, msi, _sums = write_internal_dist(dist)
+            record = dist / "acceptance.md"
+            write_acceptance_record(record, exe, msi)
+            for _ in range(2):
+                module.verify_artifacts(
+                    dist,
+                    "0.1.0",
+                    write_manifest=False,
+                    acceptance_record=record,
+                    release_tag="v0.1.0",
+                    release_commit="a" * 40,
+                )
+
+    def test_promotion_does_not_require_internal_manifest_report_flag(self) -> None:
+        module = load_module()
+        with tempfile.TemporaryDirectory() as directory:
+            dist = Path(directory)
+            exe, msi, _sums = write_internal_dist(dist)
+            record = dist / "acceptance.md"
+            write_acceptance_record(record, exe, msi)
+            module.verify_artifacts(
+                dist,
+                "0.1.0",
+                write_manifest=True,
+                acceptance_record=record,
+                release_tag="v0.1.0",
+                release_commit="a" * 40,
+            )
+
+    def test_promotion_manifest_contains_exact_hashes_and_no_record_sha(self) -> None:
+        module = load_module()
+        with tempfile.TemporaryDirectory() as directory:
+            dist = Path(directory)
+            exe, msi, _sums = write_internal_dist(dist)
+            record = dist / "acceptance.md"
+            write_acceptance_record(record, exe, msi)
+            module.verify_artifacts(
+                dist,
+                "0.1.0",
+                write_manifest=True,
+                acceptance_record=record,
+                release_tag="v0.1.0",
+                release_commit="a" * 40,
+            )
+            manifest = json.loads(
+                (dist / "windows-x64-build.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(
+                manifest["artifacts"][exe.name]["sha256"],
+                hashlib.sha256(exe.read_bytes()).hexdigest(),
+            )
+            self.assertNotIn("record_sha", manifest)
+
+    def test_internal_manifest_accepts_current_artifacts(self) -> None:
+        module = load_module()
+        with tempfile.TemporaryDirectory() as directory:
+            dist = Path(directory)
+            exe, msi, _sums = write_internal_dist(dist)
+            record = dist / "acceptance.md"
+            write_acceptance_record(record, exe, msi)
+            module.verify_artifacts(
+                dist,
+                "0.1.0",
+                write_manifest=False,
+                acceptance_record=record,
+                release_tag="v0.1.0",
+                release_commit="a" * 40,
+            )
+
+    def test_internal_manifest_cannot_be_relabelled_without_record(self) -> None:
+        module = load_module()
+        with tempfile.TemporaryDirectory() as directory:
+            dist = Path(directory)
+            write_internal_dist(dist)
+            manifest_path = dist / "windows-x64-build.json"
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            manifest["label"] = "Windows 11 x64 (Supported)"
+            manifest["supported"] = True
+            manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+            with self.assertRaisesRegex(module.ArtifactError, "manifest"):
+                module.verify_artifacts(
+                    dist,
+                    "0.1.0",
+                    write_manifest=False,
                 )
 
     def test_msi_must_be_a_compound_file_with_windows_installer_database(self) -> None:

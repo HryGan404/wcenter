@@ -82,6 +82,16 @@ PLACEHOLDER = re.compile(
     r"(?i)\b(?:todo|tbd|placeholder|not[ -]?performed|"
     r"not[ -]?verified|pending|incomplete|failed)\b"
 )
+REQUIRED_CHECK_ARTIFACTS = {
+    "application-classic-win32",
+    "application-explorer",
+    "application-modern-uwp-winui",
+    "application-terminal",
+    "application-browser",
+    "application-electron",
+    "geometry-two-pixel-and-state",
+    "unsigned-smartscreen",
+}
 
 
 def value(document: dict, dotted: str) -> object:
@@ -105,10 +115,12 @@ def require_text(document: dict, dotted: str) -> str:
 def validate_record(
     path: Path,
     *,
-    release_sha: str,
+    release_tag: str,
+    release_commit: str,
     version: str,
     exe_sha256: str,
     msi_sha256: str,
+    evidence_root: Path | None = None,
 ) -> None:
     if path.stat().st_size > MAX_RECORD_BYTES:
         raise RecordError("acceptance record is too large")
@@ -131,13 +143,23 @@ def validate_record(
     if re.search(r"(?m)^\s*[^#\n]+:[ \t]+(?:null|~)[ \t]*$", text):
         raise RecordError("acceptance record contains an empty null field")
     expected = {
-        "release_sha": release_sha,
+        "release_tag": release_tag,
+        "release_commit": release_commit,
         "artifact.version": version,
+        "artifact.manifest": "windows-x64-SHA256SUMS",
         "artifact.exe_sha256": exe_sha256.lower(),
         "artifact.msi_sha256": msi_sha256.lower(),
     }
-    if not re.fullmatch(r"[0-9a-f]{40}", release_sha):
-        raise RecordError("acceptance record release_sha must be a full lowercase SHA")
+    if not re.fullmatch(
+        r"v(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)"
+        r"(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?",
+        release_tag,
+    ):
+        raise RecordError("acceptance record release_tag must be v<semver>")
+    if not re.fullmatch(r"[0-9a-f]{40}", release_commit):
+        raise RecordError(
+            "acceptance record release_commit must be a full lowercase SHA"
+        )
     for dotted, expected_value in expected.items():
         actual = require_text(document, dotted)
         if dotted in {"artifact.exe_sha256", "artifact.msi_sha256"}:
@@ -201,13 +223,88 @@ def validate_record(
     for check_id, check in observed.items():
         if check.get("result") != "[passed]":
             raise RecordError(f"acceptance record check {check_id} is not explicitly [passed]")
-        evidence = check.get("evidence")
-        if not isinstance(evidence, str) or not evidence.strip():
-            raise RecordError(f"acceptance record check {check_id} has no evidence")
-        if PLACEHOLDER.search(evidence):
-            raise RecordError(
-                f"acceptance record check {check_id} has placeholder evidence"
-            )
+        validate_evidence(
+            check,
+            f"acceptance record check {check_id}",
+            evidence_root,
+        )
+        if check_id in REQUIRED_CHECK_ARTIFACTS:
+            reference = check.get("evidence")
+            if not isinstance(reference, str) or not re.match(r"https?://", reference):
+                raise RecordError(
+                    f"acceptance record check {check_id} requires an artifact URI"
+                )
+        if check_id == "geometry-two-pixel-and-state":
+            geometry = check.get("geometry")
+            if not isinstance(geometry, dict):
+                raise RecordError(
+                    "acceptance record geometry check has no geometry observations"
+                )
+            for field in ("original", "target", "work_area"):
+                rectangle = geometry.get(field)
+                if not isinstance(rectangle, dict):
+                    raise RecordError(
+                        f"acceptance record geometry.{field} is missing"
+                    )
+                for component in ("x", "y", "width", "height"):
+                    if component not in rectangle:
+                        raise RecordError(
+                            f"acceptance record geometry.{field}.{component} is missing"
+                        )
+                    try:
+                        int(rectangle[component])
+                    except (TypeError, ValueError) as error:
+                        raise RecordError(
+                            f"acceptance record geometry.{field}.{component} is not numeric"
+                        ) from error
+                if int(rectangle["width"]) <= 0 or int(rectangle["height"]) <= 0:
+                    raise RecordError(
+                        f"acceptance record geometry.{field} size must be positive"
+                    )
+            for field in ("display", "scale_percent"):
+                if not isinstance(geometry.get(field), str) or not geometry[field].strip():
+                    raise RecordError(
+                        f"acceptance record geometry.{field} is missing"
+                    )
+            if not re.fullmatch(r"[0-9]+", geometry["scale_percent"]):
+                raise RecordError(
+                    "acceptance record geometry.scale_percent must be numeric"
+                )
+            if int(geometry["scale_percent"]) <= 0:
+                raise RecordError(
+                    "acceptance record geometry.scale_percent must be positive"
+                )
+            if len(geometry["display"]) > 128:
+                raise RecordError("acceptance record geometry.display is too long")
+            if any(character in geometry["display"] for character in "\r\n"):
+                raise RecordError("acceptance record geometry.display has newlines")
+            target = geometry["target"]
+            work_area = geometry["work_area"]
+            target_center_x = 2 * int(target["x"]) + int(target["width"])
+            work_area_center_x = 2 * int(work_area["x"]) + int(work_area["width"])
+            target_center_y = 2 * int(target["y"]) + int(target["height"])
+            work_area_center_y = 2 * int(work_area["y"]) + int(work_area["height"])
+            if (
+                abs(target_center_x - work_area_center_x) > 4
+                or abs(target_center_y - work_area_center_y) > 4
+            ):
+                raise RecordError(
+                    "acceptance record geometry outer frame is not within 2 px"
+                )
+            if (
+                int(geometry["original"]["width"]) != int(target["width"])
+                or int(geometry["original"]["height"]) != int(target["height"])
+            ):
+                raise RecordError(
+                    "acceptance record geometry target resized the window"
+                )
+            if (
+                int(geometry["original"]["width"]) <= 0
+                or int(geometry["original"]["height"]) <= 0
+            ):
+                raise RecordError(
+                    "acceptance record geometry original size must be positive"
+                )
 
     linux = value(document, "linux_regression")
     if not isinstance(linux, list) or not linux:
@@ -223,20 +320,48 @@ def validate_record(
                 "acceptance record Linux regression must use "
                 f"{LINUX_REGRESSION_ID}"
             )
-        evidence = check.get("evidence")
-        if not isinstance(evidence, str) or not evidence.strip():
-            raise RecordError("acceptance record Linux regression has no evidence")
-        if PLACEHOLDER.search(evidence):
-            raise RecordError("acceptance record Linux regression has placeholder evidence")
+        validate_evidence(
+            check,
+            "acceptance record Linux regression",
+            evidence_root,
+        )
         digest = check.get("sha256")
         if not isinstance(digest, str) or not HASH.fullmatch(digest):
             raise RecordError("acceptance record Linux regression has no valid hash")
 
 
+def validate_evidence(
+    check: dict,
+    label: str,
+    evidence_root: Path | None,
+) -> None:
+    reference = check.get("evidence")
+    if not isinstance(reference, str) or not reference.strip():
+        raise RecordError(f"{label} has no evidence reference")
+    if PLACEHOLDER.search(reference):
+        raise RecordError(f"{label} has placeholder evidence")
+    if re.match(r"https?://", reference):
+        pass
+    elif evidence_root is not None:
+        path = (evidence_root / reference).resolve()
+        root = evidence_root.resolve()
+        if root not in path.parents or not path.is_file():
+            raise RecordError(f"{label} evidence reference does not exist")
+    else:
+        raise RecordError(f"{label} has an unresolvable evidence reference")
+    command = check.get("command")
+    if not isinstance(command, str) or not command.strip():
+        raise RecordError(f"{label} has no evidence command")
+    summary = check.get("output_summary")
+    if not isinstance(summary, str) or not summary.strip():
+        raise RecordError(f"{label} has no output_summary")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("path", type=Path)
-    parser.add_argument("--release-sha", required=True)
+    parser.add_argument("--release-tag", required=True)
+    parser.add_argument("--release-commit", required=True)
     parser.add_argument("--version", required=True)
     parser.add_argument("--exe-sha256", required=True)
     parser.add_argument("--msi-sha256", required=True)
@@ -244,7 +369,8 @@ def main() -> None:
     try:
         validate_record(
             arguments.path,
-            release_sha=arguments.release_sha,
+            release_tag=arguments.release_tag,
+            release_commit=arguments.release_commit,
             version=arguments.version,
             exe_sha256=arguments.exe_sha256,
             msi_sha256=arguments.msi_sha256,

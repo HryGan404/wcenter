@@ -305,27 +305,64 @@ def main() -> None:
             fail(f"Windows CI step {step} must declare shell: bash")
     release_workflow = (repo / ".github/workflows/release.yml").read_text(encoding="utf-8")
     for expected in (
-        "windows_11_physical_acceptance_passed",
-        "windows_11_acceptance_record",
-        "python3 ./scripts/windows-release.py gate --github-output",
-        "GITHUB_SHA: ${{ github.sha }}",
-        "GITHUB_REF_TYPE: ${{ github.ref_type }}",
-        "WCENTER_TAG_TARGET: ${{ steps.release-tag-target.outputs.commit }}",
-        "\"$WCENTER_TAG_TARGET\" != \"$GITHUB_SHA\"",
-        "record_at_release=$(git rev-parse \"${exact_sha}:$record_path\"",
-        "needs.build.outputs.windows_acceptance_passed == 'true'",
         "blocked-notes dist/release-notes.md",
-        "--acceptance-record",
-        "--release-sha",
+        "--preserve-promoted",
+        "gh release create",
+        "wcenter_*_amd64.deb",
+        "gh release upload",
+        "--clobber",
     ):
         if expected not in release_workflow:
             fail(f"Release workflow is missing Windows gate fragment: {expected}")
-    if "refs/tags/${tag}^{commit}" not in release_workflow:
-        fail("Release workflow must dereference the annotated release tag")
-    if '"$commit" != "${{ github.sha }}"' not in release_workflow:
-        fail("Release workflow must compare the dereferenced tag target to github.sha")
-    if '"$RELEASE_REF_TYPE" != "tag"' not in release_workflow:
-        fail("Release workflow must reject branch dispatch refs")
+    if "tags: [\"v*\"]" not in release_workflow:
+        fail("Release workflow must run from a version tag")
+    if (
+        "windows-dist/wcenter-*-windows-x64.exe" in release_workflow
+        or "wcenter-windows-release" in release_workflow
+        or "windows_acceptance_passed" in release_workflow
+    ):
+        fail("Tag release must not publish Windows artifacts")
+    publish_job = release_workflow[release_workflow.index("  publish:") :]
+    if "    needs: build\n" not in publish_job:
+        fail("Linux Release publishing must not depend on the Windows build")
+    if "    needs: [build, windows-build]" in publish_job:
+        fail("Linux Release publishing must not depend on the Windows build")
+    if release_workflow.count("    continue-on-error: true\n") != 2:
+        fail("Template jobs must not cancel each other through matrix fail-fast")
+    promotion = (repo / ".github/workflows/windows-promotion.yml").read_text(
+        encoding="utf-8"
+    )
+    for expected in (
+        "workflow_dispatch:",
+        "tag_name:",
+        "acceptance_record:",
+        "refs/tags/${TAG_NAME}^{commit}",
+        "gh run download",
+        "gh run view",
+        "Internal Windows artifact run:",
+        "windows-build-internal",
+        "--release-tag",
+        "--release-commit",
+        "--evidence-root",
+        '--commit "$TAG_COMMIT"',
+        "tee /tmp/windows-release-run.json",
+        "headBranch",
+        ".headBranch == $tag",
+        "gh release upload",
+        "--clobber",
+        "gh release download",
+        "sha256sum -c windows-x64-SHA256SUMS",
+        "promote-section",
+        "validate-record",
+        "verify-artifact-manifest",
+        "gh release edit",
+        "origin/main",
+        'merge-base --is-ancestor "$TAG_COMMIT" "$RECORD_COMMIT"',
+    ):
+        if expected not in promotion:
+            fail(f"Windows promotion workflow is missing {expected}")
+    if "expected exactly one" in promotion:
+        fail("Windows promotion must select one current successful tag run")
     if "runs-on: windows-latest" not in release_workflow:
         fail("Release workflow must run the Windows build on windows-latest")
     if "scripts/install-wix.ps1" not in release_workflow:

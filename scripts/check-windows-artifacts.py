@@ -270,10 +270,12 @@ def read_checksums(path: Path) -> dict[str, str]:
 def validate_acceptance(
     path: Path,
     *,
-    release_sha: str,
+    release_tag: str,
+    release_commit: str,
     version: str,
     exe_sha256: str,
     msi_sha256: str,
+    evidence_root: Path | None = None,
 ) -> None:
     module_spec = importlib.util.spec_from_file_location(
         "wcenter_acceptance_record",
@@ -287,10 +289,12 @@ def validate_acceptance(
     try:
         module.validate_record(
             path,
-            release_sha=release_sha,
+            release_tag=release_tag,
+            release_commit=release_commit,
             version=version,
             exe_sha256=exe_sha256,
             msi_sha256=msi_sha256,
+            evidence_root=evidence_root,
         )
     except module.RecordError as error:
         raise ArtifactError(f"physical acceptance record is invalid: {error}") from error
@@ -384,7 +388,9 @@ def verify_artifacts(
     write_manifest: bool = False,
     physical_acceptance_record: str | None = None,
     acceptance_record: Path | None = None,
-    release_sha: str | None = None,
+    release_tag: str | None = None,
+    release_commit: str | None = None,
+    evidence_root: Path | None = None,
     acceptance_validator: Callable[..., None] | None = None,
 ) -> None:
     exe_name = f"wcenter-{version}-windows-x64.exe"
@@ -397,6 +403,22 @@ def verify_artifacts(
     for required in (exe, msi, sums):
         if not required.is_file():
             raise ArtifactError(f"missing required artifact {required.name}")
+    build_manifest_path_required = dist / "windows-x64-build.json"
+    if acceptance_record is not None and not build_manifest_path_required.is_file():
+        raise ArtifactError("missing internal windows-x64-build.json")
+    if acceptance_record is not None:
+        internal_manifest = json.loads(
+            build_manifest_path_required.read_text(encoding="utf-8")
+        )
+        actual_internal = {
+            exe_name: sha256(exe),
+            msi_name: sha256(msi),
+        }
+        expected_internal = build_manifest(actual_internal, version, None)
+        if internal_manifest != expected_internal:
+            raise ArtifactError(
+                "promotion requires the unmodified internal Windows build manifest"
+            )
 
     inspect_pe(exe)
     inspect_msi(msi)
@@ -411,31 +433,48 @@ def verify_artifacts(
             raise ArtifactError(f"hash mismatch for {name}")
 
     if acceptance_record is not None:
-        if not release_sha:
-            raise ArtifactError("acceptance record requires the release SHA")
+        if not release_tag or not release_commit:
+            raise ArtifactError("acceptance record requires release tag and commit")
         if not acceptance_record.is_file():
             raise ArtifactError("acceptance record does not exist")
         validator = acceptance_validator or validate_acceptance
         try:
             validator(
                 acceptance_record,
-                release_sha=release_sha,
+                release_tag=release_tag,
+                release_commit=release_commit,
                 version=version,
                 exe_sha256=actual[exe_name],
                 msi_sha256=actual[msi_name],
+                evidence_root=evidence_root,
             )
         except Exception as error:
             raise ArtifactError(
                 f"physical acceptance record is invalid: {error}"
             ) from error
-        physical_acceptance_record = f"{acceptance_record.name}@{release_sha}"
+        physical_acceptance_record = (
+            f"{acceptance_record.name}@{release_tag}@{release_commit}"
+        )
     elif physical_acceptance_record is not None:
         raise ArtifactError(
             "Supported labeling requires a validated acceptance record, not a string"
         )
     accepted = physical_acceptance_record is not None
     manifest = build_manifest(actual, version, physical_acceptance_record)
+
     if write_manifest:
+        if acceptance_record is None and build_manifest_path.is_file():
+            existing = json.loads(build_manifest_path.read_text(encoding="utf-8"))
+            if existing.get("supported") is True:
+                raise ArtifactError(
+                    "an internal rebuild cannot replace Supported artifacts"
+                )
+            if existing.get("label") != "Windows build (internal)":
+                raise ArtifactError(
+                    "an internal rebuild requires an internal build manifest"
+                )
+        if not sums.is_file():
+            raise ArtifactError("missing Windows checksum manifest")
         build_manifest_path.write_text(
             json.dumps(manifest, indent=2, sort_keys=True) + "\n",
             encoding="utf-8",
@@ -444,6 +483,15 @@ def verify_artifacts(
         raise ArtifactError("missing windows-x64-build.json")
     else:
         existing = json.loads(build_manifest_path.read_text(encoding="utf-8"))
+        if existing.get("artifacts") != manifest["artifacts"]:
+            raise ArtifactError("Windows build manifest artifact hashes are stale")
+        existing_version = existing.get("version")
+        if existing_version != version:
+            raise ArtifactError("Windows build manifest version is stale")
+        if accepted and existing.get("label") == "Windows build (internal)":
+            # The promotion job maps the immutable internal artifact set to the
+            # accepted record, then rewrites the manifest in place.
+            existing = manifest
         if existing.get("supported") != accepted:
             raise ArtifactError(
                 "Windows build manifest does not match the physical acceptance gate"
@@ -459,17 +507,25 @@ def main() -> None:
     parser.add_argument("--write-manifest", action="store_true")
     parser.add_argument("--physical-acceptance-record")
     parser.add_argument("--acceptance-record", type=Path)
-    parser.add_argument("--release-sha")
+    parser.add_argument("--release-tag")
+    parser.add_argument("--release-commit")
+    parser.add_argument("--evidence-root", type=Path)
     parser.add_argument("--check-cli", action="store_true")
     arguments = parser.parse_args()
     if arguments.physical_acceptance_record is not None:
         raise ArtifactError(
-            "Supported labeling requires --acceptance-record with --release-sha"
+            "Supported labeling requires --acceptance-record with release tag/commit"
         )
-    if arguments.acceptance_record is not None and arguments.release_sha is None:
-        raise ArtifactError("--acceptance-record requires --release-sha")
-    if arguments.release_sha is not None and arguments.acceptance_record is None:
-        raise ArtifactError("--release-sha requires --acceptance-record")
+    if arguments.acceptance_record is not None and (
+        arguments.release_tag is None or arguments.release_commit is None
+    ):
+        raise ArtifactError(
+            "--acceptance-record requires --release-tag and --release-commit"
+        )
+    if (
+        arguments.release_tag is not None or arguments.release_commit is not None
+    ) and arguments.acceptance_record is None:
+        raise ArtifactError("release tag/commit requires --acceptance-record")
     dist = arguments.dist.resolve()
     verify_artifacts(
         dist,
@@ -477,7 +533,9 @@ def main() -> None:
         arguments.write_manifest,
         arguments.physical_acceptance_record,
         arguments.acceptance_record.resolve() if arguments.acceptance_record else None,
-        arguments.release_sha,
+        arguments.release_tag,
+        arguments.release_commit,
+        arguments.evidence_root.resolve() if arguments.evidence_root else None,
     )
     if arguments.check_cli:
         verify_cli(

@@ -1,8 +1,9 @@
 # Releasing wcenter
 
-No GitHub Release has been published yet. Once the release prerequisites below
-are configured, a `v<semver>` tag whose version exactly matches `Cargo.toml`
-publishes `wcenter_<version>_amd64.deb`, accompanied by `SHA256SUMS`.
+A `v<semver>` tag whose version exactly matches `Cargo.toml` publishes the
+Supported Linux release, `wcenter_<version>_amd64.deb`, accompanied by
+`SHA256SUMS`. Windows builds use a separate, later promotion path after physical
+acceptance; the tag-triggered Linux Release does not wait for that build.
 
 ## Compatibility
 
@@ -68,9 +69,10 @@ For each release:
 
 The release workflow rebuilds from the locked inputs on Ubuntu 22.04, runs the
 same checks, installs and executes the deb, creates `SHA256SUMS`, and only then
-creates the GitHub Release. It never overwrites an existing Release. If the tag,
-crate version, README download example, or changelog section disagree, the
-workflow fails before publishing.
+creates or updates the GitHub Release. Re-running a tag workflow replaces the
+Linux deb and checksum assets in place. If the tag, crate version, README
+download example, or changelog section disagree, the workflow fails before
+publishing.
 
 Users install the deb with:
 
@@ -81,6 +83,26 @@ wcenter --version
 
 The hosted `ubuntu-22.04` runner is deprecated by GitHub. It is currently usable
 but must be replaced before GitHub's 2027-04-17 retirement date.
+
+## Windows promotion
+
+The same tag workflow also creates an internal Windows build from
+`windows-build-internal`, but never attaches that build to the tag Release. The
+Linux Release job and publisher do not depend on the Windows job succeeding.
+
+After a human completes
+[the physical acceptance matrix](windows-11-physical-acceptance.md), commit the
+completed record to a later `main` commit and dispatch the `Windows promotion`
+workflow with the release tag and repository-relative record path. The workflow
+selects the latest successful tag-triggered Release run for the dereferenced tag
+commit, downloads its internal Windows artifact, checks the completed record,
+the checksum manifest, and internal build manifest, and only then uploads the
+exe, MSI, checksum manifest, and build manifest to the existing GitHub Release.
+
+This second phase is authorized through the protected `release` environment.
+Re-running it replaces the same Windows assets and rewrites the Windows section
+of the release notes idempotently. Do not run it merely because hosted Windows
+CI passed.
 
 ## AppImage
 

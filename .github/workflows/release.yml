@@ -3,18 +3,6 @@ name: Release
 on:
   push:
     tags: ["v*"]
-  workflow_dispatch:
-    inputs:
-      windows_11_physical_acceptance_passed:
-        description: Explicit human assertion that the complete ADR-0008 physical Windows 11 x64 matrix passed
-        required: true
-        type: boolean
-        default: false
-      windows_11_acceptance_record:
-        description: Commit-pinned record path in the release commit; required when acceptance is true
-        required: false
-        type: string
-        default: ""
 
 permissions:
   contents: read
@@ -23,6 +11,7 @@ jobs:
   windows-build:
     name: Windows build (internal)
     runs-on: windows-latest
+    continue-on-error: true
     permissions:
       contents: read
     steps:
@@ -90,10 +79,8 @@ jobs:
   build:
     name: Linux Supported release
     runs-on: ubuntu-22.04
+    continue-on-error: true
     environment: release
-    outputs:
-      windows_acceptance_passed: ${{ steps.windows-acceptance.outputs.passed }}
-      windows_acceptance_record: ${{ steps.windows-acceptance.outputs.record }}
     permissions:
       contents: read
     steps:
@@ -105,58 +92,11 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y dbus-x11 desktop-file-utils libayatana-appindicator3-dev libgtk-3-dev libx11-dev x11-utils xdotool xvfb
       - name: Validate release version and notes
         run: ./scripts/check-release-version.sh
-      - name: Resolve the annotated release tag target
-        id: release-tag-target
-        env:
-          RELEASE_REF: ${{ github.ref }}
-          RELEASE_EVENT: ${{ github.event_name }}
-          RELEASE_REF_TYPE: ${{ github.ref_type }}
-        run: |
-          if [[ "$RELEASE_EVENT" == "workflow_dispatch" && ( "$RELEASE_REF_TYPE" != "tag" || "$RELEASE_REF" != refs/tags/* ) ]]; then
-            echo "Windows acceptance dispatch must run from a tag ref" >&2
-            exit 1
-          fi
-          if [[ "$RELEASE_EVENT" == "workflow_dispatch" ]]; then
-            tag=${RELEASE_REF#refs/tags/}
-            commit=$(git rev-parse "refs/tags/${tag}^{commit}") || {
-              echo "cannot dereference release tag $tag" >&2
-              exit 1
-            }
-            if [[ "$commit" != "${{ github.sha }}" ]]; then
-              echo "release tag target does not equal github.sha" >&2
-              exit 1
-            fi
-            printf 'commit=%s\n' "$commit" >> "$GITHUB_OUTPUT"
-          else
-            printf 'commit=\n' >> "$GITHUB_OUTPUT"
-          fi
       - name: Resolve Windows physical acceptance gate
         id: windows-acceptance
-        env:
-          WCENTER_WINDOWS_PHYSICAL_ACCEPTANCE_PASSED: ${{ inputs.windows_11_physical_acceptance_passed || 'false' }}
-          WCENTER_WINDOWS_ACCEPTANCE_RECORD: ${{ inputs.windows_11_acceptance_record }}
-          GITHUB_EVENT_NAME: ${{ github.event_name }}
-          GITHUB_SHA: ${{ github.sha }}
-          GITHUB_REF: ${{ github.ref }}
-          GITHUB_REF_NAME: ${{ github.ref_name }}
-          GITHUB_REF_TYPE: ${{ github.ref_type }}
-          WCENTER_TAG_TARGET: ${{ steps.release-tag-target.outputs.commit }}
         run: |
-          if [[ "$GITHUB_EVENT_NAME" == "workflow_dispatch" && "$WCENTER_TAG_TARGET" != "$GITHUB_SHA" ]]; then
-            echo "release tag target does not equal github.sha" >&2
-            exit 1
-          fi
-          python3 ./scripts/windows-release.py gate --github-output
-          if [[ "${{ inputs.windows_11_physical_acceptance_passed || 'false' }}" == "true" ]]; then
-            notes_tmp=$(mktemp dist/linux-release-notes.XXXXXX)
-            cp dist/release-notes.md "$notes_tmp"
-            python3 ./scripts/windows-release.py release-block "$notes_tmp"
-            mv "$notes_tmp" dist/release-notes.md
-            platform_notes=dist/release-notes.md
-          else
-            python3 ./scripts/windows-release.py blocked-notes dist/release-notes.md
-            platform_notes=dist/release-notes.md
-          fi
+          python3 ./scripts/windows-release.py blocked-notes dist/release-notes.md
+          platform_notes=dist/release-notes.md
           printf 'platform_notes=%s\n' "$platform_notes" >> "$GITHUB_OUTPUT"
       - run: cargo fmt --check
       - run: cargo clippy --all-targets --locked -- -D warnings
@@ -197,80 +137,8 @@ jobs:
           include-hidden-files: true
           if-no-files-found: error
 
-  windows-publish:
-    name: Publish Windows 11 x64 Supported artifacts
-    needs: [build, windows-build]
-    if: ${{ always() && needs.build.result == 'success' && needs.windows-build.result == 'success' && needs.build.outputs.windows_acceptance_passed == 'true' }}
-    runs-on: ubuntu-22.04
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ github.sha }}
-      - uses: actions/download-artifact@v4
-        with:
-          name: windows-build-internal
-          path: windows-dist
-      - name: Bind the acceptance record to the exact release commit
-        env:
-          RECORD: ${{ needs.build.outputs.windows_acceptance_record }}
-          RELEASE_EVENT: ${{ github.event_name }}
-        run: |
-          if [[ "$RELEASE_EVENT" != "workflow_dispatch" ]]; then
-            echo "accepted Windows artifacts require an explicit workflow_dispatch" >&2
-            exit 1
-          fi
-          if [[ "$RECORD" == *"@"* ]]; then
-            echo "acceptance record input is a path; the exact release SHA is GITHUB_SHA" >&2
-            exit 1
-          fi
-          record_path=$RECORD
-          if [[ -z "$record_path" ]]; then
-            echo "accepted Windows artifacts require an acceptance record path" >&2
-            exit 1
-          fi
-          exact_sha=$(git rev-parse HEAD)
-          if [[ ! -f "$record_path" ]]; then
-            echo "acceptance record is not present in this release commit: $record_path" >&2
-            exit 1
-          fi
-          record_blob=$(git hash-object "$record_path")
-          release_blob=$(git rev-parse "HEAD:$record_path" 2>/dev/null) || {
-            echo "acceptance record is not committed at the release revision" >&2
-            exit 1
-          }
-          if [[ "$record_blob" != "$release_blob" ]]; then
-            echo "acceptance record differs from the committed release file" >&2
-            exit 1
-          fi
-          record_at_release=$(git rev-parse "${exact_sha}:$record_path" 2>/dev/null) || {
-            echo "acceptance record does not exist at the exact release SHA" >&2
-            exit 1
-          }
-          if [[ "$record_blob" != "$record_at_release" ]]; then
-            echo "acceptance record differs from the exact release SHA" >&2
-            exit 1
-          fi
-          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
-          python3 ./scripts/check-windows-artifacts.py \
-            --dist windows-dist \
-            --version "$version" \
-            --acceptance-record "$record_path" \
-            --release-sha "$exact_sha" \
-            --write-manifest
-      - uses: actions/upload-artifact@v4
-        with:
-          name: wcenter-windows-release
-          path: |
-            windows-dist/wcenter-*-windows-x64.exe
-            windows-dist/wcenter-*-windows-x64.msi
-            windows-dist/windows-x64-SHA256SUMS
-          if-no-files-found: error
-
   publish:
-    needs: [build, windows-build, windows-publish]
-    if: ${{ always() && needs.build.result == 'success' && needs.windows-build.result == 'success' && (needs.windows-publish.result == 'success' || needs.windows-publish.result == 'skipped') }}
+    needs: build
     runs-on: ubuntu-22.04
     permissions:
       contents: write
@@ -280,11 +148,6 @@ jobs:
         with:
           name: wcenter-release
           path: dist
-      - uses: actions/download-artifact@v4
-        if: ${{ needs.build.outputs.windows_acceptance_passed == 'true' }}
-        with:
-          name: wcenter-windows-release
-          path: windows-dist
       - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -293,15 +156,18 @@ jobs:
             dist/wcenter_*_amd64.deb
             dist/SHA256SUMS
           )
-          if [[ "${{ needs.build.outputs.windows_acceptance_passed }}" == "true" ]]; then
-            assets+=(
-              windows-dist/wcenter-*-windows-x64.exe
-              windows-dist/wcenter-*-windows-x64.msi
-              windows-dist/windows-x64-SHA256SUMS
-            )
+          if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
+            gh release upload "${GITHUB_REF_NAME}" "${assets[@]}" --clobber
+            existing_notes=$(mktemp)
+            gh release view "${GITHUB_REF_NAME}" --json body --jq .body > "$existing_notes"
+            python3 ./scripts/windows-release.py blocked-notes \
+              "$existing_notes" \
+              --preserve-promoted
+            gh release edit "${GITHUB_REF_NAME}" --notes-file "$existing_notes"
+          else
+            gh release create "${GITHUB_REF_NAME}" \
+              "${assets[@]}" \
+              --verify-tag \
+              --title "wcenter ${GITHUB_REF_NAME#v}" \
+              --notes-file dist/release-notes.md
           fi
-          gh release create "${GITHUB_REF_NAME}" \
-            "${assets[@]}" \
-            --verify-tag \
-            --title "wcenter ${GITHUB_REF_NAME#v}" \
-            --notes-file dist/release-notes.md

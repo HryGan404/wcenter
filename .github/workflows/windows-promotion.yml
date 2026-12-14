@@ -1,0 +1,210 @@
+name: Windows promotion
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag_name:
+        description: Existing v<semver> release tag
+        required: true
+        type: string
+      acceptance_record:
+        description: Repository-relative acceptance record path from a later commit
+        required: true
+        type: string
+
+permissions:
+  actions: read
+  contents: write
+
+jobs:
+  promote:
+    runs-on: ubuntu-22.04
+    environment: release
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Resolve release tag and record
+        id: release
+        env:
+          TAG_NAME: ${{ inputs.tag_name }}
+          RECORD_PATH: ${{ inputs.acceptance_record }}
+        run: |
+          case "$TAG_NAME" in
+            v[0-9]*.[0-9]*.[0-9]*) ;;
+            *) echo "tag_name must be v<semver>" >&2; exit 2 ;;
+          esac
+          git fetch --force origin "refs/tags/${TAG_NAME}:refs/tags/${TAG_NAME}"
+          git fetch --force origin main
+          tag_object=$(git rev-parse "refs/tags/${TAG_NAME}") || {
+            echo "cannot resolve release tag $TAG_NAME" >&2
+            exit 1
+          }
+          tag_commit=$(git rev-parse "refs/tags/${TAG_NAME}^{commit}") || {
+            echo "cannot dereference release tag $TAG_NAME" >&2
+            exit 1
+          }
+          if [[ ! -f "$RECORD_PATH" ]]; then
+            echo "acceptance record is not present in the selected commit" >&2
+            exit 1
+          fi
+          record_commit=$(git rev-parse HEAD)
+          record_blob=$(git hash-object "$RECORD_PATH")
+          committed_blob=$(git rev-parse "HEAD:$RECORD_PATH" 2>/dev/null) || {
+            echo "acceptance record is not committed" >&2
+            exit 1
+          }
+          if [[ "$record_blob" != "$committed_blob" ]]; then
+            echo "acceptance record differs from its committed content" >&2
+            exit 1
+          fi
+          printf 'tag_commit=%s\n' "$tag_commit" >> "$GITHUB_OUTPUT"
+          printf 'tag_object=%s\n' "$tag_object" >> "$GITHUB_OUTPUT"
+          printf 'record_commit=%s\n' "$record_commit" >> "$GITHUB_OUTPUT"
+          printf 'record_path=%s\n' "$RECORD_PATH" >> "$GITHUB_OUTPUT"
+      - name: Validate record content and tag bindings
+        env:
+          RECORD_PATH: ${{ steps.release.outputs.record_path }}
+          RELEASE_TAG: ${{ inputs.tag_name }}
+          RELEASE_COMMIT: ${{ steps.release.outputs.tag_commit }}
+          TAG_OBJECT: ${{ steps.release.outputs.tag_object }}
+        run: |
+          python3 ./scripts/windows-release.py validate-record \
+            --record "$RECORD_PATH" \
+            --release-tag "$RELEASE_TAG" \
+            --release-commit "$RELEASE_COMMIT"
+          if [[ "$TAG_OBJECT" == "$RELEASE_COMMIT" ]]; then
+            echo "warning: release tag is lightweight; annotated tag recommended" >&2
+          fi
+      - name: Enforce accepted record path on main
+        env:
+          RECORD_COMMIT: ${{ steps.release.outputs.record_commit }}
+          TAG_COMMIT: ${{ steps.release.outputs.tag_commit }}
+        run: |
+          git fetch --force origin main
+          git merge-base --is-ancestor "$RECORD_COMMIT" origin/main || {
+            echo "acceptance record commit must be on main" >&2
+            exit 1
+          }
+          git merge-base --is-ancestor "$TAG_COMMIT" "$RECORD_COMMIT" || {
+            echo "acceptance record commit must not predate the release tag" >&2
+            exit 1
+          }
+      - name: Download internal Windows artifact from tag release run
+        id: artifact
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_NAME: ${{ inputs.tag_name }}
+          TAG_COMMIT: ${{ steps.release.outputs.tag_commit }}
+        run: |
+          run_json=$(gh run list \
+            --workflow release.yml \
+            --event push \
+            --limit 100 \
+            --commit "$TAG_COMMIT" \
+            --json databaseId,headSha,headBranch,conclusion,event \
+            --jq --arg sha "$TAG_COMMIT" --arg tag "$TAG_NAME" \
+              '[.[] | select(.event == "push" and .conclusion == "success" and .headSha == $sha and .headBranch == $tag)] | sort_by(.databaseId) | reverse | .[0] // empty' \
+              | tee /tmp/windows-release-run.json)
+          if [[ -z "$run_json" ]]; then
+            echo "no successful Release workflow build found for $TAG_NAME at $TAG_COMMIT" >&2
+            exit 1
+          fi
+          run_id=$(jq -r '.databaseId' /tmp/windows-release-run.json)
+          gh run download "$run_id" \
+            --name windows-build-internal \
+            --dir windows-dist
+          run_sha=$(gh run view "$run_id" --json headSha --jq .headSha)
+          run_branch=$(gh run view "$run_id" --json headBranch --jq .headBranch)
+          if [[ "$run_sha" != "$TAG_COMMIT" ]]; then
+            echo "downloaded Windows artifact run does not match the tag commit" >&2
+            exit 1
+          fi
+          if [[ "$run_branch" != "$TAG_NAME" ]]; then
+            echo "downloaded Windows artifact run does not match the tag name" >&2
+            exit 1
+          fi
+          run_name=$(gh run view "$run_id" --json displayTitle --jq .displayTitle)
+          echo "Internal Windows artifact run: $run_id ($run_name)"
+          version=${TAG_NAME#v}
+          python3 ./scripts/check-windows-artifacts.py \
+            --dist windows-dist \
+            --version "$version" \
+            --check-cli
+          printf 'version=%s\n' "$version" >> "$GITHUB_OUTPUT"
+      - name: Validate acceptance and artifact hashes
+        env:
+          RECORD_PATH: ${{ steps.release.outputs.record_path }}
+          RECORD_COMMIT: ${{ steps.release.outputs.record_commit }}
+          RELEASE_TAG: ${{ inputs.tag_name }}
+          RELEASE_COMMIT: ${{ steps.release.outputs.tag_commit }}
+        run: |
+          if [[ "$(git rev-parse HEAD)" != "$RECORD_COMMIT" ]]; then
+            echo "promotion checkout changed after record resolution" >&2
+            exit 1
+          fi
+          version=${RELEASE_TAG#v}
+          python3 ./scripts/check-windows-artifacts.py \
+            --dist windows-dist \
+            --version "$version" \
+            --acceptance-record "$RECORD_PATH" \
+            --release-tag "$RELEASE_TAG" \
+            --release-commit "$RELEASE_COMMIT" \
+            --evidence-root "$GITHUB_WORKSPACE" \
+            --write-manifest
+          python3 ./scripts/windows-release.py verify-artifact-manifest \
+            --manifest windows-dist/windows-x64-build.json \
+            --release-commit "$RELEASE_COMMIT"
+      - name: Upload accepted Windows artifacts
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_NAME: ${{ inputs.tag_name }}
+        run: |
+          gh release view "$TAG_NAME" >/dev/null
+          gh release upload "$TAG_NAME" \
+            windows-dist/wcenter-*-windows-x64.exe \
+            windows-dist/wcenter-*-windows-x64.msi \
+            windows-dist/windows-x64-SHA256SUMS \
+            windows-dist/windows-x64-build.json \
+            --clobber
+          gh release view "$TAG_NAME" --json assets \
+            --jq '.assets[].name' >/tmp/windows-release-assets.txt
+          (
+            cd windows-dist
+            for asset in wcenter-*-windows-x64.exe \
+              wcenter-*-windows-x64.msi \
+              windows-x64-SHA256SUMS \
+              windows-x64-build.json
+            do
+              grep -Fxq "$asset" /tmp/windows-release-assets.txt
+            done
+          )
+      - name: Verify uploaded asset hashes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_NAME: ${{ inputs.tag_name }}
+        run: |
+          verify_dir=$(mktemp -d)
+          gh release download "$TAG_NAME" \
+            --pattern "wcenter-*-windows-x64.exe" \
+            --pattern "wcenter-*-windows-x64.msi" \
+            --pattern "windows-x64-SHA256SUMS" \
+            --dir "$verify_dir"
+          (
+            cd "$verify_dir"
+            sha256sum -c windows-x64-SHA256SUMS
+          )
+      - name: Append Windows promotion notes idempotently
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_NAME: ${{ inputs.tag_name }}
+          RECORD_PATH: ${{ steps.release.outputs.record_path }}
+          RECORD_COMMIT: ${{ steps.release.outputs.record_commit }}
+        run: |
+          notes=$(mktemp)
+          gh release view "$TAG_NAME" --json body --jq .body > "$notes"
+          python3 ./scripts/windows-release.py promote-section "$notes" \
+            --record "$RECORD_PATH" \
+            --record-commit "$RECORD_COMMIT" \
+            --release-tag "$TAG_NAME"
+          gh release edit "$TAG_NAME" --notes-file "$notes"
