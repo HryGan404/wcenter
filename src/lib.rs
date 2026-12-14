@@ -3,6 +3,7 @@ pub mod cli;
 pub mod effects;
 pub mod platform;
 pub mod system;
+pub mod windows;
 
 #[cfg(target_os = "linux")]
 pub mod autostart;

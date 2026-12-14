@@ -34,12 +34,14 @@ pub enum TrayRuntime {
 pub enum DiagnosticsRuntime {
     UnixFile,
     Placeholder,
+    WindowsFile,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AutostartRuntime {
     Xdg,
     Placeholder,
+    WindowsRegistry,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -142,8 +144,8 @@ pub const fn choose_platform(platform: Platform) -> PlatformComposition {
             process: ProcessRuntime::Placeholder,
             control: ControlRuntime::Placeholder,
             tray: TrayRuntime::Placeholder,
-            diagnostics: DiagnosticsRuntime::Placeholder,
-            autostart: AutostartRuntime::Placeholder,
+            diagnostics: DiagnosticsRuntime::WindowsFile,
+            autostart: AutostartRuntime::WindowsRegistry,
         },
     }
 }
@@ -181,4 +183,26 @@ pub const fn native_platform() -> Platform {
 
 pub const fn native_composition() -> PlatformComposition {
     choose_platform(native_platform())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_composition_selects_windows_state_adapters() {
+        let composition = choose_platform(Platform::Windows);
+        assert_eq!(composition.diagnostics, DiagnosticsRuntime::WindowsFile);
+        assert_eq!(composition.autostart, AutostartRuntime::WindowsRegistry);
+        assert!(
+            composition
+                .components()
+                .iter()
+                .filter(|component| matches!(
+                    component.kind,
+                    ComponentKind::Diagnostics | ComponentKind::Autostart
+                ))
+                .all(|component| !component.is_placeholder())
+        );
+    }
 }

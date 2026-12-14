@@ -8,7 +8,7 @@ use wcenter::control;
 #[cfg(target_os = "linux")]
 use wcenter::daemon::{self, Startup};
 #[cfg(target_os = "windows")]
-use wcenter::platform::{self, StartupCapability};
+use wcenter::platform;
 
 fn main() -> ExitCode {
     match run() {
@@ -58,14 +58,8 @@ fn run() -> Result<(), ExitCodeValue> {
 
 #[cfg(target_os = "windows")]
 fn run() -> Result<(), ExitCodeValue> {
-    let command = parse_command()?;
-    match platform::startup_capability(platform::native_platform()) {
-        StartupCapability::ResidentDaemon => Err(ExitCodeValue::Failure {
-            message: "selected resident runtime is unavailable in this build".into(),
-            already_diagnosed: false,
-        }),
-        StartupCapability::PlaceholderOnly => run_windows_placeholder(command),
-    }
+    debug_assert_eq!(platform::native_platform(), platform::Platform::Windows);
+    run_windows(parse_command()?)
 }
 
 #[cfg(target_os = "linux")]
@@ -100,22 +94,15 @@ fn run_linux(command: Command) -> Result<(), ExitCodeValue> {
 }
 
 #[cfg(target_os = "windows")]
-fn run_windows_placeholder(command: Command) -> Result<(), ExitCodeValue> {
-    match command {
-        Command::Version => {
-            println!("wcenter {}", env!("CARGO_PKG_VERSION"));
+fn run_windows(command: Command) -> Result<(), ExitCodeValue> {
+    match wcenter::windows::cli::execute(command) {
+        Ok(Some(output)) => {
+            print!("{output}");
             Ok(())
         }
-        Command::Start => Err(ExitCodeValue::Failure {
-            message: "Windows platform runtime is not implemented".into(),
-            already_diagnosed: false,
-        }),
-        Command::Pause
-        | Command::Resume
-        | Command::Status
-        | Command::Quit
-        | Command::Autostart(_) => Err(ExitCodeValue::Failure {
-            message: "Windows control runtime is not implemented".into(),
+        Ok(None) => Ok(()),
+        Err(error) => Err(ExitCodeValue::Failure {
+            message: error.to_string(),
             already_diagnosed: false,
         }),
     }
