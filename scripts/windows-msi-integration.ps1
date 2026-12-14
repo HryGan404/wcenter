@@ -126,6 +126,12 @@ try {
     if (-not $ready) {
         throw "installed wcenter control channel did not become ready"
     }
+    $controlPipe = Get-ChildItem "\\.\pipe\" -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -like "*wcenter*session*prod.control*" } |
+        Select-Object -First 1
+    if ($null -eq $controlPipe) {
+        throw "installed wcenter did not expose its production-named control pipe"
+    }
     $product = Get-ChildItem "HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall", "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall" -ErrorAction SilentlyContinue |
         ForEach-Object { Get-ItemProperty $_.PSPath } |
         Where-Object { $_.DisplayName -eq "wcenter" } |

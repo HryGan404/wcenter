@@ -23,6 +23,17 @@ fn spawn_resident(instance: &str) -> Child {
         .expect("spawn control-only wcenter")
 }
 
+fn spawn_production_resident() -> Child {
+    Command::new(env!("CARGO_BIN_EXE_wcenter"))
+        .env("WCENTER_WINDOWS_CONTROL_ONLY", "1")
+        .env_remove("WCENTER_WINDOWS_CONTROL_STATE")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn production-named control-only wcenter")
+}
+
 fn wait_until_control_ready(child: &mut Child, instance: &str) {
     let deadline = Instant::now() + Duration::from_secs(5);
     while Instant::now() < deadline {
@@ -53,6 +64,27 @@ fn wait_with_deadline(child: &mut Child, context: &str) -> std::process::ExitSta
     let _ = child.kill();
     let status = child.wait().expect("reap timed-out child");
     panic!("{context} did not complete before the deadline: {status}");
+}
+
+fn wait_until_production_control_ready(child: &mut Child) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        let status = Command::new(env!("CARGO_BIN_EXE_wcenter"))
+            .env("WCENTER_WINDOWS_CONTROL_ONLY", "1")
+            .env_remove("WCENTER_WINDOWS_CONTROL_STATE")
+            .arg("status")
+            .output()
+            .expect("status production resident");
+        if status.status.success() {
+            return;
+        }
+        assert!(
+            child.try_wait().expect("query resident").is_none(),
+            "resident exited before control became ready"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    panic!("control channel did not become ready");
 }
 
 fn test_instance_id() -> String {
@@ -108,4 +140,28 @@ fn installer_stop_action_accepts_an_already_stopped_daemon() {
         .expect("run installer stop helper");
 
     assert_eq!(helper.code(), Some(0));
+}
+
+#[test]
+fn installer_helper_detects_and_stops_the_production_suffixed_resident() {
+    let mut resident = spawn_production_resident();
+    wait_until_production_control_ready(&mut resident);
+
+    let install_dir = std::env::temp_dir().display().to_string();
+    let helper = Command::new(helper_binary())
+        .env_remove("WCENTER_WINDOWS_CONTROL_STATE")
+        .args([
+            "--action",
+            wcenter::windows::installer::HELPER_STOP,
+            "--install-dir",
+            &install_dir,
+        ])
+        .status()
+        .expect("run installer stop helper without test suffix");
+
+    assert_eq!(helper.code(), Some(0));
+    assert_eq!(
+        wait_with_deadline(&mut resident, "installer helper production stop").code(),
+        Some(0)
+    );
 }

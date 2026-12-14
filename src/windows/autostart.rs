@@ -429,16 +429,7 @@ pub enum ManagedCleanup {
 }
 
 fn same_path(left: &Path, right: &Path) -> bool {
-    let left = path::path_units(left);
-    let right = path::path_units(right);
-    left.len() == right.len()
-        && left
-            .iter()
-            .zip(right)
-            .all(|(left, right)| {
-                *left == right
-                    || matches!((u8::try_from(*left), u8::try_from(right)), (Ok(left), Ok(right)) if left.eq_ignore_ascii_case(&right))
-            })
+    path::same_windows_path(left, right)
 }
 
 #[cfg(any(target_os = "windows", test))]
@@ -1139,6 +1130,24 @@ mod tests {
             autostart
                 .remove_managed_value()
                 .expect("remove case-equivalent managed value"),
+            ManagedCleanup::Removed
+        );
+    }
+
+    #[test]
+    fn uninstall_cleanup_recognizes_extended_path_from_canonicalized_install_dir() {
+        let executable =
+            PathBuf::from(r"\\?\C:\Users\Alice\AppData\Local\Programs\wcenter\wcenter.exe");
+        let stored = PathBuf::from(r"C:\Users\Alice\AppData\Local\Programs\wcenter\wcenter.exe");
+        let registry = MemoryRegistry {
+            value: Mutex::new(Some(path_command(&stored))),
+        };
+        let autostart = WindowsAutostart::new(registry, executable);
+
+        assert_eq!(
+            autostart
+                .remove_managed_value()
+                .expect("remove extended-path managed value"),
             ManagedCleanup::Removed
         );
     }
