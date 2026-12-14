@@ -4,6 +4,10 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 
 use crate::application::{Point, Rect};
+#[cfg(target_os = "windows")]
+use crate::system::IntegrityRelation;
+#[cfg(any(target_os = "windows", test))]
+use crate::system::WindowShell;
 use crate::system::{
     CurrentWindow, Eligibility, FrameExtents, MoveTarget, NativeWindowFacts, SystemError,
     WindowSystem, WorkAreaCandidate, WorkAreaSnapshot, WorkAreaSource, classify_application,
@@ -289,8 +293,8 @@ impl WindowsNative for Win32Native {
     fn foreground_window(&self) -> Result<Option<NativeForegroundWindow>, NativeError> {
         use windows_sys::Win32::UI::WindowsAndMessaging::{
             GA_ROOT, GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetAncestor, GetForegroundWindow,
-            GetWindowLongPtrW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, WS_CHILD,
-            WS_EX_DLGMODALFRAME, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+            GetWindowLongPtrW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, WS_CAPTION,
+            WS_CHILD, WS_EX_DLGMODALFRAME, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
         };
 
         // SAFETY: GetForegroundWindow has no pointer preconditions.
@@ -308,6 +312,16 @@ impl WindowsNative for Win32Native {
             let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
             let extended_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
             let owner = windows_sys::Win32::UI::WindowsAndMessaging::GetWindow(hwnd, GW_OWNER);
+            let cloaked = is_dwm_cloaked(hwnd);
+            let class = class_name(hwnd);
+            let shell = shell_window_class(hwnd, &class);
+            let current_process = process_id == std::process::id();
+            let same_session = process_id != 0 && same_session_as_current(process_id);
+            let integrity = process_integrity_relation(process_id);
+            let window_rect = window_rect(hwnd);
+            let fullscreen = !cloaked
+                && style & WS_CAPTION != WS_CAPTION
+                && window_rect.is_some_and(|rect| covers_monitor(hwnd, rect));
             let handle = self
                 .handles
                 .lock()
@@ -317,16 +331,24 @@ impl WindowsNative for Win32Native {
                 handle,
                 identity: hwnd.into(),
                 state: NativeWindowFacts {
-                    current_process: process_id == std::process::id(),
+                    current_process,
                     visible: IsWindowVisible(hwnd) != 0,
+                    cloaked,
                     top_level: top_level && style & WS_CHILD == 0,
+                    nonzero_size: window_rect.is_some_and(|rect| rect.width > 0 && rect.height > 0),
+                    frameless: style & WS_CAPTION != WS_CAPTION,
                     minimized: IsIconic(hwnd) != 0,
                     maximized: windows_sys::Win32::UI::WindowsAndMessaging::IsZoomed(hwnd) != 0,
+                    fullscreen,
+                    snapped: false,
                     owned: !owner.is_null(),
                     tool_window: extended_style & WS_EX_TOOLWINDOW != 0,
                     no_activate: extended_style & WS_EX_NOACTIVATE != 0,
                     dialog: extended_style & WS_EX_DLGMODALFRAME != 0
-                        || class_name(hwnd).eq_ignore_ascii_case("#32770"),
+                        || class.eq_ignore_ascii_case("#32770"),
+                    shell,
+                    same_session,
+                    integrity,
                 },
             }))
         }
@@ -493,6 +515,219 @@ fn class_name(hwnd: windows_sys::Win32::Foundation::HWND) -> String {
 }
 
 #[cfg(target_os = "windows")]
+fn is_dwm_cloaked(hwnd: windows_sys::Win32::Foundation::HWND) -> bool {
+    use std::mem::size_of;
+
+    use windows_sys::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
+
+    let mut cloaked = 0u32;
+    // SAFETY: cloaked points at a DWORD and the HWND comes from the foreground query.
+    let result = unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED as u32,
+            &mut cloaked as *mut u32 as *mut _,
+            size_of::<u32>() as u32,
+        )
+    };
+    result >= 0 && cloaked != 0
+}
+
+#[cfg(target_os = "windows")]
+fn shell_window_class(hwnd: windows_sys::Win32::Foundation::HWND, class: &str) -> WindowShell {
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetShellWindow;
+
+    classify_shell_window_class(class, hwnd == unsafe { GetShellWindow() })
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn classify_shell_window_class(class: &str, is_shell_window: bool) -> WindowShell {
+    if is_shell_window
+        || [
+            "Progman",
+            "WorkerW",
+            "Shell_TrayWnd",
+            "Shell_SecondaryTrayWnd",
+            "NotifyIconOverflowWindow",
+            "Windows.UI.Core.CoreWindow",
+            "Windows.UI.Composition.DesktopWindowContentBridge",
+        ]
+        .iter()
+        .any(|candidate| class.eq_ignore_ascii_case(candidate))
+    {
+        WindowShell::SystemUi
+    } else if ["CabinetWClass", "ExploreWClass", "DirectUIHWND"]
+        .iter()
+        .any(|candidate| class.eq_ignore_ascii_case(candidate))
+    {
+        WindowShell::ExplorerFile
+    } else if ["ApplicationFrameWindow"]
+        .iter()
+        .any(|candidate| class.eq_ignore_ascii_case(candidate))
+    {
+        WindowShell::UwpWinUi
+    } else {
+        WindowShell::Application
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn window_rect(hwnd: windows_sys::Win32::Foundation::HWND) -> Option<Rect> {
+    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetWindowRect;
+
+    let mut bounds = RECT::default();
+    let result = unsafe { GetWindowRect(hwnd, &mut bounds) };
+    (result != 0).then(|| from_rect(bounds)).flatten()
+}
+
+#[cfg(target_os = "windows")]
+fn monitor_rect(hwnd: windows_sys::Win32::Foundation::HWND) -> Option<Rect> {
+    use windows_sys::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+    };
+
+    let mut info = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+    if monitor.is_null() {
+        return None;
+    }
+    let result = unsafe { GetMonitorInfoW(monitor, &mut info) };
+    (result != 0).then(|| from_rect(info.rcMonitor)).flatten()
+}
+
+#[cfg(target_os = "windows")]
+fn covers_monitor(hwnd: windows_sys::Win32::Foundation::HWND, window: Rect) -> bool {
+    window.width > 0
+        && window.height > 0
+        && monitor_rect(hwnd).is_some_and(|monitor| {
+            window.x <= monitor.x
+                && window.y <= monitor.y
+                && i64::from(window.x) + i64::from(window.width)
+                    >= i64::from(monitor.x) + i64::from(monitor.width)
+                && i64::from(window.y) + i64::from(window.height)
+                    >= i64::from(monitor.y) + i64::from(monitor.height)
+        })
+}
+
+#[cfg(target_os = "windows")]
+fn same_session_as_current(process_id: u32) -> bool {
+    process_session(process_id).is_some_and(|target| target == current_session())
+}
+
+#[cfg(target_os = "windows")]
+fn process_session(process_id: u32) -> Option<u32> {
+    let mut session_id = 0;
+    let result = unsafe {
+        windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId(process_id, &mut session_id)
+    };
+    (result != 0).then_some(session_id)
+}
+
+#[cfg(target_os = "windows")]
+fn current_session() -> u32 {
+    process_session(std::process::id()).unwrap_or(u32::MAX)
+}
+
+#[cfg(target_os = "windows")]
+fn process_integrity_relation(process_id: u32) -> IntegrityRelation {
+    if process_id == 0 {
+        return IntegrityRelation::TargetHigher;
+    }
+    let Some(target) = process_integrity(process_id) else {
+        return IntegrityRelation::TargetHigher;
+    };
+    let Some(current) = process_integrity(std::process::id()) else {
+        return IntegrityRelation::TargetHigher;
+    };
+    match target.cmp(&current) {
+        std::cmp::Ordering::Greater => IntegrityRelation::TargetHigher,
+        std::cmp::Ordering::Less => IntegrityRelation::TargetLower,
+        std::cmp::Ordering::Equal => IntegrityRelation::Equal,
+    }
+}
+
+#[cfg(target_os = "windows")]
+struct OwnedHandle(windows_sys::Win32::Foundation::HANDLE);
+
+#[cfg(target_os = "windows")]
+impl Drop for OwnedHandle {
+    fn drop(&mut self) {
+        unsafe {
+            windows_sys::Win32::Foundation::CloseHandle(self.0);
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn process_integrity(process_id: u32) -> Option<u32> {
+    use std::mem::size_of;
+    use std::ptr;
+
+    use windows_sys::Win32::Foundation::HANDLE;
+    use windows_sys::Win32::Security::{
+        GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TOKEN_MANDATORY_LABEL,
+        TOKEN_QUERY, TokenIntegrityLevel,
+    };
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, process_id) };
+    if process.is_null() {
+        return None;
+    }
+    let process = OwnedHandle(process);
+    let mut token: HANDLE = ptr::null_mut();
+    let opened = unsafe { OpenProcessToken(process.0, TOKEN_QUERY, &mut token) };
+    if opened == 0 {
+        return None;
+    }
+    let token = OwnedHandle(token);
+    let mut needed = 0u32;
+    unsafe {
+        GetTokenInformation(
+            token.0,
+            TokenIntegrityLevel,
+            ptr::null_mut(),
+            0,
+            &mut needed,
+        );
+    }
+    if needed < size_of::<TOKEN_MANDATORY_LABEL>() as u32 {
+        return None;
+    }
+    let word_size = size_of::<usize>();
+    let mut bytes = vec![0usize; (needed as usize).div_ceil(word_size)];
+    let result = unsafe {
+        GetTokenInformation(
+            token.0,
+            TokenIntegrityLevel,
+            bytes.as_mut_ptr().cast(),
+            needed,
+            &mut needed,
+        )
+    };
+    if result == 0 {
+        return None;
+    }
+    let label = bytes.as_ptr().cast::<TOKEN_MANDATORY_LABEL>();
+    let sid = unsafe { (*label).Label.Sid };
+    if sid.is_null() {
+        return None;
+    }
+    let count = unsafe { *GetSidSubAuthorityCount(sid) };
+    if count == 0 {
+        return None;
+    }
+    let value = unsafe { *GetSidSubAuthority(sid, u32::from(count - 1)) };
+    Some(value)
+}
+
+#[cfg(target_os = "windows")]
 fn win32_error(operation: &str) -> NativeError {
     NativeError(format!(
         "failed to {operation}: {}",
@@ -506,22 +741,12 @@ mod tests {
 
     use crate::application::{ApplicationService, Response, TriggerOutcome};
     use crate::effects::autostart::{Autostart, AutostartError};
-    use crate::system::{Eligibility, SkipReason, WorkAreaSource};
+    use crate::system::{Eligibility, IntegrityRelation, SkipReason, WindowShell, WorkAreaSource};
 
     use super::*;
 
     fn normal_facts() -> NativeWindowFacts {
-        NativeWindowFacts {
-            current_process: false,
-            visible: true,
-            top_level: true,
-            minimized: false,
-            maximized: false,
-            owned: false,
-            tool_window: false,
-            no_activate: false,
-            dialog: false,
-        }
+        NativeWindowFacts::APPLICATION
     }
 
     #[test]
@@ -536,6 +761,243 @@ mod tests {
             classify_application(&self_window),
             Eligibility::Ineligible(SkipReason::SelfWindow)
         );
+    }
+
+    #[test]
+    fn minimized_window_reports_its_distinct_skip_reason() {
+        let minimized = NativeWindowFacts {
+            minimized: true,
+            ..normal_facts()
+        };
+
+        assert_eq!(
+            classify_application(&minimized),
+            Eligibility::Ineligible(SkipReason::Minimized)
+        );
+    }
+
+    #[test]
+    fn windows_eligibility_matrix_distinguishes_every_skip_state() {
+        struct Case {
+            name: &'static str,
+            facts: NativeWindowFacts,
+            expected: Eligibility,
+        }
+
+        let cases = [
+            Case {
+                name: "classic application",
+                facts: normal_facts(),
+                expected: Eligibility::Eligible,
+            },
+            Case {
+                name: "frameless application",
+                facts: NativeWindowFacts {
+                    frameless: true,
+                    ..normal_facts()
+                },
+                expected: Eligibility::Eligible,
+            },
+            Case {
+                name: "Explorer file window",
+                facts: NativeWindowFacts {
+                    shell: WindowShell::ExplorerFile,
+                    ..normal_facts()
+                },
+                expected: Eligibility::Eligible,
+            },
+            Case {
+                name: "UWP or WinUI application frame",
+                facts: NativeWindowFacts {
+                    shell: WindowShell::UwpWinUi,
+                    ..normal_facts()
+                },
+                expected: Eligibility::Eligible,
+            },
+            Case {
+                name: "Snap-participating application",
+                facts: NativeWindowFacts {
+                    snapped: true,
+                    ..normal_facts()
+                },
+                expected: Eligibility::Eligible,
+            },
+            Case {
+                name: "self window",
+                facts: NativeWindowFacts {
+                    current_process: true,
+                    ..normal_facts()
+                },
+                expected: Eligibility::Ineligible(SkipReason::SelfWindow),
+            },
+            Case {
+                name: "hidden window",
+                facts: NativeWindowFacts {
+                    visible: false,
+                    ..normal_facts()
+                },
+                expected: Eligibility::Ineligible(SkipReason::Hidden),
+            },
+            Case {
+                name: "DWM-cloaked window",
+                facts: NativeWindowFacts {
+                    cloaked: true,
+                    ..normal_facts()
+                },
+                expected: Eligibility::Ineligible(SkipReason::Cloaked),
+            },
+            Case {
+                name: "non-top-level window",
+                facts: NativeWindowFacts {
+                    top_level: false,
+                    ..normal_facts()
+                },
+                expected: Eligibility::Ineligible(SkipReason::NonNormalType),
+            },
+            Case {
+                name: "zero-sized window",
+                facts: NativeWindowFacts {
+                    nonzero_size: false,
+                    ..normal_facts()
+                },
+                expected: Eligibility::Ineligible(SkipReason::EmptyGeometry),
+            },
+            Case {
+                name: "minimized window",
+                facts: NativeWindowFacts {
+                    minimized: true,
+                    ..normal_facts()
+                },
+                expected: Eligibility::Ineligible(SkipReason::Minimized),
+            },
+            Case {
+                name: "maximized window",
+                facts: NativeWindowFacts {
+                    maximized: true,
+                    ..normal_facts()
+                },
+                expected: Eligibility::Ineligible(SkipReason::Maximized),
+            },
+            Case {
+                name: "fullscreen window",
+                facts: NativeWindowFacts {
+                    fullscreen: true,
+                    ..normal_facts()
+                },
+                expected: Eligibility::Ineligible(SkipReason::Fullscreen),
+            },
+            Case {
+                name: "owner window",
+                facts: NativeWindowFacts {
+                    owned: true,
+                    ..normal_facts()
+                },
+                expected: Eligibility::Ineligible(SkipReason::Owned),
+            },
+            Case {
+                name: "dialog",
+                facts: NativeWindowFacts {
+                    dialog: true,
+                    ..normal_facts()
+                },
+                expected: Eligibility::Ineligible(SkipReason::Dialog),
+            },
+            Case {
+                name: "tool window",
+                facts: NativeWindowFacts {
+                    tool_window: true,
+                    ..normal_facts()
+                },
+                expected: Eligibility::Ineligible(SkipReason::Utility),
+            },
+            Case {
+                name: "no-activate window",
+                facts: NativeWindowFacts {
+                    no_activate: true,
+                    ..normal_facts()
+                },
+                expected: Eligibility::Ineligible(SkipReason::NoActivate),
+            },
+            Case {
+                name: "Windows Shell surface",
+                facts: NativeWindowFacts {
+                    shell: WindowShell::SystemUi,
+                    ..normal_facts()
+                },
+                expected: Eligibility::Ineligible(SkipReason::ShellSurface),
+            },
+            Case {
+                name: "different-session window",
+                facts: NativeWindowFacts {
+                    same_session: false,
+                    ..normal_facts()
+                },
+                expected: Eligibility::Ineligible(SkipReason::DifferentSession),
+            },
+            Case {
+                name: "higher-integrity window",
+                facts: NativeWindowFacts {
+                    integrity: IntegrityRelation::TargetHigher,
+                    ..normal_facts()
+                },
+                expected: Eligibility::Ineligible(SkipReason::PermissionRestricted),
+            },
+            Case {
+                name: "integrity cannot be queried",
+                facts: NativeWindowFacts {
+                    integrity: IntegrityRelation::Unknown,
+                    ..normal_facts()
+                },
+                expected: Eligibility::Ineligible(SkipReason::PermissionRestricted),
+            },
+            Case {
+                name: "lower-integrity window",
+                facts: NativeWindowFacts {
+                    integrity: IntegrityRelation::TargetLower,
+                    ..normal_facts()
+                },
+                expected: Eligibility::Eligible,
+            },
+        ];
+
+        for case in cases {
+            assert_eq!(
+                classify_application(&case.facts),
+                case.expected,
+                "{}",
+                case.name
+            );
+        }
+    }
+
+    #[test]
+    fn win32_window_classes_keep_explorer_and_modern_apps_eligible() {
+        let cases = [
+            ("Chrome_WidgetWin_1", false, WindowShell::Application),
+            ("CabinetWClass", false, WindowShell::ExplorerFile),
+            ("ExploreWClass", false, WindowShell::ExplorerFile),
+            ("ApplicationFrameWindow", false, WindowShell::UwpWinUi),
+            ("Windows.UI.Core.CoreWindow", false, WindowShell::SystemUi),
+            ("Progman", false, WindowShell::SystemUi),
+            ("WorkerW", false, WindowShell::SystemUi),
+            ("Shell_TrayWnd", false, WindowShell::SystemUi),
+            ("Shell_SecondaryTrayWnd", false, WindowShell::SystemUi),
+            ("NotifyIconOverflowWindow", false, WindowShell::SystemUi),
+            (
+                "Windows.UI.Composition.DesktopWindowContentBridge",
+                false,
+                WindowShell::SystemUi,
+            ),
+            ("UnrelatedClass", true, WindowShell::SystemUi),
+        ];
+
+        for (class, is_shell_window, expected) in cases {
+            assert_eq!(
+                classify_shell_window_class(class, is_shell_window),
+                expected,
+                "{class}"
+            );
+        }
     }
 
     #[test]
@@ -580,6 +1042,74 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn every_ineligible_window_is_skipped_before_work_area_or_placement_lookups() {
+        type Mutation = fn(&mut NativeWindowFacts);
+        let reasons: [(SkipReason, Mutation); 15] = [
+            (SkipReason::Hidden, |facts| facts.visible = false),
+            (SkipReason::Cloaked, |facts| facts.cloaked = true),
+            (SkipReason::NonNormalType, |facts| facts.top_level = false),
+            (SkipReason::EmptyGeometry, |facts| {
+                facts.nonzero_size = false
+            }),
+            (SkipReason::Minimized, |facts| facts.minimized = true),
+            (SkipReason::Maximized, |facts| facts.maximized = true),
+            (SkipReason::Fullscreen, |facts| facts.fullscreen = true),
+            (SkipReason::Owned, |facts| facts.owned = true),
+            (SkipReason::Dialog, |facts| facts.dialog = true),
+            (SkipReason::Utility, |facts| facts.tool_window = true),
+            (SkipReason::NoActivate, |facts| facts.no_activate = true),
+            (SkipReason::ShellSurface, |facts| {
+                facts.shell = WindowShell::SystemUi
+            }),
+            (SkipReason::SelfWindow, |facts| facts.current_process = true),
+            (SkipReason::DifferentSession, |facts| {
+                facts.same_session = false
+            }),
+            (SkipReason::PermissionRestricted, |facts| {
+                facts.integrity = IntegrityRelation::TargetHigher
+            }),
+        ];
+
+        for (reason, make_ineligible) in reasons {
+            let mut native = fake_native(
+                Rect {
+                    x: 0,
+                    y: 0,
+                    width: 100,
+                    height: 100,
+                },
+                Rect {
+                    x: 0,
+                    y: 0,
+                    width: 1_000,
+                    height: 800,
+                },
+            );
+            make_ineligible(&mut native.foreground.as_mut().expect("foreground").state);
+            native.frame_error = Some("DWM must not be queried for an ineligible window");
+            native.window_rect_error =
+                Some("the Win32 rectangle must not be queried for an ineligible window");
+            native.work_area_error =
+                Some("Work areas must not be queried for an ineligible window");
+            native.placement_error =
+                Some("an ineligible window must not receive a placement request");
+            let placements = Arc::clone(&native.placements);
+            let service =
+                ApplicationService::new(WindowsWindowSystem::new(native), DisabledAutostart);
+
+            assert_eq!(
+                service.trigger().expect("ineligible Trigger is a skip"),
+                Response::Skipped(crate::application::TriggerSkip::IneligibleWindow {
+                    window: 42,
+                    reason,
+                }),
+                "{reason:?}"
+            );
+            assert!(placements.lock().expect("placement mutex").is_empty());
+        }
     }
 
     struct DisabledAutostart;
@@ -737,6 +1267,288 @@ mod tests {
                 NativeWindowPosition { x: 250, y: 250 }
             )]
         );
+    }
+
+    #[test]
+    fn multi_display_trigger_uses_greatest_intersection_and_stable_primary_ties() {
+        struct Case {
+            name: &'static str,
+            outer: Rect,
+            work_areas: Vec<NativeWorkArea>,
+            expected_candidate: WorkAreaCandidate,
+            expected_target: Rect,
+            expected_fallback: Option<crate::application::WorkAreaSelectionFallback>,
+        }
+
+        let left_work = NativeWorkArea {
+            index: 9,
+            rect: Rect {
+                x: -1_920,
+                y: -240,
+                width: 1_920,
+                height: 1_080,
+            },
+            primary: false,
+        };
+        let primary_work = NativeWorkArea {
+            index: 3,
+            rect: Rect {
+                x: 0,
+                y: 0,
+                width: 2_560,
+                height: 1_400,
+            },
+            primary: true,
+        };
+        let cases = [
+            Case {
+                name: "largest intersection wins over vector order",
+                outer: Rect {
+                    x: -300,
+                    y: 100,
+                    width: 900,
+                    height: 600,
+                },
+                work_areas: vec![primary_work, left_work],
+                expected_candidate: WorkAreaCandidate {
+                    index: 3,
+                    rect: primary_work.rect,
+                },
+                expected_target: Rect {
+                    x: 830,
+                    y: 400,
+                    width: 900,
+                    height: 600,
+                },
+                expected_fallback: None,
+            },
+            Case {
+                name: "equal intersections prefer the primary monitor",
+                outer: Rect {
+                    x: -100,
+                    y: 100,
+                    width: 200,
+                    height: 200,
+                },
+                work_areas: vec![left_work, primary_work],
+                expected_candidate: WorkAreaCandidate {
+                    index: 3,
+                    rect: primary_work.rect,
+                },
+                expected_target: Rect {
+                    x: 1_180,
+                    y: 600,
+                    width: 200,
+                    height: 200,
+                },
+                expected_fallback: Some(crate::application::WorkAreaSelectionFallback::Tie),
+            },
+            Case {
+                name: "zero intersection falls back to the primary monitor",
+                outer: Rect {
+                    x: 4_000,
+                    y: 4_000,
+                    width: 200,
+                    height: 200,
+                },
+                work_areas: vec![left_work, primary_work],
+                expected_candidate: WorkAreaCandidate {
+                    index: 3,
+                    rect: primary_work.rect,
+                },
+                expected_target: Rect {
+                    x: 1_180,
+                    y: 600,
+                    width: 200,
+                    height: 200,
+                },
+                expected_fallback: Some(
+                    crate::application::WorkAreaSelectionFallback::ZeroIntersection,
+                ),
+            },
+            Case {
+                name: "equal intersections without primary use the stable lowest index",
+                outer: Rect {
+                    x: -100,
+                    y: 100,
+                    width: 200,
+                    height: 200,
+                },
+                work_areas: vec![
+                    NativeWorkArea {
+                        index: 9,
+                        rect: left_work.rect,
+                        primary: false,
+                    },
+                    NativeWorkArea {
+                        index: 3,
+                        rect: primary_work.rect,
+                        primary: false,
+                    },
+                ],
+                expected_candidate: WorkAreaCandidate {
+                    index: 3,
+                    rect: primary_work.rect,
+                },
+                expected_target: Rect {
+                    x: 1_180,
+                    y: 600,
+                    width: 200,
+                    height: 200,
+                },
+                expected_fallback: Some(crate::application::WorkAreaSelectionFallback::Tie),
+            },
+        ];
+
+        for case in cases {
+            let mut native = fake_native(case.outer, case.work_areas[0].rect);
+            native.work_areas = case.work_areas;
+            let service =
+                ApplicationService::new(WindowsWindowSystem::new(native), DisabledAutostart);
+
+            assert_eq!(
+                service.trigger().expect("multi-display Trigger succeeds"),
+                Response::Centered(Some(TriggerOutcome {
+                    window: 42,
+                    original: case.outer,
+                    target: case.expected_target,
+                    work_area: crate::application::WorkAreaSelection {
+                        candidate: case.expected_candidate,
+                        fallback: case.expected_fallback,
+                    },
+                    work_area_source: WorkAreaSource::WindowsMonitor,
+                    work_area_source_fallback: None,
+                })),
+                "{}",
+                case.name
+            );
+        }
+    }
+
+    #[test]
+    fn mixed_dpi_taskbar_and_oversized_work_areas_use_reported_physical_rectangles() {
+        struct Case {
+            name: &'static str,
+            outer: Rect,
+            work_area: Rect,
+            expected_target: Rect,
+        }
+
+        let cases = [
+            Case {
+                name: "200 percent display left of primary with a forty-eight pixel work-area inset",
+                outer: Rect {
+                    x: -2_900,
+                    y: -360,
+                    width: 1_000,
+                    height: 700,
+                },
+                work_area: Rect {
+                    x: -3_840,
+                    y: -480,
+                    width: 3_840,
+                    height: 2_112,
+                },
+                expected_target: Rect {
+                    x: -2_420,
+                    y: 226,
+                    width: 1_000,
+                    height: 700,
+                },
+            },
+            Case {
+                name: "non-primary taskbar on the left is excluded by GetMonitorInfoW",
+                outer: Rect {
+                    x: -1_000,
+                    y: 200,
+                    width: 700,
+                    height: 500,
+                },
+                work_area: Rect {
+                    x: -1_920,
+                    y: 0,
+                    width: 1_824,
+                    height: 1_080,
+                },
+                expected_target: Rect {
+                    x: -1_358,
+                    y: 290,
+                    width: 700,
+                    height: 500,
+                },
+            },
+            Case {
+                name: "auto-hide taskbar reports an empty reservation",
+                outer: Rect {
+                    x: 200,
+                    y: 200,
+                    width: 800,
+                    height: 600,
+                },
+                work_area: Rect {
+                    x: 0,
+                    y: 0,
+                    width: 1_920,
+                    height: 1_080,
+                },
+                expected_target: Rect {
+                    x: 560,
+                    y: 240,
+                    width: 800,
+                    height: 600,
+                },
+            },
+            Case {
+                name: "oversized odd window splits negative overflow evenly",
+                outer: Rect {
+                    x: 100,
+                    y: 100,
+                    width: 2_001,
+                    height: 1_301,
+                },
+                work_area: Rect {
+                    x: 0,
+                    y: 0,
+                    width: 2_000,
+                    height: 1_300,
+                },
+                expected_target: Rect {
+                    x: -1,
+                    y: -1,
+                    width: 2_001,
+                    height: 1_301,
+                },
+            },
+        ];
+
+        for case in cases {
+            let service = ApplicationService::new(
+                WindowsWindowSystem::new(fake_native(case.outer, case.work_area)),
+                DisabledAutostart,
+            );
+
+            assert_eq!(
+                service
+                    .trigger()
+                    .expect("physical-coordinate Trigger succeeds"),
+                Response::Centered(Some(TriggerOutcome {
+                    window: 42,
+                    original: case.outer,
+                    target: case.expected_target,
+                    work_area: crate::application::WorkAreaSelection {
+                        candidate: WorkAreaCandidate {
+                            index: 3,
+                            rect: case.work_area,
+                        },
+                        fallback: None,
+                    },
+                    work_area_source: WorkAreaSource::WindowsMonitor,
+                    work_area_source_fallback: None,
+                })),
+                "{}",
+                case.name
+            );
+        }
     }
 
     #[test]
