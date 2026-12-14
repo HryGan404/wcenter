@@ -257,6 +257,101 @@ pub struct Win32Native {
 }
 
 #[cfg(target_os = "windows")]
+pub struct ControlOnlyNative;
+
+#[cfg(target_os = "windows")]
+pub enum RuntimeNative {
+    Win32(Win32Native),
+    ControlOnly(ControlOnlyNative),
+}
+
+#[cfg(target_os = "windows")]
+impl RuntimeNative {
+    pub fn new(control_only: bool) -> Result<Self, NativeError> {
+        if control_only {
+            Ok(Self::ControlOnly(ControlOnlyNative))
+        } else {
+            Win32Native::new().map(Self::Win32)
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl WindowsNative for RuntimeNative {
+    fn foreground_window(&self) -> Result<Option<NativeForegroundWindow>, NativeError> {
+        match self {
+            Self::Win32(native) => native.foreground_window(),
+            Self::ControlOnly(native) => native.foreground_window(),
+        }
+    }
+
+    fn extended_frame_bounds(&self, window: NativeWindowHandle) -> Result<Rect, NativeError> {
+        match self {
+            Self::Win32(native) => native.extended_frame_bounds(window),
+            Self::ControlOnly(native) => native.extended_frame_bounds(window),
+        }
+    }
+
+    fn window_rect(&self, window: NativeWindowHandle) -> Result<Rect, NativeError> {
+        match self {
+            Self::Win32(native) => native.window_rect(window),
+            Self::ControlOnly(native) => native.window_rect(window),
+        }
+    }
+
+    fn work_areas(&self) -> Result<Vec<NativeWorkArea>, NativeError> {
+        match self {
+            Self::Win32(native) => native.work_areas(),
+            Self::ControlOnly(native) => native.work_areas(),
+        }
+    }
+
+    fn place_window(
+        &self,
+        window: NativeWindowHandle,
+        target: NativeWindowPosition,
+    ) -> Result<(), NativeError> {
+        match self {
+            Self::Win32(native) => native.place_window(window, target),
+            Self::ControlOnly(native) => native.place_window(window, target),
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl WindowsNative for ControlOnlyNative {
+    fn foreground_window(&self) -> Result<Option<NativeForegroundWindow>, NativeError> {
+        Ok(None)
+    }
+
+    fn extended_frame_bounds(&self, _window: NativeWindowHandle) -> Result<Rect, NativeError> {
+        Err(NativeError(
+            "control-only runtime has no window geometry".into(),
+        ))
+    }
+
+    fn window_rect(&self, _window: NativeWindowHandle) -> Result<Rect, NativeError> {
+        Err(NativeError(
+            "control-only runtime has no window geometry".into(),
+        ))
+    }
+
+    fn work_areas(&self) -> Result<Vec<NativeWorkArea>, NativeError> {
+        Err(NativeError("control-only runtime has no work areas".into()))
+    }
+
+    fn place_window(
+        &self,
+        _window: NativeWindowHandle,
+        _target: NativeWindowPosition,
+    ) -> Result<(), NativeError> {
+        Err(NativeError(
+            "control-only runtime cannot place windows".into(),
+        ))
+    }
+}
+
+#[cfg(target_os = "windows")]
 impl Win32Native {
     pub fn new() -> Result<Self, NativeError> {
         use windows_sys::Win32::UI::HiDpi::{

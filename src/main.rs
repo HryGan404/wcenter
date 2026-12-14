@@ -49,7 +49,8 @@ fn attach_parent_console() {
     unsafe {
         AttachConsole(ATTACH_PARENT_PROCESS);
         for handle in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
-            if GetStdHandle(handle).is_null() {
+            let existing = GetStdHandle(handle);
+            if existing.is_null() || existing == INVALID_HANDLE_VALUE {
                 let name = match handle {
                     STD_INPUT_HANDLE => "CONIN$\0".encode_utf16().collect::<Vec<_>>(),
                     _ => "CONOUT$\0".encode_utf16().collect::<Vec<_>>(),

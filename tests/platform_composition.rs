@@ -27,8 +27,8 @@ fn windows_state_adapters_replace_only_the_implemented_placeholders() {
         PlatformComposition {
             platform: Platform::Windows,
             window_system: WindowSystemRuntime::Win32,
-            process: ProcessRuntime::Placeholder,
-            control: ControlRuntime::Placeholder,
+            process: ProcessRuntime::NamedMutex,
+            control: ControlRuntime::NamedPipes,
             tray: TrayRuntime::Placeholder,
             diagnostics: DiagnosticsRuntime::WindowsFile,
             autostart: AutostartRuntime::WindowsRegistry,
@@ -65,6 +65,8 @@ fn linux_and_windows_start_only_their_selected_components() {
             .collect::<Vec<_>>(),
         [
             ComponentKind::WindowSystem,
+            ComponentKind::Process,
+            ComponentKind::Control,
             ComponentKind::Diagnostics,
             ComponentKind::Autostart,
         ]
