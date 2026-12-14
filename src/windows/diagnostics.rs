@@ -3,10 +3,12 @@
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
-use crate::effects::diagnostics::{Clock, DiagnosticSink, Diagnostics as DiagnosticsEffect};
+use crate::effects::diagnostics::{
+    DiagnosticSink, Diagnostics as DiagnosticsEffect, LocalTimeFormatter, TimeSource,
+};
 
 pub const LOG_LIMIT: u64 = 1_048_576;
 
@@ -29,11 +31,7 @@ pub fn log_path(local_app_data: Option<std::ffi::OsString>) -> Option<PathBuf> {
 }
 
 fn is_absolute_path(path: &Path) -> bool {
-    if is_drive_path(path) {
-        true
-    } else {
-        path.is_absolute()
-    }
+    is_drive_absolute_path(path) || path.is_absolute()
 }
 
 fn is_drive_path(path: &Path) -> bool {
@@ -41,6 +39,26 @@ fn is_drive_path(path: &Path) -> bool {
         .as_bytes()
         .get(1)
         .is_some_and(|separator| *separator == b':')
+}
+
+fn is_drive_absolute_path(path: &Path) -> bool {
+    let value = path.to_string_lossy();
+    let bytes = value.as_bytes();
+    bytes.first().is_some_and(u8::is_ascii_alphabetic)
+        && bytes.get(1) == Some(&b':')
+        && matches!(bytes.get(2), Some(b'/' | b'\\'))
+}
+
+#[cfg(test)]
+mod path_tests {
+    use super::*;
+
+    #[test]
+    fn drive_relative_paths_are_not_absolute() {
+        assert!(!is_absolute_path(Path::new(r"C:relative\wcenter.log")));
+        assert!(is_absolute_path(Path::new(r"C:\absolute\wcenter.log")));
+        assert!(is_absolute_path(Path::new(r"C:/absolute/wcenter.log")));
+    }
 }
 
 pub trait FileEffect {
@@ -100,8 +118,10 @@ impl FileEffect for StdFileEffect {
 pub struct WindowsDiagnostics<F = StdFileEffect> {
     path: Option<PathBuf>,
     files: F,
-    clock: Clock,
+    now: TimeSource,
+    format_local_time: LocalTimeFormatter,
     fallback: DiagnosticSink,
+    rotation: Mutex<()>,
 }
 
 impl WindowsDiagnostics<StdFileEffect> {
@@ -109,8 +129,10 @@ impl WindowsDiagnostics<StdFileEffect> {
         Self {
             path: log_path(std::env::var_os("LOCALAPPDATA")),
             files: StdFileEffect,
-            clock: Arc::new(local_timestamp),
+            now: Arc::new(SystemTime::now),
+            format_local_time: Arc::new(format_local_timestamp),
             fallback: Arc::new(stderr_diagnostic),
+            rotation: Mutex::new(()),
         }
     }
 }
@@ -119,19 +141,22 @@ impl<F: FileEffect> WindowsDiagnostics<F> {
     pub fn with_effects(
         path: Option<PathBuf>,
         files: F,
-        clock: Clock,
+        now: TimeSource,
+        format_local_time: LocalTimeFormatter,
         fallback: DiagnosticSink,
     ) -> Self {
         Self {
             path,
             files,
-            clock,
+            now,
+            format_local_time,
             fallback,
+            rotation: Mutex::new(()),
         }
     }
 
     pub fn diagnostic(&self, message: &str) {
-        let timestamp = (self.clock)();
+        let timestamp = (self.format_local_time)((self.now)());
         let entry = format!("[{timestamp}] {message}\n");
         (self.fallback)(&entry);
         if let Some(path) = &self.path {
@@ -160,6 +185,10 @@ impl<F: FileEffect> WindowsDiagnostics<F> {
         let parent = path.parent().ok_or_else(|| {
             std::io::Error::new(std::io::ErrorKind::InvalidInput, "log path has no parent")
         })?;
+        let _guard = self
+            .rotation
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
         self.files.create_dir_all(parent)?;
         let older = older_path(path);
         let current_len = self.files.metadata_len(path)?.unwrap_or(0);
@@ -172,7 +201,7 @@ impl<F: FileEffect> WindowsDiagnostics<F> {
         if self
             .files
             .metadata_len(&older)?
-            .is_some_and(|len| len > LOG_LIMIT)
+            .is_some_and(|length| length > LOG_LIMIT)
         {
             self.files.remove_file(&older)?;
         }
@@ -315,17 +344,49 @@ pub fn local_timestamp() -> String {
 fn format_local_timestamp(now: SystemTime) -> String {
     #[cfg(target_os = "windows")]
     {
-        let _ = now;
-        unsafe {
-            use windows_sys::Win32::Foundation::SYSTEMTIME;
-            use windows_sys::Win32::System::SystemInformation::GetLocalTime;
-            let mut time = std::mem::zeroed::<SYSTEMTIME>();
-            GetLocalTime(&mut time);
-            return format!(
-                "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
-                time.wYear, time.wMonth, time.wDay, time.wHour, time.wMinute, time.wSecond
-            );
+        use windows_sys::Win32::Foundation::{FILETIME, SYSTEMTIME};
+        use windows_sys::Win32::System::Time::FileTimeToSystemTime;
+
+        let duration = match now.duration_since(SystemTime::UNIX_EPOCH) {
+            Ok(duration) => duration,
+            Err(_) => {
+                return "1970-01-01 00:00:00".into();
+            }
+        };
+        const WINDOWS_EPOCH_OFFSET_SECONDS: u64 = 11_644_473_600;
+        const TICKS_PER_SECOND: u64 = 10_000_000;
+        let ticks = duration
+            .as_secs()
+            .saturating_add(WINDOWS_EPOCH_OFFSET_SECONDS)
+            .saturating_mul(TICKS_PER_SECOND)
+            .saturating_add(u64::from(duration.subsec_nanos() / 100));
+        let filetime = FILETIME {
+            dwLowDateTime: ticks as u32,
+            dwHighDateTime: (ticks >> 32) as u32,
+        };
+        let mut system_time = SYSTEMTIME::default();
+        // SAFETY: both pointers refer to initialized, writable storage.
+        if unsafe { FileTimeToSystemTime(&filetime, &mut system_time) } == 0 {
+            return "1970-01-01 00:00:00".into();
         }
+        let mut time_zone = windows_sys::Win32::System::Time::TIME_ZONE_INFORMATION::default();
+        let mut local = SYSTEMTIME::default();
+        // SAFETY: all pointers refer to initialized, writable storage.
+        let converted = unsafe {
+            windows_sys::Win32::System::Time::GetTimeZoneInformation(&mut time_zone);
+            windows_sys::Win32::System::Time::SystemTimeToTzSpecificLocalTime(
+                &time_zone,
+                &system_time,
+                &mut local,
+            )
+        };
+        if converted == 0 {
+            return "1970-01-01 00:00:00".into();
+        }
+        format!(
+            "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+            local.wYear, local.wMonth, local.wDay, local.wHour, local.wMinute, local.wSecond
+        )
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -441,6 +502,10 @@ mod tests {
         )
     }
 
+    fn test_now() -> SystemTime {
+        SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_797_222_896)
+    }
+
     fn diagnostics(
         files: MemoryFiles,
         fallback: DiagnosticSink,
@@ -450,7 +515,8 @@ mod tests {
                 r"C:\Users\Test\AppData\Local\wcenter\logs\wcenter.log",
             )),
             files,
-            Arc::new(|| "2026-12-14 12:34:56".into()),
+            Arc::new(test_now),
+            Arc::new(|_| "2026-12-14 04:34:56".into()),
             fallback,
         )
     }
@@ -497,14 +563,49 @@ mod tests {
         );
         assert_eq!(log_path(None), None);
         assert_eq!(log_path(Some("relative".into())), None);
+        assert_eq!(log_path(Some(r"C:relative".into())), None);
     }
 
     #[test]
-    fn timestamp_fallback_is_a_stable_local_calendar_shape() {
-        assert_eq!(
-            format_local_timestamp(SystemTime::UNIX_EPOCH),
-            "1970-01-01 00:00:00"
+    fn timestamp_conversion_uses_the_injected_instant() {
+        let later = test_now() + std::time::Duration::from_secs(86_400);
+        assert_ne!(
+            format_local_timestamp(test_now()),
+            format_local_timestamp(later)
         );
+    }
+
+    #[test]
+    fn diagnostic_writes_use_the_injected_instant_and_formatter() {
+        let files = MemoryFiles::default();
+        let (fallback, messages) = recording_fallback();
+        let logger = WindowsDiagnostics::with_effects(
+            None,
+            files,
+            Arc::new(test_now),
+            Arc::new(|time| {
+                format!(
+                    "injected:{}",
+                    time.duration_since(SystemTime::UNIX_EPOCH)
+                        .expect("test instant follows Unix epoch")
+                        .as_secs()
+                )
+            }),
+            fallback,
+        );
+
+        logger.diagnostic("entry");
+
+        assert_eq!(
+            *messages.lock().expect("fallback mutex"),
+            ["[injected:1797222896] entry\n"]
+        );
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn injected_instant_is_formatted_as_utc_on_non_windows_hosts() {
+        assert_eq!(format_local_timestamp(test_now()), "2026-12-14 04:34:56");
     }
 
     #[test]
@@ -520,7 +621,8 @@ mod tests {
         let logger = WindowsDiagnostics::with_effects(
             Some(path.clone()),
             files,
-            Arc::new(|| "2026-12-14 12:34:56".into()),
+            Arc::new(test_now),
+            Arc::new(|_| "2026-12-14 04:34:56".into()),
             Arc::new(|_| {}),
         );
 
@@ -533,8 +635,44 @@ mod tests {
         );
         assert_eq!(
             files.get(&path).expect("current log"),
-            b"[2026-12-14 12:34:56] entry\n"
+            b"[2026-12-14 04:34:56] entry\n"
         );
+        assert_eq!(files.len(), 2);
+    }
+
+    #[test]
+    fn concurrent_rotation_keeps_both_logs_bounded_and_retained() {
+        let path = PathBuf::from(r"C:\logs\wcenter.log");
+        let older = older_path(&path);
+        let files = MemoryFiles::default();
+        {
+            let mut files = files.files.lock().expect("file mutex");
+            files.insert(path.clone(), vec![b'x'; LOG_LIMIT as usize - 40]);
+            files.insert(older.clone(), b"old\n".to_vec());
+        }
+        let logger = Arc::new(WindowsDiagnostics::with_effects(
+            Some(path.clone()),
+            files,
+            Arc::new(test_now),
+            Arc::new(|_| "2026-12-14 04:34:56".into()),
+            Arc::new(|_| {}),
+        ));
+
+        let threads = (0..2)
+            .map(|_| {
+                let logger = Arc::clone(&logger);
+                std::thread::spawn(move || logger.diagnostic("entry"))
+            })
+            .collect::<Vec<_>>();
+        for thread in threads {
+            thread.join().expect("diagnostic thread");
+        }
+
+        let files = logger.files.files.lock().expect("file mutex");
+        let current = files.get(&path).expect("current log");
+        let previous = files.get(&older).expect("previous log");
+        assert!(current.len() <= LOG_LIMIT as usize);
+        assert!(previous.len() <= LOG_LIMIT as usize);
         assert_eq!(files.len(), 2);
     }
 
@@ -553,7 +691,8 @@ mod tests {
         let logger = WindowsDiagnostics::with_effects(
             Some(path.clone()),
             files,
-            Arc::new(|| "2026-12-14 12:34:56".into()),
+            Arc::new(test_now),
+            Arc::new(|_| "2026-12-14 04:34:56".into()),
             Arc::new(|_| {}),
         );
 
@@ -565,7 +704,7 @@ mod tests {
         assert!(files.get(&extra).is_none());
         assert_eq!(
             files.get(&path).expect("current log"),
-            b"new\n[2026-12-14 12:34:56] entry\n"
+            b"new\n[2026-12-14 04:34:56] entry\n"
         );
     }
 
@@ -604,7 +743,8 @@ mod tests {
         let logger = WindowsDiagnostics::with_effects(
             log_path(None),
             files,
-            Arc::new(|| "2026-12-14 12:34:56".into()),
+            Arc::new(test_now),
+            Arc::new(|_| "2026-12-14 04:34:56".into()),
             fallback,
         );
 
@@ -612,7 +752,7 @@ mod tests {
 
         assert_eq!(
             *messages.lock().expect("fallback mutex"),
-            ["[2026-12-14 12:34:56] wcenter started\n"]
+            ["[2026-12-14 04:34:56] wcenter started\n"]
         );
     }
 

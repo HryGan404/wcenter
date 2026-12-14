@@ -23,6 +23,10 @@ pub enum AutostartError {
     Unmanaged(PathBuf),
     #[error("autostart value already exists and is not managed by wcenter: {0}")]
     UnmanagedValue(String),
+    #[error("autostart value changed concurrently and was not modified: {0}")]
+    ConcurrentModification(String),
+    #[error("autostart command exceeds the Windows Run value limit of 260 characters")]
+    CommandTooLong,
     #[error("autostart entry is not a regular file: {}", .0.display())]
     NonRegular(PathBuf),
     #[error("cannot {operation} autostart entry {}: {source}", path.display())]

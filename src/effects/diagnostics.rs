@@ -1,9 +1,12 @@
 use std::sync::Arc;
+use std::time::SystemTime;
 
 use crate::application::TriggerOutcome;
 
 pub type DiagnosticSink = Arc<dyn Fn(&str) + Send + Sync>;
 pub type Clock = Arc<dyn Fn() -> String + Send + Sync>;
+pub type TimeSource = Arc<dyn Fn() -> SystemTime + Send + Sync>;
+pub type LocalTimeFormatter = Arc<dyn Fn(SystemTime) -> String + Send + Sync>;
 
 pub trait Diagnostics {
     fn diagnostic(&self, _message: &str) {}

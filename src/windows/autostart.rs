@@ -5,19 +5,104 @@ use std::path::{Path, PathBuf};
 
 use crate::effects::autostart::{Autostart, AutostartError, WINDOWS_MANAGED_MARKER};
 
-pub trait RegistryEffect {
+pub trait RegistryEffect: Send + Sync {
     fn read(&self, value_name: &str) -> io::Result<Option<String>>;
-    fn write(&self, value_name: &str, command: &str) -> io::Result<()>;
-    fn delete(&self, value_name: &str) -> io::Result<()>;
+
+    /// Compare `value_name` with `expected` while holding the adapter's
+    /// cross-process lock and, when equal, write `replacement`.
+    fn compare_and_write(
+        &self,
+        value_name: &str,
+        expected: Option<&str>,
+        replacement: &str,
+    ) -> io::Result<Result<(), ()>>;
+
+    /// Compare `value_name` with `expected` under the adapter's cross-process
+    /// lock and, when equal, delete it.
+    fn compare_and_delete(
+        &self,
+        value_name: &str,
+        expected: Option<&str>,
+    ) -> io::Result<Result<(), ()>>;
+}
+
+#[cfg(target_os = "windows")]
+struct WindowsHandle(windows_sys::Win32::Foundation::HANDLE);
+
+#[cfg(target_os = "windows")]
+impl Drop for WindowsHandle {
+    fn drop(&mut self) {
+        // SAFETY: this wrapper owns the mutex handle.
+        unsafe {
+            windows_sys::Win32::Foundation::CloseHandle(self.0);
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+struct RegistryLock(WindowsHandle);
+
+#[cfg(target_os = "windows")]
+impl RegistryLock {
+    fn acquire() -> io::Result<Self> {
+        use std::ptr;
+
+        use windows_sys::Win32::Foundation::{WAIT_ABANDONED, WAIT_FAILED, WAIT_OBJECT_0};
+        use windows_sys::Win32::System::Threading::{INFINITE, WaitForSingleObject};
+
+        let name = wide(LOCK_NAME);
+        // SAFETY: the name is NUL-terminated UTF-16 and all output pointers are valid.
+        let handle = unsafe {
+            windows_sys::Win32::System::Threading::CreateMutexW(ptr::null(), 0, name.as_ptr())
+        };
+        if handle.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let key = WindowsHandle(handle);
+        // SAFETY: this thread owns a valid mutex handle.
+        let result = unsafe { WaitForSingleObject(key.0, INFINITE) };
+        if result != WAIT_OBJECT_0 && result != WAIT_ABANDONED {
+            return Err(if result == WAIT_FAILED {
+                io::Error::last_os_error()
+            } else {
+                io::Error::other(format!(
+                    "unexpected autostart registry wait result: {result}"
+                ))
+            });
+        }
+        Ok(Self(key))
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for RegistryLock {
+    fn drop(&mut self) {
+        // SAFETY: this thread acquired the mutex with WaitForSingleObject.
+        unsafe {
+            windows_sys::Win32::System::Threading::ReleaseMutex(self.0.0);
+        }
+    }
 }
 
 pub const VALUE_NAME: &str = "wcenter";
+pub const RUN_VALUE_LIMIT: usize = 260;
+#[cfg(any(target_os = "windows", test))]
+const REGISTRY_ERROR_SUCCESS: u32 = 0;
+#[cfg(any(target_os = "windows", test))]
+const REGISTRY_ERROR_FILE_NOT_FOUND: u32 = 2;
+#[cfg(any(target_os = "windows", test))]
+const REGISTRY_ERROR_MORE_DATA: u32 = 234;
+#[cfg(any(target_os = "windows", test))]
+const REGISTRY_REG_SZ: u32 = 1;
 #[cfg(target_os = "windows")]
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 
+#[cfg(target_os = "windows")]
+const LOCK_NAME: &str = r"Local\wcenter-windows-autostart";
+
 pub struct WindowsAutostart<R> {
     registry: R,
-    current_executable: PathBuf,
+    current_executable: Result<PathBuf, io::Error>,
 }
 
 #[cfg(target_os = "windows")]
@@ -25,6 +110,13 @@ pub struct CurrentUserRun;
 
 impl<R> WindowsAutostart<R> {
     pub fn new(registry: R, current_executable: PathBuf) -> Self {
+        Self {
+            registry,
+            current_executable: Ok(current_executable),
+        }
+    }
+
+    pub fn from_current_executable(registry: R, current_executable: io::Result<PathBuf>) -> Self {
         Self {
             registry,
             current_executable,
@@ -35,7 +127,17 @@ impl<R> WindowsAutostart<R> {
 #[cfg(target_os = "windows")]
 impl WindowsAutostart<CurrentUserRun> {
     pub fn from_environment() -> Self {
-        Self::new(CurrentUserRun, std::env::current_exe().unwrap_or_default())
+        let current_executable = std::env::current_exe().and_then(|path| {
+            if is_absolute_windows_path(&path) {
+                Ok(path)
+            } else {
+                Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "current executable path is not absolute",
+                ))
+            }
+        });
+        Self::from_current_executable(CurrentUserRun, current_executable)
     }
 }
 
@@ -44,11 +146,9 @@ impl RegistryEffect for CurrentUserRun {
     fn read(&self, value_name: &str) -> io::Result<Option<String>> {
         use std::ptr;
 
-        use windows_sys::Win32::Foundation::{
-            ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_SUCCESS,
-        };
+        use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
         use windows_sys::Win32::System::Registry::{
-            HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, REG_SZ, RegOpenKeyExW, RegQueryValueExW,
+            HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, RegOpenKeyExW, RegQueryValueExW,
         };
 
         let subkey = wide(RUN_KEY);
@@ -71,49 +171,32 @@ impl RegistryEffect for CurrentUserRun {
             return Err(io::Error::from_raw_os_error(result as i32));
         }
         let key = RegistryKey(key);
-        let mut kind = REG_SZ;
-        let mut bytes = Vec::<u8>::new();
-        loop {
-            let mut length = u32::try_from(bytes.len())
-                .map_err(|_| io::Error::other("registry value is too large"))?;
-            let data = if bytes.is_empty() {
-                ptr::null_mut()
-            } else {
-                bytes.as_mut_ptr()
-            };
-            // SAFETY: `key` is open; `data` is null for sizing or points to
-            // `length` writable bytes.
-            let result = unsafe {
+        read_registry_value(|data, length, kind| {
+            // SAFETY: `key` is open; `data` is null for the sizing query or
+            // points to exactly `length` writable bytes.
+            unsafe {
                 RegQueryValueExW(
                     key.0,
                     name.as_ptr(),
                     ptr::null(),
-                    &mut kind,
-                    data,
-                    &mut length,
+                    kind,
+                    data.map_or(ptr::null_mut(), |data| data.as_mut_ptr()),
+                    length,
                 )
-            };
-            match result {
-                ERROR_SUCCESS => {
-                    if kind != REG_SZ {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "wcenter autostart value is not REG_SZ",
-                        ));
-                    }
-                    bytes.truncate(length as usize);
-                    return Ok(Some(decode_utf16(&bytes)?));
-                }
-                ERROR_MORE_DATA => bytes.resize(length as usize, 0),
-                ERROR_FILE_NOT_FOUND => return Ok(None),
-                error => {
-                    return Err(io::Error::from_raw_os_error(error as i32));
-                }
             }
-        }
+        })
     }
 
-    fn write(&self, value_name: &str, value: &str) -> io::Result<()> {
+    fn compare_and_write(
+        &self,
+        value_name: &str,
+        expected: Option<&str>,
+        replacement: &str,
+    ) -> io::Result<Result<(), ()>> {
+        let _lock = RegistryLock::acquire()?;
+        if self.read(value_name)?.as_deref() != expected {
+            return Ok(Err(()));
+        }
         use windows_sys::Win32::Foundation::ERROR_SUCCESS;
         use windows_sys::Win32::System::Registry::{
             HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_SZ, RegCreateKeyExW, RegSetValueExW,
@@ -140,7 +223,7 @@ impl RegistryEffect for CurrentUserRun {
             return Err(io::Error::from_raw_os_error(result as i32));
         }
         let key = RegistryKey(key);
-        let data = encode_utf16(value);
+        let data = encode_utf16(replacement);
         // SAFETY: the key is open and the data slice covers `cbdata` bytes.
         let result = unsafe {
             RegSetValueExW(
@@ -154,13 +237,24 @@ impl RegistryEffect for CurrentUserRun {
             )
         };
         if result == ERROR_SUCCESS {
-            Ok(())
+            Ok(Ok(()))
         } else {
             Err(io::Error::from_raw_os_error(result as i32))
         }
     }
 
-    fn delete(&self, value_name: &str) -> io::Result<()> {
+    fn compare_and_delete(
+        &self,
+        value_name: &str,
+        expected: Option<&str>,
+    ) -> io::Result<Result<(), ()>> {
+        let _lock = RegistryLock::acquire()?;
+        if self.read(value_name)?.as_deref() != expected {
+            return Ok(Err(()));
+        }
+        if expected.is_none() {
+            return Ok(Ok(()));
+        }
         use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
         use windows_sys::Win32::System::Registry::{
             HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, RegDeleteValueW, RegOpenKeyExW,
@@ -180,7 +274,7 @@ impl RegistryEffect for CurrentUserRun {
             )
         };
         if result == ERROR_FILE_NOT_FOUND {
-            return Ok(());
+            return Ok(Ok(()));
         }
         if result != ERROR_SUCCESS {
             return Err(io::Error::from_raw_os_error(result as i32));
@@ -189,7 +283,7 @@ impl RegistryEffect for CurrentUserRun {
         // SAFETY: the key is open and the value name is NUL-terminated.
         let result = unsafe { RegDeleteValueW(key.0, name.as_ptr()) };
         if result == ERROR_SUCCESS || result == ERROR_FILE_NOT_FOUND {
-            Ok(())
+            Ok(Ok(()))
         } else {
             Err(io::Error::from_raw_os_error(result as i32))
         }
@@ -208,36 +302,55 @@ impl<R: RegistryEffect> Autostart for WindowsAutostart<R> {
     }
 
     fn enable(&self) -> Result<(), AutostartError> {
-        if !self.current_executable.is_absolute() {
+        let current_executable = self.current_executable.as_ref().map_err(|error| {
+            AutostartError::CurrentExecutable(io::Error::new(error.kind(), error.to_string()))
+        })?;
+        if !is_absolute_windows_path(current_executable) {
             return Err(AutostartError::ExecutableNotAbsolute(
-                self.current_executable.clone(),
+                current_executable.clone(),
             ));
         }
-        if let Some(command) = self.read_value()? {
-            if parse_managed_command(&command).is_none() {
+        let previous = self.read_value()?;
+        if let Some(command) = &previous {
+            if parse_managed_command(command).is_none() {
                 return Err(AutostartError::UnmanagedValue(VALUE_NAME.into()));
             }
         }
-        self.registry
-            .write(VALUE_NAME, &managed_command(&self.current_executable))
+        let replacement = managed_command(current_executable);
+        if replacement.chars().count() > RUN_VALUE_LIMIT {
+            return Err(AutostartError::CommandTooLong);
+        }
+        let changed = self
+            .registry
+            .compare_and_write(VALUE_NAME, previous.as_deref(), &replacement)
             .map_err(|source| AutostartError::Registry {
                 operation: "write",
                 source,
-            })
+            })?;
+        if changed.is_err() {
+            return Err(AutostartError::ConcurrentModification(VALUE_NAME.into()));
+        }
+        Ok(())
     }
 
     fn disable(&self) -> Result<(), AutostartError> {
-        if let Some(command) = self.read_value()? {
-            if parse_managed_command(&command).is_none() {
+        let previous = self.read_value()?;
+        if let Some(command) = &previous {
+            if parse_managed_command(command).is_none() {
                 return Err(AutostartError::UnmanagedValue(VALUE_NAME.into()));
             }
         }
-        self.registry
-            .delete(VALUE_NAME)
+        let changed = self
+            .registry
+            .compare_and_delete(VALUE_NAME, previous.as_deref())
             .map_err(|source| AutostartError::Registry {
                 operation: "delete",
                 source,
-            })
+            })?;
+        if changed.is_err() {
+            return Err(AutostartError::ConcurrentModification(VALUE_NAME.into()));
+        }
+        Ok(())
     }
 }
 
@@ -252,6 +365,54 @@ impl<R: RegistryEffect> WindowsAutostart<R> {
     }
 }
 
+#[cfg(any(target_os = "windows", test))]
+fn read_registry_value<F>(mut query: F) -> io::Result<Option<String>>
+where
+    F: FnMut(Option<&mut [u8]>, &mut u32, &mut u32) -> u32,
+{
+    let mut kind = REGISTRY_REG_SZ;
+    let mut length = 0;
+    let sizing_result = query(None, &mut length, &mut kind);
+    match sizing_result {
+        REGISTRY_ERROR_SUCCESS => {}
+        REGISTRY_ERROR_FILE_NOT_FOUND => return Ok(None),
+        error => return Err(io::Error::from_raw_os_error(error as i32)),
+    }
+    if kind != REGISTRY_REG_SZ {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "wcenter autostart value is not REG_SZ",
+        ));
+    }
+    let mut bytes = vec![
+        0;
+        usize::try_from(length).map_err(|_| {
+            io::Error::other("registry value size is not representable on this platform")
+        })?
+    ];
+    loop {
+        let mut data_length = u32::try_from(bytes.len())
+            .map_err(|_| io::Error::other("registry value is too large"))?;
+        let data = (!bytes.is_empty()).then_some(bytes.as_mut_slice());
+        let result = query(data, &mut data_length, &mut kind);
+        match result {
+            REGISTRY_ERROR_SUCCESS => {
+                if kind != REGISTRY_REG_SZ {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "wcenter autostart value is not REG_SZ",
+                    ));
+                }
+                bytes.truncate(data_length as usize);
+                return Ok(Some(decode_utf16(&bytes)?));
+            }
+            REGISTRY_ERROR_MORE_DATA => bytes.resize(data_length as usize, 0),
+            REGISTRY_ERROR_FILE_NOT_FOUND => return Ok(None),
+            error => return Err(io::Error::from_raw_os_error(error as i32)),
+        }
+    }
+}
+
 fn managed_command(current_executable: &Path) -> String {
     let executable = current_executable.to_string_lossy().replace('"', "\"\"");
     format!("\"{executable}\" {WINDOWS_MANAGED_MARKER}")
@@ -262,7 +423,18 @@ fn parse_managed_command(command: &str) -> Option<PathBuf> {
     let suffix = format!("\" {WINDOWS_MANAGED_MARKER}");
     let executable = rest.strip_suffix(&suffix)?.replace("\"\"", "\"");
     let path = PathBuf::from(executable);
-    path.is_absolute().then_some(path)
+    is_absolute_windows_path(&path).then_some(path)
+}
+
+fn is_absolute_windows_path(path: &Path) -> bool {
+    if path.is_absolute() {
+        return true;
+    }
+    let value = path.to_string_lossy();
+    let bytes = value.as_bytes();
+    bytes.first().is_some_and(u8::is_ascii_alphabetic)
+        && bytes.get(1) == Some(&b':')
+        && matches!(bytes.get(2), Some(b'/' | b'\\'))
 }
 
 #[cfg(target_os = "windows")]
@@ -358,16 +530,33 @@ mod tests {
             Ok(self.value.lock().expect("registry mutex").clone())
         }
 
-        fn write(&self, value_name: &str, value: &str) -> io::Result<()> {
+        fn compare_and_write(
+            &self,
+            value_name: &str,
+            expected: Option<&str>,
+            replacement: &str,
+        ) -> io::Result<Result<(), ()>> {
             assert_eq!(value_name, VALUE_NAME);
-            *self.value.lock().expect("registry mutex") = Some(value.into());
-            Ok(())
+            let mut value = self.value.lock().expect("registry mutex");
+            if value.as_deref() != expected {
+                return Ok(Err(()));
+            }
+            *value = Some(replacement.into());
+            Ok(Ok(()))
         }
 
-        fn delete(&self, value_name: &str) -> io::Result<()> {
+        fn compare_and_delete(
+            &self,
+            value_name: &str,
+            expected: Option<&str>,
+        ) -> io::Result<Result<(), ()>> {
             assert_eq!(value_name, VALUE_NAME);
-            *self.value.lock().expect("registry mutex") = None;
-            Ok(())
+            let mut value = self.value.lock().expect("registry mutex");
+            if value.as_deref() != expected {
+                return Ok(Err(()));
+            }
+            *value = None;
+            Ok(Ok(()))
         }
     }
 
@@ -380,8 +569,7 @@ mod tests {
         let registry = &autostart.registry;
         assert!(!autostart.status().expect("autostart is initially off"));
         autostart.enable().expect("enable autostart");
-        let command = registry
-            .read(VALUE_NAME)
+        let command = RegistryEffect::read(registry, VALUE_NAME)
             .expect("read registry")
             .expect("managed value");
         assert_eq!(
@@ -390,7 +578,7 @@ mod tests {
         );
         assert!(autostart.status().expect("autostart is enabled"));
         assert_eq!(
-            registry.read(VALUE_NAME).expect("read registry"),
+            RegistryEffect::read(registry, VALUE_NAME).expect("read registry"),
             Some(command)
         );
     }
@@ -480,8 +668,147 @@ mod tests {
                 if path == Path::new("relative/wcenter.exe")
         ));
         assert_eq!(
-            autostart.registry.read(VALUE_NAME).expect("read registry"),
+            RegistryEffect::read(&autostart.registry, VALUE_NAME).expect("read registry"),
             None
+        );
+    }
+
+    #[test]
+    fn enable_reports_a_failed_current_executable_lookup_instead_of_using_a_relative_path() {
+        let autostart = WindowsAutostart::from_current_executable(
+            MemoryRegistry::default(),
+            Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "current executable unavailable",
+            )),
+        );
+
+        assert!(matches!(
+            autostart.enable(),
+            Err(AutostartError::CurrentExecutable(error))
+                if error.kind() == io::ErrorKind::NotFound
+        ));
+        assert_eq!(
+            RegistryEffect::read(&autostart.registry, VALUE_NAME).expect("read registry"),
+            None
+        );
+    }
+
+    #[test]
+    fn managed_command_rejects_a_drive_relative_path() {
+        assert_eq!(
+            parse_managed_command("\"C:relative\\wcenter.exe\" --wcenter-managed-autostart"),
+            None
+        );
+    }
+
+    #[test]
+    fn enable_rejects_a_run_command_over_the_windows_limit_without_writing_it() {
+        let executable = path_with_command_len(RUN_VALUE_LIMIT + 1);
+        let autostart = WindowsAutostart::new(MemoryRegistry::default(), executable);
+
+        assert!(matches!(
+            autostart.enable(),
+            Err(AutostartError::CommandTooLong)
+        ));
+        assert_eq!(
+            RegistryEffect::read(&autostart.registry, VALUE_NAME).expect("read registry"),
+            None
+        );
+    }
+
+    #[test]
+    fn enable_accepts_a_run_command_at_the_windows_limit() {
+        let executable = path_with_command_len(RUN_VALUE_LIMIT);
+        assert_eq!(
+            managed_command(&executable).chars().count(),
+            RUN_VALUE_LIMIT
+        );
+        let autostart = WindowsAutostart::new(MemoryRegistry::default(), executable);
+
+        autostart.enable().expect("write a command at the limit");
+    }
+
+    #[derive(Default)]
+    struct ChangingRegistry {
+        value: std::sync::Mutex<Option<String>>,
+        initial: Option<String>,
+    }
+
+    impl ChangingRegistry {
+        fn with_initial(initial: Option<String>) -> Self {
+            Self {
+                value: std::sync::Mutex::new(initial.clone()),
+                initial,
+            }
+        }
+    }
+
+    impl RegistryEffect for ChangingRegistry {
+        fn read(&self, _value_name: &str) -> io::Result<Option<String>> {
+            Ok(self.initial.clone())
+        }
+
+        fn compare_and_write(
+            &self,
+            _value_name: &str,
+            _expected: Option<&str>,
+            _replacement: &str,
+        ) -> io::Result<Result<(), ()>> {
+            *self.value.lock().expect("registry mutex") = Some("\"C:\\other.exe\" --flag".into());
+            Ok(Err(()))
+        }
+
+        fn compare_and_delete(
+            &self,
+            _value_name: &str,
+            _expected: Option<&str>,
+        ) -> io::Result<Result<(), ()>> {
+            Ok(Err(()))
+        }
+    }
+
+    #[test]
+    fn enable_reports_when_the_value_changes_between_inspection_and_write() {
+        let temp = TemporaryDirectory::new("concurrent-write");
+        let executable = temp.executable();
+        let autostart = WindowsAutostart::new(ChangingRegistry::default(), executable.clone());
+
+        assert!(matches!(
+            autostart.enable(),
+            Err(AutostartError::ConcurrentModification(value)) if value == VALUE_NAME
+        ));
+        assert_eq!(
+            autostart
+                .registry
+                .value
+                .lock()
+                .expect("registry mutex")
+                .as_deref(),
+            Some("\"C:\\other.exe\" --flag")
+        );
+    }
+
+    #[test]
+    fn disable_reports_when_the_value_changes_before_delete() {
+        let temp = TemporaryDirectory::new("concurrent-delete");
+        let executable = temp.executable();
+        let autostart = WindowsAutostart::new(
+            ChangingRegistry::with_initial(Some(path_command(&executable))),
+            executable,
+        );
+
+        assert!(matches!(
+            autostart.disable(),
+            Err(AutostartError::ConcurrentModification(value)) if value == VALUE_NAME
+        ));
+        assert!(
+            autostart
+                .registry
+                .value
+                .lock()
+                .expect("registry mutex")
+                .is_some()
         );
     }
 
@@ -502,6 +829,80 @@ mod tests {
     }
 
     #[test]
+    fn registry_size_query_success_still_performs_the_data_query() {
+        let command = managed_command(Path::new(r"C:\Program Files\wcenter.exe"));
+        let encoded = command
+            .encode_utf16()
+            .chain([0])
+            .flat_map(u16::to_le_bytes)
+            .collect::<Vec<_>>();
+        let mut queries = 0;
+
+        let read = read_registry_value(|data, length, kind| {
+            queries += 1;
+            *kind = REGISTRY_REG_SZ;
+            match queries {
+                1 => {
+                    assert!(data.is_none(), "the sizing query must use a null buffer");
+                    *length = encoded.len() as u32;
+                    REGISTRY_ERROR_SUCCESS
+                }
+                2 => {
+                    let data = data.expect("the data query must receive allocated storage");
+                    assert_eq!(data.len(), encoded.len());
+                    data.copy_from_slice(&encoded);
+                    *length = encoded.len() as u32;
+                    REGISTRY_ERROR_SUCCESS
+                }
+                _ => panic!("registry value required more than two queries"),
+            }
+        })
+        .expect("read registry value");
+
+        assert_eq!(read.as_deref(), Some(command.as_str()));
+        assert_eq!(queries, 2);
+    }
+
+    #[test]
+    fn registry_growing_value_is_retried_after_more_data() {
+        let command = managed_command(Path::new(r"C:\Program Files\wcenter.exe"));
+        let encoded = command
+            .encode_utf16()
+            .chain([0])
+            .flat_map(u16::to_le_bytes)
+            .collect::<Vec<_>>();
+        let mut queries = 0;
+
+        let read = read_registry_value(|data, length, kind| {
+            queries += 1;
+            *kind = REGISTRY_REG_SZ;
+            match queries {
+                1 => {
+                    assert!(data.is_none());
+                    *length = 8;
+                    REGISTRY_ERROR_SUCCESS
+                }
+                2 => {
+                    assert_eq!(data.expect("initial data buffer").len(), 8);
+                    *length = encoded.len() as u32;
+                    REGISTRY_ERROR_MORE_DATA
+                }
+                3 => {
+                    let data = data.expect("resized data buffer");
+                    data.copy_from_slice(&encoded);
+                    *length = encoded.len() as u32;
+                    REGISTRY_ERROR_SUCCESS
+                }
+                _ => panic!("unexpected registry query"),
+            }
+        })
+        .expect("read registry value");
+
+        assert_eq!(read.as_deref(), Some(command.as_str()));
+        assert_eq!(queries, 3);
+    }
+
+    #[test]
     fn disable_removes_only_a_managed_value_and_is_idempotent() {
         let temp = TemporaryDirectory::new("disable");
         let executable = temp.executable();
@@ -510,7 +911,7 @@ mod tests {
 
         autostart.disable().expect("disable autostart");
         assert_eq!(
-            autostart.registry.read(VALUE_NAME).expect("read registry"),
+            RegistryEffect::read(&autostart.registry, VALUE_NAME).expect("read registry"),
             None
         );
         autostart.disable().expect("disable is idempotent");
@@ -530,5 +931,11 @@ mod tests {
 
     fn path_command(path: &Path) -> String {
         managed_command(path)
+    }
+
+    fn path_with_command_len(command_len: usize) -> PathBuf {
+        let fixed = 3 + WINDOWS_MANAGED_MARKER.chars().count();
+        let path_len = command_len - fixed;
+        PathBuf::from(format!(r"C:\{}", "x".repeat(path_len - 3)))
     }
 }
