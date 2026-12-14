@@ -152,7 +152,9 @@ def append_blocked_notes(path: Path, gate: AcceptanceGate) -> None:
 
 SECTION = "## Windows 11 x64"
 HTML_TAG = re.compile(r"<[^>]+>")
-ATX_HEADING = re.compile(r"^(?P<marks>#{1,6})[ \t]+(?P<text>.*?)[ \t]*#*[ \t]*$")
+ATX_HEADING = re.compile(
+    r"^ {0,3}(?P<marks>#{1,6})[ \t]+(?P<text>.*?)[ \t]*#*[ \t]*$"
+)
 FENCE = re.compile(r"^ {0,3}(?P<fence>`{3,}|~{3,})(?P<info>.*)$")
 HTML_HEADING = re.compile(
     r"^ {0,3}<h(?P<level>[1-6])(?:[ \t][^>]*)?>(?P<text>.*?)</h(?P=level)>[ \t]*$",

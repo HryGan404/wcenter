@@ -284,6 +284,55 @@ class WindowsReleaseGateTest(unittest.TestCase):
             self.assertIn("Appendix\n========\n\nKeep.", text)
             self.assertIn("## Windows 11 x64", text)
 
+    def test_atx_indentation_uses_commonmark_space_limit(self) -> None:
+        module = load_module()
+        for spaces in (1, 2, 3):
+            with self.subTest(spaces=spaces):
+                with tempfile.TemporaryDirectory() as directory:
+                    notes = Path(directory) / "release-notes.md"
+                    prefix = " " * spaces
+                    notes.write_text(
+                        f"{prefix}## Windows 11 x64\n\nForged claim.\n\n"
+                        "## Appendix\n\nKeep.\n",
+                        encoding="utf-8",
+                    )
+                    module.append_blocked_notes(
+                        notes, module.AcceptanceGate(False, None)
+                    )
+                    text = notes.read_text(encoding="utf-8")
+                    self.assertNotIn("Forged claim.", text)
+                    self.assertIn("## Windows 11 x64", text)
+                    self.assertIn("## Appendix\n\nKeep.", text)
+
+    def test_four_space_atx_heading_is_code_not_heading(self) -> None:
+        module = load_module()
+        with tempfile.TemporaryDirectory() as directory:
+            notes = Path(directory) / "release-notes.md"
+            notes.write_text(
+                "    ## Windows 11 x64\n\n"
+                "    Supported claim in indented code.\n",
+                encoding="utf-8",
+            )
+            module.append_blocked_notes(notes, module.AcceptanceGate(False, None))
+            text = notes.read_text(encoding="utf-8")
+            self.assertIn("    ## Windows 11 x64", text)
+            self.assertIn("    Supported claim in indented code.", text)
+            self.assertIn("## Windows 11 x64", text)
+
+    def test_tab_indented_heading_is_not_interpreted_as_heading(self) -> None:
+        module = load_module()
+        with tempfile.TemporaryDirectory() as directory:
+            notes = Path(directory) / "release-notes.md"
+            notes.write_text(
+                "\t## Windows 11 x64\n\nTabbed claim.\n",
+                encoding="utf-8",
+            )
+            module.append_blocked_notes(notes, module.AcceptanceGate(False, None))
+            text = notes.read_text(encoding="utf-8")
+            self.assertIn("\t## Windows 11 x64", text)
+            self.assertIn("Tabbed claim.", text)
+            self.assertIn("## Windows 11 x64", text)
+
     def test_fenced_and_inline_code_windows_text_is_not_a_heading(self) -> None:
         module = load_module()
         with tempfile.TemporaryDirectory() as directory:
