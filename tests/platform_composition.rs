@@ -29,7 +29,7 @@ fn windows_state_adapters_replace_only_the_implemented_placeholders() {
             window_system: WindowSystemRuntime::Win32,
             process: ProcessRuntime::NamedMutex,
             control: ControlRuntime::NamedPipes,
-            tray: TrayRuntime::Placeholder,
+            tray: TrayRuntime::NativeNotificationArea,
             diagnostics: DiagnosticsRuntime::WindowsFile,
             autostart: AutostartRuntime::WindowsRegistry,
         }
@@ -67,6 +67,7 @@ fn linux_and_windows_start_only_their_selected_components() {
             ComponentKind::WindowSystem,
             ComponentKind::Process,
             ComponentKind::Control,
+            ComponentKind::Tray,
             ComponentKind::Diagnostics,
             ComponentKind::Autostart,
         ]
@@ -82,5 +83,17 @@ fn windows_composition_reports_the_resident_runtime_capability() {
     assert_eq!(
         startup_capability(Platform::Windows),
         StartupCapability::ResidentDaemon
+    );
+}
+
+#[test]
+fn windows_tray_is_native_while_linux_tray_remains_status_notifier() {
+    assert_eq!(
+        choose_platform(Platform::Windows).tray,
+        TrayRuntime::NativeNotificationArea
+    );
+    assert_eq!(
+        choose_platform(Platform::Linux).tray,
+        TrayRuntime::StatusNotifier
     );
 }

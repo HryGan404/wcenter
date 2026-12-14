@@ -1,5 +1,7 @@
 //! Windows resident composition for the first usable Trigger path.
 
+#[cfg(target_os = "windows")]
+use crate::application::Response;
 use crate::application::{ApplicationService, Request, RunState};
 #[cfg(target_os = "windows")]
 use crate::effects::diagnostics::Diagnostics;
@@ -22,6 +24,7 @@ pub enum RuntimeError {
 pub enum RuntimeEvent {
     Hotkey,
     Control(Request),
+    TrayTaskbarCreated,
     ControlBytes {
         bytes: Vec<u8>,
         reply: mpsc::Sender<Vec<u8>>,
@@ -37,6 +40,16 @@ pub struct MessageLoop<W> {
     service: ApplicationService<W>,
     #[cfg(target_os = "windows")]
     message_window: Option<crate::windows::hotkey::MessageWindowHandle>,
+    tray_state: Option<crate::windows::tray::MenuModel>,
+}
+
+pub trait RuntimeDriver {
+    fn dispatch(&mut self, event: RuntimeEvent) -> bool;
+    fn tray_request(
+        &self,
+        action: crate::windows::tray::MenuAction,
+    ) -> Result<Request, crate::windows::tray::TrayServiceError>;
+    fn update_tray_menu(&mut self, tray: &mut dyn TraySurface) -> std::io::Result<()>;
 }
 
 impl<W> MessageLoop<W>
@@ -48,6 +61,7 @@ where
             service,
             #[cfg(target_os = "windows")]
             message_window: None,
+            tray_state: None,
         }
     }
 
@@ -61,7 +75,30 @@ where
         Self {
             service,
             message_window: Some(message_window),
+            tray_state: None,
         }
+    }
+
+    pub fn with_tray_state(mut self, tray_state: crate::windows::tray::MenuModel) -> Self {
+        self.tray_state = Some(tray_state);
+        self
+    }
+
+    pub fn tray_state(&self) -> Option<&crate::windows::tray::MenuModel> {
+        self.tray_state.as_ref()
+    }
+
+    pub fn sync_tray(&mut self, tray: &mut dyn TraySurface) -> std::io::Result<()> {
+        let Some(model) = &self.tray_state else {
+            return Ok(());
+        };
+        if tray.render(model).is_err() {
+            self.refresh_tray_state();
+            if let Some(model) = &self.tray_state {
+                tray.render(model)?;
+            }
+        }
+        Ok(())
     }
 
     pub fn service(&self) -> &ApplicationService<W> {
@@ -78,8 +115,10 @@ where
             }
             RuntimeEvent::Control(request) => {
                 let _ = self.service.request(request);
+                self.refresh_tray_state();
                 !self.service.shutdown().requested()
             }
+            RuntimeEvent::TrayTaskbarCreated => true,
             RuntimeEvent::ControlBytes { bytes, reply } => {
                 let response = crate::windows::control::dispatch_bytes(&self.service, &bytes);
                 let _ = reply.send(response);
@@ -94,11 +133,53 @@ where
         }
     }
 
+    fn refresh_tray_state(&mut self) {
+        if self.tray_state.is_none() {
+            return;
+        }
+        if let Ok(model) = crate::windows::tray::MenuModel::from_service(&self.service) {
+            self.tray_state = Some(model);
+        }
+    }
+
     fn stop_message_loop(&self) {
         #[cfg(target_os = "windows")]
         if let Some(message_window) = &self.message_window {
             let _ = message_window.stop_loop();
         }
+    }
+}
+
+pub trait TraySurface {
+    fn render(&mut self, model: &crate::windows::tray::MenuModel) -> std::io::Result<()>;
+}
+
+impl<F> TraySurface for F
+where
+    F: FnMut(&crate::windows::tray::MenuModel) -> std::io::Result<()>,
+{
+    fn render(&mut self, model: &crate::windows::tray::MenuModel) -> std::io::Result<()> {
+        self(model)
+    }
+}
+
+impl<W> RuntimeDriver for MessageLoop<W>
+where
+    W: crate::system::WindowSystem,
+{
+    fn dispatch(&mut self, event: RuntimeEvent) -> bool {
+        MessageLoop::dispatch(self, event)
+    }
+
+    fn tray_request(
+        &self,
+        action: crate::windows::tray::MenuAction,
+    ) -> Result<Request, crate::windows::tray::TrayServiceError> {
+        crate::windows::tray::request_from_service(&self.service, action)
+    }
+
+    fn update_tray_menu(&mut self, tray: &mut dyn TraySurface) -> std::io::Result<()> {
+        MessageLoop::sync_tray(self, tray)
     }
 }
 
@@ -246,9 +327,10 @@ pub fn run() -> Result<(), RuntimeError> {
     };
     let native =
         RuntimeNative::new(control_only).map_err(|error| RuntimeError::Startup(error.0))?;
+    let autostart = Arc::new(WindowsAutostart::<CurrentUserRun>::from_environment());
     let service = ApplicationService::with_effects(
         WindowsWindowSystem::new(native),
-        WindowsAutostart::<CurrentUserRun>::from_environment(),
+        Arc::clone(&autostart),
         diagnostics.clone(),
         Arc::default(),
     );
@@ -273,8 +355,38 @@ pub fn run() -> Result<(), RuntimeError> {
         }
     };
     service.started();
+    let initial_tray_status = service.request(Request::Status);
+    let initial_tray_state = match initial_tray_status {
+        Ok(Response::Status { state, autostart }) => {
+            Some(crate::windows::tray::MenuModel::new(state, autostart))
+        }
+        Ok(_) => None,
+        Err(error) => {
+            diagnostics.tray_error(&format!(
+                "failed to read the initial tray state; continuing without tray: {error}"
+            ));
+            None
+        }
+    };
+    let mut tray = crate::windows::tray::initialize(
+        suffix.as_deref().unwrap_or("prod"),
+        initial_tray_state.as_ref(),
+        diagnostics.as_ref(),
+    );
+    if let (Some((tray, _)), Some(initial_tray_state)) =
+        (tray.as_mut(), initial_tray_state.as_ref())
+    {
+        let _ = tray.sync(initial_tray_state);
+    }
     let mut message_loop = MessageLoop::with_message_window(service, message_window.handle());
-    let result = message_window.run(|event| message_loop.dispatch(event));
+    if let Some(initial_tray_state) = initial_tray_state {
+        message_loop = message_loop.with_tray_state(initial_tray_state);
+    }
+    let result = if let Some((tray, taskbar_created)) = tray.as_mut() {
+        message_window.run_with_tray(tray, *taskbar_created, &mut message_loop)
+    } else {
+        message_window.run(|event| message_loop.dispatch(event))
+    };
     let mut ipc = std::sync::Mutex::new(ipc);
     if let Some(hotkey) = &mut hotkey {
         cleanup_quit_sequence(hotkey, &mut ipc, &mut singleton, |step, error| {
@@ -582,6 +694,94 @@ mod tests {
             ]
         );
         assert!(registration.is_registered());
+    }
+
+    #[test]
+    fn tray_actions_and_presentation_use_the_same_service_and_live_state() {
+        let service = crate::application::ApplicationService::new(
+            WindowsWindowSystem::new(CountingNative::new(Arc::default())),
+            DisabledAutostart,
+        );
+        let initial =
+            crate::windows::tray::MenuModel::from_service(&service).expect("initial menu");
+        let mut message_loop = MessageLoop::new(service).with_tray_state(initial);
+        let rendered = Arc::new(Mutex::new(Vec::new()));
+        let mut presentation = {
+            let rendered = Arc::clone(&rendered);
+            move |model: &crate::windows::tray::MenuModel| -> std::io::Result<()> {
+                rendered.lock().expect("rendered mutex").push(model.clone());
+                Ok(())
+            }
+        };
+
+        assert!(message_loop.dispatch(RuntimeEvent::Control(Request::Pause)));
+        let _ = message_loop.sync_tray(&mut presentation);
+        assert_eq!(
+            rendered
+                .lock()
+                .expect("rendered mutex")
+                .last()
+                .expect("rendered")
+                .items[0]
+                .label,
+            "Resume"
+        );
+        assert!(message_loop.dispatch(RuntimeEvent::Control(Request::Resume)));
+        let _ = message_loop.sync_tray(&mut presentation);
+        assert_eq!(
+            rendered
+                .lock()
+                .expect("rendered mutex")
+                .last()
+                .expect("rendered")
+                .items[0]
+                .label,
+            "Pause"
+        );
+        assert_eq!(message_loop.service().state(), RunState::Active);
+    }
+
+    #[test]
+    fn taskbar_recovery_keeps_service_identity_and_does_not_change_hotkey_or_tray_shape() {
+        let service = crate::application::ApplicationService::new(
+            WindowsWindowSystem::new(CountingNative::new(Arc::default())),
+            DisabledAutostart,
+        );
+        let initial = crate::windows::tray::MenuModel::new(service.state(), false);
+        let mut message_loop = MessageLoop::new(service).with_tray_state(initial);
+        let service_ptr = message_loop.service() as *const _;
+        let rendered = Arc::new(Mutex::new(Vec::new()));
+        let mut presentation = {
+            let rendered = Arc::clone(&rendered);
+            move |model: &crate::windows::tray::MenuModel| -> std::io::Result<()> {
+                rendered.lock().expect("rendered mutex").push(model.clone());
+                Ok(())
+            }
+        };
+
+        assert!(message_loop.dispatch(RuntimeEvent::TrayTaskbarCreated));
+        let _ = message_loop.sync_tray(&mut presentation);
+        assert_eq!(message_loop.service() as *const _, service_ptr);
+        assert_eq!(message_loop.service().state(), RunState::Active);
+        assert_eq!(
+            *rendered.lock().expect("rendered mutex"),
+            [crate::windows::tray::MenuModel::new(
+                RunState::Active,
+                false
+            )]
+        );
+    }
+
+    #[test]
+    fn failed_tray_initialization_degradation_does_not_change_loop_availability() {
+        let service = crate::application::ApplicationService::new(
+            WindowsWindowSystem::new(CountingNative::new(Arc::default())),
+            DisabledAutostart,
+        );
+        let mut message_loop = MessageLoop::new(service);
+        assert!(message_loop.dispatch(RuntimeEvent::Hotkey));
+        assert!(message_loop.dispatch(RuntimeEvent::Control(Request::Pause)));
+        assert_eq!(message_loop.service().state(), RunState::Paused);
     }
 
     #[test]

@@ -318,6 +318,214 @@ impl MessageWindow {
             }
         }
     }
+
+    pub fn run_with_tray<T>(
+        &self,
+        tray: &mut T,
+        taskbar_created: u32,
+        runtime: &mut dyn crate::windows::runtime::RuntimeDriver,
+    ) -> Result<(), HotkeyStartupError>
+    where
+        T: TrayWindow + crate::windows::runtime::TraySurface,
+    {
+        use crate::windows::runtime::RuntimeEvent;
+        use crate::windows::tray::{ShellEvent, shell_event};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            DispatchMessageW, GetMessageW, MSG, TranslateMessage, WM_HOTKEY,
+        };
+
+        loop {
+            let mut message = MSG::default();
+            // SAFETY: message points to valid writable storage.
+            let result = unsafe { GetMessageW(&mut message, std::ptr::null_mut(), 0, 0) };
+            if result <= 0 {
+                if result == -1 {
+                    return Err(HotkeyStartupError::Other(format!(
+                        "failed to read the wcenter message loop: {}",
+                        std::io::Error::last_os_error()
+                    )));
+                }
+                return Ok(());
+            }
+            if message.message == WM_HOTKEY
+                && message.wParam == TRIGGER_ID as usize
+                && message.hwnd == self.hwnd
+            {
+                if !runtime.dispatch(RuntimeEvent::Hotkey) {
+                    return Ok(());
+                }
+                let _ = runtime.update_tray_menu(tray);
+                continue;
+            }
+            if message.message == crate::windows::runtime::CONTROL_MESSAGE
+                && message.hwnd == self.hwnd
+            {
+                if message.wParam == usize::MAX {
+                    // SAFETY: post_bytes transferred one Box<RuntimeEvent>.
+                    let event = unsafe { *Box::from_raw(message.lParam as *mut RuntimeEvent) };
+                    if !runtime.dispatch(event) {
+                        return Ok(());
+                    }
+                    let _ = runtime.update_tray_menu(tray);
+                    continue;
+                }
+                if let Some(request) = crate::windows::runtime::control_request(message.wParam) {
+                    if !runtime.dispatch(RuntimeEvent::Control(request)) {
+                        return Ok(());
+                    }
+                    let _ = runtime.update_tray_menu(tray);
+                    continue;
+                }
+            }
+            if let Some(event) = shell_event(
+                message.message,
+                taskbar_created,
+                tray.hwnd(),
+                tray.callback_message(),
+                message.hwnd as usize,
+                message.lParam,
+            ) {
+                match event {
+                    ShellEvent::IconCallback(_) => {
+                        if !dispatch_tray_action(tray, runtime)? {
+                            return Ok(());
+                        }
+                        let _ = runtime.update_tray_menu(tray);
+                    }
+                    ShellEvent::TaskbarCreated => {
+                        if !dispatch_taskbar_created(tray, runtime)? {
+                            return Ok(());
+                        }
+                        let _ = runtime.update_tray_menu(tray);
+                    }
+                }
+                continue;
+            }
+            // SAFETY: GetMessageW initialized message for this thread.
+            unsafe {
+                TranslateMessage(&message);
+                DispatchMessageW(&message);
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub trait TrayWindow {
+    fn hwnd(&self) -> usize;
+    fn callback_message(&self) -> u32;
+    fn choose_action(&mut self) -> std::io::Result<Option<crate::windows::tray::MenuAction>>;
+    fn recreate_icon(&mut self) -> std::io::Result<()>;
+}
+
+#[cfg(target_os = "windows")]
+pub fn dispatch_tray_action<T, R>(tray: &mut T, runtime: &mut R) -> Result<bool, HotkeyStartupError>
+where
+    T: TrayWindow + crate::windows::runtime::TraySurface,
+    R: crate::windows::runtime::RuntimeDriver + ?Sized,
+{
+    let action = tray
+        .choose_action()
+        .map_err(|error| HotkeyStartupError::Other(error.to_string()))?;
+    if let Some(action) = action {
+        let request = runtime
+            .tray_request(action)
+            .map_err(|error| HotkeyStartupError::Other(error.to_string()))?;
+        if !runtime.dispatch(crate::windows::runtime::RuntimeEvent::Control(request)) {
+            return Ok(false);
+        }
+    }
+    runtime
+        .update_tray_menu(tray)
+        .map_err(|error| HotkeyStartupError::Other(error.to_string()))?;
+    Ok(true)
+}
+
+#[cfg(any(target_os = "windows", test))]
+pub fn apply_tray_click<T, R>(tray: &mut T, runtime: &mut R, event: u32) -> Result<bool, String>
+where
+    T: TrayClick,
+    R: crate::windows::runtime::RuntimeDriver + ?Sized,
+{
+    if crate::windows::tray::classify_icon_callback(event).is_none() {
+        return Ok(true);
+    }
+    let action = tray.choose_action().map_err(|error| error.to_string())?;
+    let Some(action) = action else {
+        return Ok(true);
+    };
+    let request = runtime
+        .tray_request(action)
+        .map_err(|error| error.to_string())?;
+    let keep_running = runtime.dispatch(crate::windows::runtime::RuntimeEvent::Control(request));
+    Ok(keep_running)
+}
+
+pub trait TrayClick {
+    fn choose_action(&mut self) -> std::io::Result<Option<crate::windows::tray::MenuAction>>;
+}
+
+#[cfg(target_os = "windows")]
+pub fn dispatch_taskbar_created<T, R>(
+    tray: &mut T,
+    runtime: &mut R,
+) -> Result<bool, HotkeyStartupError>
+where
+    T: TrayWindow + crate::windows::runtime::TraySurface,
+    R: crate::windows::runtime::RuntimeDriver + ?Sized,
+{
+    tray.recreate_icon()
+        .map_err(|error| HotkeyStartupError::Other(error.to_string()))?;
+    let keep_running = runtime.dispatch(crate::windows::runtime::RuntimeEvent::TrayTaskbarCreated);
+    runtime
+        .update_tray_menu(tray)
+        .map_err(|error| HotkeyStartupError::Other(error.to_string()))?;
+    Ok(keep_running)
+}
+
+#[cfg(any(target_os = "windows", test))]
+pub fn apply_taskbar_created<T, R>(
+    tray: &mut T,
+    runtime: &mut R,
+    registered_taskbar_created: u32,
+    message: u32,
+) -> Result<Option<bool>, String>
+where
+    T: TrayIcon,
+    R: crate::windows::runtime::RuntimeDriver + ?Sized,
+{
+    if crate::windows::tray::classify_shell_message(message, registered_taskbar_created)
+        != Some(crate::windows::tray::ShellEvent::TaskbarCreated)
+    {
+        return Ok(None);
+    }
+    tray.recreate_icon().map_err(|error| error.to_string())?;
+    Ok(Some(runtime.dispatch(
+        crate::windows::runtime::RuntimeEvent::TrayTaskbarCreated,
+    )))
+}
+
+pub trait TrayIcon {
+    fn recreate_icon(&mut self) -> std::io::Result<()>;
+}
+
+#[cfg(target_os = "windows")]
+impl TrayWindow for crate::windows::tray::WindowsTray {
+    fn hwnd(&self) -> usize {
+        crate::windows::tray::WindowsTray::hwnd(self) as usize
+    }
+
+    fn callback_message(&self) -> u32 {
+        crate::windows::tray::WindowsTray::callback_message(self)
+    }
+
+    fn choose_action(&mut self) -> std::io::Result<Option<crate::windows::tray::MenuAction>> {
+        crate::windows::tray::WindowsTray::choose_action(self)
+    }
+
+    fn recreate_icon(&mut self) -> std::io::Result<()> {
+        crate::windows::tray::WindowsTray::rebuild_icon(self)
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -513,6 +721,7 @@ impl Drop for MessageWindow {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::application::Request;
 
     #[test]
     fn fixed_trigger_uses_control_alt_c_without_auto_repeat() {
@@ -554,5 +763,114 @@ mod tests {
         }
         assert_eq!(control_request(usize::MAX), None);
         assert_eq!(control_command(Request::Trigger), None);
+    }
+
+    struct FakeTray {
+        action: Option<crate::windows::tray::MenuAction>,
+        icon_rebuilds: usize,
+    }
+
+    impl TrayClick for FakeTray {
+        fn choose_action(&mut self) -> std::io::Result<Option<crate::windows::tray::MenuAction>> {
+            Ok(self.action)
+        }
+    }
+
+    impl TrayIcon for FakeTray {
+        fn recreate_icon(&mut self) -> std::io::Result<()> {
+            self.icon_rebuilds += 1;
+            Ok(())
+        }
+    }
+
+    struct FakeRuntime {
+        requests: Vec<Request>,
+        events: Vec<&'static str>,
+        model: crate::windows::tray::MenuModel,
+    }
+
+    impl crate::windows::runtime::RuntimeDriver for FakeRuntime {
+        fn dispatch(&mut self, event: crate::windows::runtime::RuntimeEvent) -> bool {
+            match event {
+                crate::windows::runtime::RuntimeEvent::Control(request) => {
+                    self.requests.push(request);
+                    if request == Request::Pause {
+                        self.model = crate::windows::tray::MenuModel::new(
+                            crate::application::RunState::Paused,
+                            false,
+                        );
+                    }
+                    self.events.push("control");
+                }
+                crate::windows::runtime::RuntimeEvent::TrayTaskbarCreated => {
+                    self.events.push("taskbar-created")
+                }
+                _ => self.events.push("other"),
+            }
+            true
+        }
+
+        fn tray_request(
+            &self,
+            action: crate::windows::tray::MenuAction,
+        ) -> Result<Request, crate::windows::tray::TrayServiceError> {
+            Ok(crate::windows::tray::request_for_action(
+                action,
+                if self.model.items[0].label == "Pause" {
+                    crate::application::RunState::Active
+                } else {
+                    crate::application::RunState::Paused
+                },
+                false,
+            ))
+        }
+
+        fn update_tray_menu(
+            &mut self,
+            _tray: &mut dyn crate::windows::runtime::TraySurface,
+        ) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn tray_click_delegates_to_a_runtime_control_request() {
+        let mut tray = FakeTray {
+            action: Some(crate::windows::tray::MenuAction::TogglePause),
+            icon_rebuilds: 0,
+        };
+        let model =
+            crate::windows::tray::MenuModel::new(crate::application::RunState::Active, false);
+        let mut runtime = FakeRuntime {
+            requests: Vec::new(),
+            events: Vec::new(),
+            model: model.clone(),
+        };
+        assert_eq!(apply_tray_click(&mut tray, &mut runtime, 0x0202), Ok(true));
+        assert_eq!(runtime.requests, [Request::Pause]);
+        assert_eq!(runtime.model.items[0].label, "Resume");
+    }
+
+    #[test]
+    fn taskbar_recovery_recreates_only_the_icon() {
+        let mut tray = FakeTray {
+            action: None,
+            icon_rebuilds: 0,
+        };
+        let mut runtime = FakeRuntime {
+            requests: Vec::new(),
+            events: Vec::new(),
+            model: crate::windows::tray::MenuModel::new(
+                crate::application::RunState::Active,
+                false,
+            ),
+        };
+        assert_eq!(
+            apply_taskbar_created(&mut tray, &mut runtime, 0xC123, 0xC123),
+            Ok(Some(true))
+        );
+        assert_eq!(tray.icon_rebuilds, 1);
+        assert_eq!(runtime.events, ["taskbar-created"]);
+        assert!(runtime.requests.is_empty());
     }
 }

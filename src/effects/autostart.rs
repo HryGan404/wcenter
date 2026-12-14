@@ -51,3 +51,20 @@ pub trait Autostart {
     fn enable(&self) -> Result<(), AutostartError>;
     fn disable(&self) -> Result<(), AutostartError>;
 }
+
+impl<T> Autostart for std::sync::Arc<T>
+where
+    T: Autostart + ?Sized,
+{
+    fn status(&self) -> Result<bool, AutostartError> {
+        (**self).status()
+    }
+
+    fn enable(&self) -> Result<(), AutostartError> {
+        (**self).enable()
+    }
+
+    fn disable(&self) -> Result<(), AutostartError> {
+        (**self).disable()
+    }
+}
