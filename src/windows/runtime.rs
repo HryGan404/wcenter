@@ -264,17 +264,7 @@ mod tests {
             Ok(Some(NativeForegroundWindow {
                 handle: 7,
                 identity: NativeWindowHandle(7),
-                state: NativeWindowFacts {
-                    current_process: false,
-                    visible: true,
-                    top_level: true,
-                    minimized: false,
-                    maximized: false,
-                    owned: false,
-                    tool_window: false,
-                    no_activate: false,
-                    dialog: false,
-                },
+                state: NativeWindowFacts::APPLICATION,
             }))
         }
 
@@ -485,17 +475,7 @@ mod tests {
             Ok(Some(NativeForegroundWindow {
                 handle: 7,
                 identity: NativeWindowHandle(7),
-                state: NativeWindowFacts {
-                    current_process: false,
-                    visible: true,
-                    top_level: true,
-                    minimized: false,
-                    maximized: false,
-                    owned: false,
-                    tool_window: false,
-                    no_activate: false,
-                    dialog: false,
-                },
+                state: NativeWindowFacts::APPLICATION,
             }))
         }
 
