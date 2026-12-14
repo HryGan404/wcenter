@@ -23,6 +23,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ github.ref }}
           fetch-depth: 0
       - name: Resolve release tag and record
         id: release
@@ -78,6 +79,7 @@ jobs:
           fi
       - name: Enforce accepted record path on main
         env:
+          RECORD_PATH: ${{ steps.release.outputs.record_path }}
           RECORD_COMMIT: ${{ steps.release.outputs.record_commit }}
           TAG_COMMIT: ${{ steps.release.outputs.tag_commit }}
         run: |
@@ -88,6 +90,10 @@ jobs:
           }
           git merge-base --is-ancestor "$TAG_COMMIT" "$RECORD_COMMIT" || {
             echo "acceptance record commit must not predate the release tag" >&2
+            exit 1
+          }
+          git show "origin/main:${RECORD_PATH}" >/dev/null || {
+            echo "acceptance record path must exist on main" >&2
             exit 1
           }
       - name: Download internal Windows artifact from tag release run
@@ -132,10 +138,10 @@ jobs:
           fi
           gh run download "$run_id" \
             --name windows-build-internal \
-            --dir windows-dist
+            --dir dist
           version=${TAG_NAME#v}
           python3 ./scripts/check-windows-artifacts.py \
-            --dist windows-dist \
+            --dist dist \
             --version "$version" \
             --check-cli
           printf 'version=%s\n' "$version" >> "$GITHUB_OUTPUT"
@@ -152,7 +158,7 @@ jobs:
           fi
           version=${RELEASE_TAG#v}
           python3 ./scripts/check-windows-artifacts.py \
-            --dist windows-dist \
+            --dist dist \
             --version "$version" \
             --acceptance-record "$RECORD_PATH" \
             --release-tag "$RELEASE_TAG" \
@@ -160,7 +166,8 @@ jobs:
             --evidence-root "$GITHUB_WORKSPACE" \
             --write-manifest
           python3 ./scripts/windows-release.py verify-artifact-manifest \
-            --manifest windows-dist/windows-x64-build.json \
+            --manifest dist/windows-x64-build.json \
+            --release-tag "$RELEASE_TAG" \
             --release-commit "$RELEASE_COMMIT"
       - name: Upload accepted Windows artifacts
         env:
@@ -172,16 +179,16 @@ jobs:
             --jq '.assets[].name' >/tmp/windows-release-assets.txt
           state=$(python3 ./scripts/windows-release.py verify-release-assets \
             --kind windows \
-            --local-dir windows-dist \
+            --local-dir dist \
             --remote-names /tmp/windows-release-assets.txt \
             --release-tag "$TAG_NAME" \
             --release-commit "${{ steps.release.outputs.tag_commit }}")
           if [[ "$state" == "windows-assets-absent" ]]; then
             gh release upload "$TAG_NAME" \
-              windows-dist/wcenter-*-windows-x64.exe \
-              windows-dist/wcenter-*-windows-x64.msi \
-              windows-dist/windows-x64-SHA256SUMS \
-              windows-dist/windows-x64-build.json
+              dist/wcenter-*-windows-x64.exe \
+              dist/wcenter-*-windows-x64.msi \
+              dist/windows-x64-SHA256SUMS \
+              dist/windows-x64-build.json
           elif [[ "$state" == "windows-assets-verified" ]]; then
             echo "Existing Windows Release assets already match the verified build"
           else
@@ -191,7 +198,7 @@ jobs:
           gh release view "$TAG_NAME" --json assets \
             --jq '.assets[].name' >/tmp/windows-release-assets.txt
           (
-            cd windows-dist
+            cd dist
             for asset in wcenter-*-windows-x64.exe \
               wcenter-*-windows-x64.msi \
               windows-x64-SHA256SUMS \
@@ -218,7 +225,7 @@ jobs:
           )
           python3 ./scripts/windows-release.py verify-release-assets \
             --kind windows \
-            --local-dir windows-dist \
+            --local-dir dist \
             --remote-dir "$verify_dir" \
             --remote-names /tmp/windows-release-assets.txt \
             --release-tag "$TAG_NAME" \

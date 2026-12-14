@@ -70,6 +70,14 @@ SEMVER_TAG = re.compile(
     r"v(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)"
     r"(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?"
 )
+PHYSICAL_ACCEPTANCE = re.compile(
+    r"(?P<record>[^@\s]+)@(?P<tag>v(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)"
+    r"(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?)@(?P<commit>[0-9a-f]{40})"
+)
+LINUX_DEB = re.compile(
+    r"wcenter_(?P<version>(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)"
+    r"(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?)_amd64\.deb"
+)
 
 
 def commands() -> set[str]:
@@ -143,17 +151,46 @@ def append_blocked_notes(path: Path, gate: AcceptanceGate) -> None:
 
 
 SECTION = "## Windows 11 x64"
-SECTION_HEADING = re.compile(rf"^{re.escape(SECTION)}[ \t]*$")
-LEVEL_TWO_HEADING = re.compile(r"^## [^#].*$")
+HTML_TAG = re.compile(r"<[^>]+>")
+ATX_HEADING = re.compile(r"^(?P<marks>#{1,6})[ \t]+(?P<text>.*?)[ \t]*#*[ \t]*$")
 FENCE = re.compile(r"^ {0,3}(?P<fence>`{3,}|~{3,})(?P<info>.*)$")
+HTML_HEADING = re.compile(
+    r"^ {0,3}<h(?P<level>[1-6])(?:[ \t][^>]*)?>(?P<text>.*?)</h(?P=level)>[ \t]*$",
+    re.IGNORECASE,
+)
+SETEXT_UNDERLINE = re.compile(r"^ {0,3}(?P<marks>=+|-+)[ \t]*$")
 
 
-def heading_ranges(text: str) -> list[tuple[int, int, str]]:
-    headings: list[tuple[int, int, str]] = []
+def normalized_heading_text(text: str) -> str:
+    plain = HTML_TAG.sub("", text)
+    plain = re.sub(r"[*_~`]+", "", plain)
+    return " ".join(plain.split()).casefold()
+
+
+def heading_level_and_text(
+    line: str,
+    following: str | None = None,
+) -> tuple[int, str] | None:
+    atx = ATX_HEADING.fullmatch(line)
+    if atx is not None:
+        return len(atx.group("marks")), atx.group("text")
+    html = HTML_HEADING.fullmatch(line)
+    if html is not None:
+        return int(html.group("level")), html.group("text")
+    if following is not None and line.strip() and not FENCE.fullmatch(line):
+        underline = SETEXT_UNDERLINE.fullmatch(following)
+        if underline is not None:
+            return (1 if underline.group("marks").startswith("=") else 2), line.strip()
+    return None
+
+
+def heading_ranges(text: str) -> list[tuple[int, int, int, str]]:
+    headings: list[tuple[int, int, int, str]] = []
     offset = 0
     fence_character = ""
     fence_length = 0
-    for line in text.splitlines(keepends=True):
+    lines = text.splitlines(keepends=True)
+    for index, line in enumerate(lines):
         content = line.rstrip("\r\n")
         fence = FENCE.match(content)
         if fence is not None:
@@ -167,8 +204,21 @@ def heading_ranges(text: str) -> list[tuple[int, int, str]]:
                     fence_length = 0
             offset += len(line)
             continue
-        if not fence_character and LEVEL_TWO_HEADING.fullmatch(content):
-            headings.append((offset, offset + len(line), content))
+        following = (
+            lines[index + 1].rstrip("\r\n") if index + 1 < len(lines) else None
+        )
+        heading = heading_level_and_text(content, following)
+        if not fence_character and heading is not None:
+            level, heading_text = heading
+            end = offset + len(line)
+            if (
+                following is not None
+                and SETEXT_UNDERLINE.fullmatch(following) is not None
+                and ATX_HEADING.fullmatch(content) is None
+                and HTML_HEADING.fullmatch(content) is None
+            ):
+                end += len(lines[index + 1])
+            headings.append((offset, end, level, heading_text))
         offset += len(line)
     return headings
 
@@ -185,8 +235,8 @@ def rewrite_section(path: Path, body: str) -> None:
     headings = heading_ranges(text)
     target_indices = [
         index
-        for index, (_start, _end, heading) in enumerate(headings)
-        if SECTION_HEADING.fullmatch(heading)
+        for index, (_start, _end, _level, heading) in enumerate(headings)
+        if normalized_heading_text(heading) == "windows 11 x64"
     ]
     if not target_indices:
         separator = "\n\n" if text else ""
@@ -201,12 +251,15 @@ def rewrite_section(path: Path, body: str) -> None:
     between: list[str] = []
     cursor = 0
     for position, target_index in enumerate(target_indices):
-        start = headings[target_index][0]
-        end = (
-            headings[target_index + 1][0]
-            if target_index + 1 < len(headings)
-            else len(text)
-        )
+        start, heading_end, level, _heading = headings[target_index]
+        end = len(text)
+        for next_start, _next_end, next_level, _next_heading in headings[
+            target_index + 1 :
+        ]:
+            if next_level <= level:
+                end = next_start
+                break
+        end = max(end, heading_end)
         if position == 0:
             cursor = end
         else:
@@ -292,14 +345,20 @@ def windows_asset_name(name: str) -> bool:
 
 def local_release_assets(local_dir: Path, kind: str) -> list[str]:
     if kind == "linux":
-        names = sorted(
+        deb_names = sorted(
             path.name
             for path in local_dir.iterdir()
-            if path.is_file() and (path.suffix == ".deb" or path.name == "SHA256SUMS")
+            if path.is_file() and path.name.endswith(".deb")
         )
-        if len([name for name in names if name.endswith(".deb")]) != 1:
+        if len(deb_names) != 1:
             raise ReleaseGateError("local Linux release must contain exactly one deb")
-        if "SHA256SUMS" not in names:
+        match = LINUX_DEB.fullmatch(deb_names[0])
+        if match is None:
+            raise ReleaseGateError(
+                "local Linux deb must be named wcenter_<version>_amd64.deb"
+            )
+        names = sorted([deb_names[0], "SHA256SUMS"])
+        if not (local_dir / "SHA256SUMS").is_file():
             raise ReleaseGateError("local Linux release is missing SHA256SUMS")
         return names
 
@@ -349,12 +408,17 @@ def verify_release_assets(
             + ", ".join(unexpected_windows)
         )
 
-    present = sorted(name for name in local_names if name in remote_names)
+    present_windows = sorted(
+        name for name in remote_names if windows_asset_name(name)
+    )
     if kind == "linux":
-        if present != local_names:
-            missing = sorted(set(local_names) - set(present))
+        actual = sorted(remote_names)
+        allowed = sorted([*local_names, "release-notes.md"])
+        if actual not in (local_names, allowed):
             raise ReleaseGateError(
-                "existing Release is missing Linux assets: " + ", ".join(missing)
+                "existing Linux Release assets must contain exactly "
+                + ", ".join(local_names)
+                + " (and optional release-notes.md)"
             )
         if remote_dir is None:
             raise ReleaseGateError("Linux release verification requires downloaded assets")
@@ -370,9 +434,9 @@ def verify_release_assets(
             raise ReleaseGateError("existing Linux checksum manifest is stale")
         return "linux-assets-verified"
 
-    if not present:
+    if not present_windows:
         return "windows-assets-absent"
-    if len(present) != len(remote_names) or present != local_names:
+    if present_windows != local_names:
         raise ReleaseGateError(
             "existing Windows Release assets are incomplete; refusing to overwrite"
         )
@@ -389,12 +453,16 @@ def verify_release_assets(
             )
     verify_artifact_manifest(
         remote_dir / "windows-x64-build.json",
+        release_tag=release_tag,
         release_commit=release_commit,
     )
     manifest = json.loads(
         (remote_dir / "windows-x64-build.json").read_text(encoding="utf-8")
     )
-    if release_tag not in str(manifest.get("physical_acceptance", "")):
+    match = PHYSICAL_ACCEPTANCE.fullmatch(
+        str(manifest.get("physical_acceptance", ""))
+    )
+    if match is None or match.group("tag") != release_tag:
         raise ReleaseGateError("existing Windows manifest is bound to another tag")
     return "windows-assets-verified"
 
@@ -402,6 +470,7 @@ def verify_release_assets(
 def verify_artifact_manifest(
     path: Path,
     *,
+    release_tag: str,
     release_commit: str,
 ) -> None:
     manifest = json.loads(path.read_text(encoding="utf-8"))
@@ -413,8 +482,13 @@ def verify_artifact_manifest(
         raise ReleaseGateError("promotion manifest label is not Supported")
     if manifest.get("platform") != "Windows 11 x64":
         raise ReleaseGateError("promotion manifest platform is not Windows 11 x64")
-    if not str(manifest.get("physical_acceptance", "")).endswith(
-        f"@{release_commit}"
+    match = PHYSICAL_ACCEPTANCE.fullmatch(
+        str(manifest.get("physical_acceptance", ""))
+    )
+    if (
+        match is None
+        or match.group("tag") != release_tag
+        or match.group("commit") != release_commit
     ):
         raise ReleaseGateError("promotion manifest is not bound to the tag commit")
     artifacts = manifest.get("artifacts")
@@ -445,6 +519,7 @@ def main() -> None:
     assets_parser.add_argument("--release-commit")
     manifest_parser = subcommands.add_parser("verify-artifact-manifest")
     manifest_parser.add_argument("--manifest", required=True, type=Path)
+    manifest_parser.add_argument("--release-tag", required=True)
     manifest_parser.add_argument("--release-commit", required=True)
     arguments = parser.parse_args()
 
@@ -483,6 +558,7 @@ def main() -> None:
         try:
             verify_artifact_manifest(
                 arguments.manifest,
+                release_tag=arguments.release_tag,
                 release_commit=arguments.release_commit,
             )
         except ReleaseGateError as error:

@@ -309,6 +309,30 @@ class ArtifactChecksTest(unittest.TestCase):
             path.write_bytes(chained_msi_bytes(4, entries + 2))
             module.inspect_msi(path)
 
+    def test_win_storage_entry_is_rejected(self) -> None:
+        module = load_module()
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "wcenter-win-storage.msi"
+            data = bytearray(chained_msi_bytes(3, 5))
+            struct.pack_into("<H", data, 0x1E, 9)
+            win_offset = 1024 + 5 * 128
+            data[win_offset + 66] = 1
+            path.write_bytes(data)
+            with self.assertRaisesRegex(module.ArtifactError, "database stream"):
+                module.inspect_msi(path)
+
+    def test_win_stream_entry_is_accepted(self) -> None:
+        module = load_module()
+        data = chained_msi_bytes(3, 5)
+        entries = module.cfb_directory_names(
+            data,
+            list(struct.unpack_from("<128I", data, 512)),
+            1,
+            512,
+            512,
+        )
+        self.assertEqual(entries["Win"], 2)
+
     def test_directory_fat_cycle_is_rejected(self) -> None:
         module = load_module()
         with tempfile.TemporaryDirectory() as directory:

@@ -372,6 +372,21 @@ def main() -> None:
         fail("Release workflow must run the Windows build on windows-latest")
     if "scripts/install-wix.ps1" not in release_workflow:
         fail("Release workflow must install the pinned WiX toolchain")
+    if "path: |\n            dist/wcenter-*-windows-x64.exe" not in release_workflow:
+        fail("Windows artifact upload must flat-map release files under dist")
+    if "target/windows-msi-integration/" in release_workflow:
+        fail("Windows release artifact must not include nested integration logs")
+    for expected in (
+        "--dir dist",
+        "--dist dist",
+        "--manifest dist/windows-x64-build.json",
+        "--local-dir dist",
+        "--release-tag \"$RELEASE_TAG\"",
+    ):
+        if expected not in promotion:
+            fail(f"Windows promotion artifact layout is missing {expected}")
+    if "windows-dist" in promotion:
+        fail("Windows promotion must use the flat dist artifact layout")
 
     integration = (repo / "scripts/windows-msi-integration.ps1").read_text(encoding="utf-8")
     for expected in ("msiexec", "/l*v", "/qn", "upgrade", "uninstall", "Start-Process $installed"):

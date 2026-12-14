@@ -62,7 +62,7 @@ def cfb_directory_names(
     sector_size: int,
     header_size: int,
     expected_directory_sectors: int | None = None,
-) -> list[str]:
+) -> dict[str, int]:
     directory_sectors = cfb_chain(fat, first_directory_sector, "directory")
     if (
         expected_directory_sectors is not None
@@ -105,7 +105,7 @@ def cfb_directory_names(
         raise ArtifactError("compound-file root entry is missing")
     if root[2] != CFB_FREE or root[3] != CFB_FREE:
         raise ArtifactError("compound-file root entry is not a root node")
-    names: list[str] = []
+    entries_by_name: dict[str, int] = {}
     visited: set[int] = set()
     pending = [root[4]]
     while pending:
@@ -121,9 +121,9 @@ def cfb_directory_names(
             raise ArtifactError("compound-file directory tree is too large")
         name, entry_type, left, right, child = entry_name(index)
         if entry_type in {1, 2, 5} and name:
-            names.append(name)
+            entries_by_name[name] = entry_type
         pending.extend((left, right, child))
-    return names
+    return entries_by_name
 
 
 def sha256(path: Path) -> str:
@@ -236,7 +236,7 @@ def inspect_msi(path: Path) -> None:
     first_directory_sector = struct.unpack_from("<I", data, 0x30)[0]
     if first_directory_sector >= 0xFFFFFFFA:
         raise ArtifactError(f"{path.name} has no MSI directory stream")
-    names = cfb_directory_names(
+    entries = cfb_directory_names(
         data,
         fat,
         first_directory_sector,
@@ -244,7 +244,7 @@ def inspect_msi(path: Path) -> None:
         sector_size,
         directory_sector_count if major == 4 else None,
     )
-    if "Win" not in names:
+    if entries.get("Win") != 2:
         raise ArtifactError(f"{path.name} has no Windows Installer database stream")
 
 

@@ -76,7 +76,6 @@ jobs:
             dist/wcenter-*-windows-x64.msi
             dist/windows-x64-SHA256SUMS
             dist/windows-x64-build.json
-            target/windows-msi-integration/*.log
           if-no-files-found: error
 
   build:
@@ -154,10 +153,10 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          assets=(
-            dist/wcenter_*_amd64.deb
-            dist/SHA256SUMS
-          )
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
+          deb="dist/wcenter_${version}_amd64.deb"
+          test -f "$deb"
+          test -f dist/SHA256SUMS
           if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
             existing_dir=$(mktemp -d)
             gh release download "${GITHUB_REF_NAME}" \
@@ -177,7 +176,8 @@ jobs:
             gh release edit "${GITHUB_REF_NAME}" --notes-file "$existing_notes"
           else
             gh release create "${GITHUB_REF_NAME}" \
-              "${assets[@]}" \
+              "$deb" \
+              dist/SHA256SUMS \
               --verify-tag \
               --title "wcenter ${GITHUB_REF_NAME#v}" \
               --notes-file dist/release-notes.md

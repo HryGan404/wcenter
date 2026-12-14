@@ -70,10 +70,12 @@ For each release:
 The release workflow rebuilds from the locked inputs on Ubuntu 22.04, runs the
 same checks, installs and executes the deb, creates `SHA256SUMS`, and only then
 creates the GitHub Release. If the Release already exists, the workflow verifies
-that its Linux asset names, files, and checksum manifest exactly match the local
-build; it never replaces Linux assets. A mismatch fails the workflow. If the
-tag, crate version, README download example, or changelog section disagree, the
-workflow fails before publishing.
+that its asset set is exactly the version-matched Linux deb and `SHA256SUMS`
+(optionally `release-notes.md`), and that downloaded files and checksums match
+the local build. Extra assets, including another version's deb, fail the
+workflow. It never replaces Linux assets. If the tag, crate version, README
+download example, or changelog section disagree, the workflow fails before
+publishing.
 
 Users install the deb with:
 
@@ -105,7 +107,9 @@ The workflow verifies the tag run's Windows job conclusion and unexpired
 artifact, then uploads Windows assets only when none exist. Re-running it
 verifies the same Windows assets byte-for-byte instead of replacing them, and
 rewrites the Windows section of the release notes idempotently. It never touches
-Linux assets. Do not run it merely because hosted Windows CI passed.
+Linux assets. The internal artifact uses one flat `dist` root for the exe, MSI,
+checksum manifest, and build manifest; promotion downloads it to `dist` so those
+exact names remain stable. Do not run it merely because hosted Windows CI passed.
 
 ## AppImage
 
