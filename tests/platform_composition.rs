@@ -1,7 +1,7 @@
 use wcenter::platform::{
-    AutostartRuntime, ControlRuntime, DiagnosticsRuntime, Platform, PlatformComposition,
-    ProcessRuntime, ProviderStart, StartupCapability, TrayRuntime, WindowSystemRuntime,
-    choose_platform, start, startup_capability,
+    AutostartRuntime, ComponentKind, ControlRuntime, DiagnosticsRuntime, Platform,
+    PlatformComposition, ProcessRuntime, ProviderStart, StartupCapability, TrayRuntime,
+    WindowSystemRuntime, choose_platform, start, startup_capability,
 };
 
 #[test]
@@ -21,7 +21,7 @@ fn linux_composition_selects_the_x11_and_session_dbus_runtime() {
 }
 
 #[test]
-fn windows_placeholder_selects_no_unix_runtime_components() {
+fn windows_state_adapters_replace_only_the_implemented_placeholders() {
     assert_eq!(
         choose_platform(Platform::Windows),
         PlatformComposition {
@@ -30,8 +30,8 @@ fn windows_placeholder_selects_no_unix_runtime_components() {
             process: ProcessRuntime::Placeholder,
             control: ControlRuntime::Placeholder,
             tray: TrayRuntime::Placeholder,
-            diagnostics: DiagnosticsRuntime::Placeholder,
-            autostart: AutostartRuntime::Placeholder,
+            diagnostics: DiagnosticsRuntime::WindowsFile,
+            autostart: AutostartRuntime::WindowsRegistry,
         }
     );
 }
@@ -57,10 +57,13 @@ fn linux_and_windows_start_only_their_selected_components() {
 
     assert_eq!(windows.composition, choose_platform(Platform::Windows));
     assert_eq!(windows_started, windows.composition.components());
-    assert!(
+    assert_eq!(
         windows_started
             .iter()
-            .all(|component| component.is_placeholder())
+            .filter(|component| !component.is_placeholder())
+            .map(|component| component.kind)
+            .collect::<Vec<_>>(),
+        [ComponentKind::Diagnostics, ComponentKind::Autostart]
     );
 }
 

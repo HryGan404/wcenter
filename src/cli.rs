@@ -38,6 +38,7 @@ where
         .collect();
     match args.as_slice() {
         [flag] if flag == "--version" => Ok(Command::Version),
+        [flag] if flag == crate::effects::autostart::WINDOWS_MANAGED_MARKER => Ok(Command::Start),
         [] => Ok(Command::Start),
         [command] => match command.as_str() {
             "pause" => Ok(Command::Pause),
@@ -102,6 +103,14 @@ mod tests {
         assert_eq!(
             parse(["wcenter", "status", "extra"]),
             Err(ParseError::InvalidArguments)
+        );
+    }
+
+    #[test]
+    fn managed_autostart_marker_requests_a_normal_start() {
+        assert_eq!(
+            parse(["wcenter", crate::effects::autostart::WINDOWS_MANAGED_MARKER]),
+            Ok(Command::Start)
         );
     }
 

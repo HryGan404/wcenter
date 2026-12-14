@@ -1,6 +1,8 @@
 use std::io;
 use std::path::PathBuf;
 
+pub const WINDOWS_MANAGED_MARKER: &str = "--wcenter-managed-autostart";
+
 #[derive(Debug, thiserror::Error)]
 pub enum AutostartError {
     #[error("cannot determine the autostart configuration path: {0}")]
@@ -19,12 +21,20 @@ pub enum AutostartError {
     ExecutableUnrepresentable,
     #[error("autostart entry already exists and is not managed by wcenter: {}", .0.display())]
     Unmanaged(PathBuf),
+    #[error("autostart value already exists and is not managed by wcenter: {0}")]
+    UnmanagedValue(String),
     #[error("autostart entry is not a regular file: {}", .0.display())]
     NonRegular(PathBuf),
     #[error("cannot {operation} autostart entry {}: {source}", path.display())]
     Io {
         operation: &'static str,
         path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+    #[error("cannot {operation} Windows autostart value: {source}")]
+    Registry {
+        operation: &'static str,
         #[source]
         source: io::Error,
     },
