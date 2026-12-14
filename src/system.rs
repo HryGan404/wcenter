@@ -30,13 +30,61 @@ pub enum Eligibility {
 pub struct NativeWindowFacts {
     pub current_process: bool,
     pub visible: bool,
+    pub cloaked: bool,
     pub top_level: bool,
+    pub nonzero_size: bool,
+    pub frameless: bool,
     pub minimized: bool,
     pub maximized: bool,
+    pub fullscreen: bool,
+    pub snapped: bool,
     pub owned: bool,
     pub tool_window: bool,
     pub no_activate: bool,
     pub dialog: bool,
+    pub shell: WindowShell,
+    pub same_session: bool,
+    pub integrity: IntegrityRelation,
+}
+
+impl NativeWindowFacts {
+    pub const APPLICATION: Self = Self {
+        current_process: false,
+        visible: true,
+        cloaked: false,
+        top_level: true,
+        nonzero_size: true,
+        frameless: false,
+        minimized: false,
+        maximized: false,
+        fullscreen: false,
+        snapped: false,
+        owned: false,
+        tool_window: false,
+        no_activate: false,
+        dialog: false,
+        shell: WindowShell::Application,
+        same_session: true,
+        integrity: IntegrityRelation::Equal,
+    };
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum WindowShell {
+    #[default]
+    Application,
+    ExplorerFile,
+    UwpWinUi,
+    SystemUi,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum IntegrityRelation {
+    #[default]
+    Equal,
+    TargetHigher,
+    TargetLower,
+    Unknown,
 }
 
 pub fn classify_application(facts: &NativeWindowFacts) -> Eligibility {
@@ -44,18 +92,35 @@ pub fn classify_application(facts: &NativeWindowFacts) -> Eligibility {
         Eligibility::Ineligible(SkipReason::SelfWindow)
     } else if !facts.visible {
         Eligibility::Ineligible(SkipReason::Hidden)
+    } else if facts.cloaked {
+        Eligibility::Ineligible(SkipReason::Cloaked)
     } else if !facts.top_level {
         Eligibility::Ineligible(SkipReason::NonNormalType)
+    } else if !facts.nonzero_size {
+        Eligibility::Ineligible(SkipReason::EmptyGeometry)
     } else if facts.minimized {
-        Eligibility::Ineligible(SkipReason::Hidden)
+        Eligibility::Ineligible(SkipReason::Minimized)
     } else if facts.maximized {
         Eligibility::Ineligible(SkipReason::Maximized)
+    } else if facts.fullscreen {
+        Eligibility::Ineligible(SkipReason::Fullscreen)
+    } else if facts.shell == WindowShell::SystemUi {
+        Eligibility::Ineligible(SkipReason::ShellSurface)
     } else if facts.owned {
-        Eligibility::Ineligible(SkipReason::NonNormalType)
-    } else if facts.tool_window || facts.no_activate {
-        Eligibility::Ineligible(SkipReason::Utility)
+        Eligibility::Ineligible(SkipReason::Owned)
     } else if facts.dialog {
         Eligibility::Ineligible(SkipReason::Dialog)
+    } else if facts.tool_window {
+        Eligibility::Ineligible(SkipReason::Utility)
+    } else if facts.no_activate {
+        Eligibility::Ineligible(SkipReason::NoActivate)
+    } else if !facts.same_session {
+        Eligibility::Ineligible(SkipReason::DifferentSession)
+    } else if matches!(
+        facts.integrity,
+        IntegrityRelation::TargetHigher | IntegrityRelation::Unknown
+    ) {
+        Eligibility::Ineligible(SkipReason::PermissionRestricted)
     } else {
         Eligibility::Eligible
     }
@@ -67,9 +132,17 @@ pub enum SkipReason {
     NotInClientList,
     NotMapped,
     Hidden,
+    Minimized,
     Maximized,
+    Cloaked,
+    EmptyGeometry,
     Fullscreen,
     Dialog,
+    Owned,
+    NoActivate,
+    ShellSurface,
+    DifferentSession,
+    PermissionRestricted,
     Desktop,
     Dock,
     Toolbar,

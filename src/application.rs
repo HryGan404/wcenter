@@ -398,16 +398,17 @@ pub fn select_work_area(
         .map(|candidate| (candidate, candidate.rect.intersection_area(outer)))
         .collect::<Vec<_>>();
     by_intersection.sort_by_key(|(candidate, _)| candidate.index);
-    let Some((_, maximum)) = by_intersection
+    let Some(maximum) = by_intersection
         .iter()
-        .max_by_key(|(_, intersection)| *intersection)
+        .map(|(_, intersection)| *intersection)
+        .max()
     else {
         return Err(ServiceError::NoWorkArea);
     };
-    if *maximum > 0 {
+    if maximum > 0 {
         let leaders = by_intersection
             .iter()
-            .filter(|(_, intersection)| intersection == maximum)
+            .filter(|(_, intersection)| *intersection == maximum)
             .map(|(candidate, _)| *candidate)
             .collect::<Vec<_>>();
         if leaders.len() == 1 {
@@ -1593,9 +1594,17 @@ mod tests {
             WindowSkipReason::NotInClientList,
             WindowSkipReason::NotMapped,
             WindowSkipReason::Hidden,
+            WindowSkipReason::Minimized,
             WindowSkipReason::Maximized,
+            WindowSkipReason::Cloaked,
+            WindowSkipReason::EmptyGeometry,
             WindowSkipReason::Fullscreen,
             WindowSkipReason::Dialog,
+            WindowSkipReason::Owned,
+            WindowSkipReason::NoActivate,
+            WindowSkipReason::ShellSurface,
+            WindowSkipReason::DifferentSession,
+            WindowSkipReason::PermissionRestricted,
             WindowSkipReason::Desktop,
             WindowSkipReason::Dock,
             WindowSkipReason::Toolbar,
