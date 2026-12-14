@@ -161,6 +161,30 @@ fn version_output_is_available_without_starting_the_daemon() {
     assert!(output.stderr.is_empty());
 }
 
+#[test]
+fn help_output_is_available_without_starting_the_daemon() {
+    for argument in ["--help", "-h"] {
+        let output = run(&[argument]);
+        assert!(output.status.success(), "{argument}");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            format!("{}\n", wcenter::cli::USAGE)
+        );
+        assert!(output.stderr.is_empty(), "{argument}");
+    }
+}
+
+#[test]
+fn invalid_arguments_print_usage_and_exit_with_code_two() {
+    let output = run(&["center"]);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stdout.is_empty());
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        format!("{}\n", wcenter::cli::USAGE)
+    );
+}
+
 fn wait_with_deadline(child: &mut std::process::Child, label: &str) -> std::process::ExitStatus {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     loop {

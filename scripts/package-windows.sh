@@ -52,7 +52,15 @@ light.exe \
     -out "$dist/$msi_name" \
     "$build_dir/wcenter.wixobj"
 
-sha256sum "$dist/$exe_name" "$dist/$msi_name" >"$dist/SHA256SUMS"
+(
+    cd "$dist"
+    sha256sum "$exe_name" "$msi_name" >windows-x64-SHA256SUMS
+)
+python3 "$repo_root/scripts/check-windows-artifacts.py" \
+    --dist "$dist" \
+    --version "$version" \
+    --check-cli \
+    --write-manifest
 if test "$product_code" != "*" && test -n "${GITHUB_ENV:-}"; then
     printf 'WCENTER_PRODUCT_CODE=%s\n' "$product_code" >>"$GITHUB_ENV"
 fi

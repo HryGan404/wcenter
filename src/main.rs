@@ -119,6 +119,10 @@ fn run_linux(command: Command) -> Result<(), ExitCodeValue> {
             println!("wcenter {}", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
+        Command::Help => {
+            println!("{}", cli::USAGE);
+            Ok(())
+        }
         Command::Start => match daemon::start() {
             Ok(Startup::AlreadyRunning) => {
                 println!("wcenter is already running");
