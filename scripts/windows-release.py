@@ -302,17 +302,57 @@ def append_promoted_section(
     )
 
 
+ENGLISH_NEGATION = re.compile(
+    r"(?i)(?:\bnot\b|\bno\b|n't\b|\bunsupported\b|\bwithout support\b)"
+)
+CHINESE_NEGATION = re.compile(r"(?:不支持|暂不支持|未支持|尚不支持|不在支持范围内)")
+ENGLISH_WINDOWS_SUPPORT = re.compile(
+    r"(?i)^\s*windows\s+11\s+x64\s+"
+    r"(?:is|are)\s+(?:a\s+)?(?:supported(?:\s+platform)?|"
+    r"\*\*supported platform\*\*)[.!?]?\s*$"
+)
+CHINESE_WINDOWS_SUPPORT = re.compile(
+    r"^\s*(?:支持|已支持)\s*Windows\s+11\s+x64[。！？.!?]?\s*$"
+)
+
+
+def normalized_sentences(markdown: str) -> list[str]:
+    text = re.sub(r"!\[([^\]]*)\]\([^)]*\)", r"\1", markdown)
+    text = re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", text)
+    text = re.sub(r"<[^>]+>", " ", text)
+    text = re.sub(r"[`*_~]+", "", text)
+    text = re.sub(r"^\s{0,3}#{1,6}\s+[^\n]*$", "\n", text, flags=re.MULTILINE)
+    text = " ".join(text.split())
+    return [
+        sentence.strip()
+        for sentence in re.split(r"(?<=[.!?。！？])\s*", text)
+        if sentence.strip()
+    ]
+
+
+def has_explicit_windows_support(markdown: str, *, chinese: bool) -> bool:
+    affirmative = CHINESE_WINDOWS_SUPPORT if chinese else ENGLISH_WINDOWS_SUPPORT
+    negation = CHINESE_NEGATION if chinese else ENGLISH_NEGATION
+    sentences = normalized_sentences(markdown)
+    matches = [sentence for sentence in sentences if affirmative.fullmatch(sentence)]
+    ambiguous_negations = [
+        sentence
+        for sentence in sentences
+        if (
+            re.search(r"(?i)\bwindows\b", sentence) is not None
+            and negation.search(sentence) is not None
+        )
+    ]
+    return len(matches) == 1 and not ambiguous_negations
+
+
 def validate_support_wording(root: Path, *, promoted: bool) -> None:
     english = (root / "README.md").read_text(encoding="utf-8")
     chinese = (root / "README.zh-CN.md").read_text(encoding="utf-8")
-    english_supported = re.search(
-        r"(?i)\bWindows\b[^.\n]{0,100}\b(?:is|are)\b[^.\n]{0,50}"
-        r"\b(?:supported|a \*\*Supported platform\*\*)\b",
-        english,
-    )
-    chinese_supported = "支持 Windows" in chinese
+    english_supported = has_explicit_windows_support(english, chinese=False)
+    chinese_supported = has_explicit_windows_support(chinese, chinese=True)
     if promoted:
-        if english_supported is None or not chinese_supported:
+        if not english_supported or not chinese_supported:
             raise ReleaseGateError(
                 "physical promotion requires both READMEs to claim Windows 11 x64 support"
             )
@@ -321,7 +361,7 @@ def validate_support_wording(root: Path, *, promoted: bool) -> None:
         re.search(r"(?i)\bWindows\b[^.\n]{0,100}\bnot supported\b", english)
         is not None
     )
-    if (english_supported is not None and not has_english_disclaimer) or chinese_supported:
+    if (english_supported and not has_english_disclaimer) or chinese_supported:
         raise ReleaseGateError(
             "README support wording claims Windows support before physical acceptance"
         )

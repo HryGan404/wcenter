@@ -65,14 +65,180 @@ class WindowsReleaseGateTest(unittest.TestCase):
                 module.validate_support_wording(root, promoted=True)
 
             (root / "README.md").write_text(
-                "Windows 11 x64 is a **Supported platform** after physical acceptance.\n",
+                "Windows 11 x64 is a **Supported platform**.\n",
                 encoding="utf-8",
             )
             (root / "README.zh-CN.md").write_text(
-                "Windows 11 x64 已完成物理验收并支持 Windows 11 x64。\n",
+                "已支持 Windows 11 x64。\n",
                 encoding="utf-8",
             )
             module.validate_support_wording(root, promoted=True)
+
+    def test_physical_promotion_rejects_english_negation_despite_chinese_claim(self) -> None:
+        module = load_module()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "README.md").write_text(
+                "Wayland and Windows 11 x64 are not supported.\n",
+                encoding="utf-8",
+            )
+            (root / "README.zh-CN.md").write_text(
+                "Windows 11 x64 支持 Windows 11 x64。\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(module.ReleaseGateError, "both READMEs"):
+                module.validate_support_wording(root, promoted=True)
+
+    def test_physical_promotion_rejects_mixed_sentence_negation_in_each_language(self) -> None:
+        module = load_module()
+        cases = [
+            (
+                "Windows 11 x64 is supported and not supported.\n",
+                "支持 Windows 11 x64。\n",
+                "both READMEs",
+            ),
+            (
+                "Windows 11 x64 is a **Supported platform**.\n",
+                "已支持 Windows 11 x64，但不支持 Windows 11 x64。\n",
+                "both READMEs",
+            ),
+        ]
+        for english, chinese, message in cases:
+            with self.subTest(english=english, chinese=chinese):
+                with tempfile.TemporaryDirectory() as directory:
+                    root = Path(directory)
+                    (root / "README.md").write_text(english, encoding="utf-8")
+                    (root / "README.zh-CN.md").write_text(chinese, encoding="utf-8")
+                    with self.assertRaisesRegex(module.ReleaseGateError, message):
+                        module.validate_support_wording(root, promoted=True)
+
+    def test_physical_promotion_rejects_chinese_negation_despite_english_claim(self) -> None:
+        module = load_module()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "README.md").write_text(
+                "Windows 11 x64 is a **Supported platform**.\n",
+                encoding="utf-8",
+            )
+            (root / "README.zh-CN.md").write_text(
+                "Windows 11 x64 不支持 Windows 11 x64。\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(module.ReleaseGateError, "both READMEs"):
+                module.validate_support_wording(root, promoted=True)
+
+    def test_physical_promotion_rejects_ambiguous_support_claims(self) -> None:
+        module = load_module()
+        cases = [
+            (
+                "Windows 11 x64 is supported. Windows 11 x64 is not supported.\n",
+                "支持 Windows 11 x64。\n",
+            ),
+            (
+                "Windows 11 x64 is a **Supported platform**.\n",
+                "支持 Windows 11 x64。尚未支持 Windows 11 x64。\n",
+            ),
+        ]
+        for english, chinese in cases:
+            with self.subTest(english=english, chinese=chinese):
+                with tempfile.TemporaryDirectory() as directory:
+                    root = Path(directory)
+                    (root / "README.md").write_text(english, encoding="utf-8")
+                    (root / "README.zh-CN.md").write_text(chinese, encoding="utf-8")
+                    with self.assertRaisesRegex(module.ReleaseGateError, "both READMEs"):
+                        module.validate_support_wording(root, promoted=True)
+
+    def test_physical_promotion_rejects_repeated_or_partial_support_claims(self) -> None:
+        module = load_module()
+        cases = [
+            (
+                "Windows 11 x64 is supported. Windows 11 x64 is supported.\n",
+                "支持 Windows 11 x64。\n",
+                "both READMEs",
+            ),
+            (
+                "Windows is supported.\n",
+                "支持 Windows 11 x64。\n",
+                "both READMEs",
+            ),
+            (
+                "Windows 11 x64 is a **Supported platform**.\n",
+                "支持 Windows。\n",
+                "both READMEs",
+            ),
+        ]
+        for english, chinese, message in cases:
+            with self.subTest(english=english, chinese=chinese):
+                with tempfile.TemporaryDirectory() as directory:
+                    root = Path(directory)
+                    (root / "README.md").write_text(english, encoding="utf-8")
+                    (root / "README.zh-CN.md").write_text(chinese, encoding="utf-8")
+                    with self.assertRaisesRegex(module.ReleaseGateError, message):
+                        module.validate_support_wording(root, promoted=True)
+
+    def test_physical_promotion_accepts_explicit_windows_11_x64_support(self) -> None:
+        module = load_module()
+        cases = [
+            (
+                "Windows 11 x64 is supported.\n",
+                "支持 Windows 11 x64。\n",
+            ),
+            (
+                "Windows 11 x64 is a **Supported platform**.\n",
+                "已支持 Windows 11 x64。\n",
+            ),
+        ]
+        for english, chinese in cases:
+            with self.subTest(english=english, chinese=chinese):
+                with tempfile.TemporaryDirectory() as directory:
+                    root = Path(directory)
+                    (root / "README.md").write_text(english, encoding="utf-8")
+                    (root / "README.zh-CN.md").write_text(chinese, encoding="utf-8")
+                    module.validate_support_wording(root, promoted=True)
+
+    def test_physical_promotion_allows_unrelated_negation_in_another_sentence(self) -> None:
+        module = load_module()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "README.md").write_text(
+                "macOS is not supported. Windows 11 x64 is supported.\n",
+                encoding="utf-8",
+            )
+            (root / "README.zh-CN.md").write_text(
+                "支持 Windows 11 x64。Wayland 暂不支持。\n",
+                encoding="utf-8",
+            )
+            module.validate_support_wording(root, promoted=True)
+
+    def test_physical_promotion_rejects_windows_negation_in_another_sentence(self) -> None:
+        module = load_module()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "README.md").write_text(
+                "The Windows desktop is not supported. Windows 11 x64 is supported.\n",
+                encoding="utf-8",
+            )
+            (root / "README.zh-CN.md").write_text(
+                "支持 Windows 11 x64。\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(module.ReleaseGateError, "both READMEs"):
+                module.validate_support_wording(root, promoted=True)
+
+    def test_internal_mode_rejects_chinese_negative_and_affirmative_ambiguity(self) -> None:
+        module = load_module()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "README.md").write_text(
+                "Windows, macOS, and non-x86_64 architectures are not supported.\n",
+                encoding="utf-8",
+            )
+            (root / "README.zh-CN.md").write_text(
+                "支持 Windows 11 x64。不支持 Windows 11 x64。\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(module.ReleaseGateError, "before physical"):
+                module.validate_support_wording(root, promoted=False)
 
     def test_tag_release_default_is_internal_without_record(self) -> None:
         module = load_module()
