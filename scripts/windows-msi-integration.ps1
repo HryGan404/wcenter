@@ -93,6 +93,10 @@ try {
         throw "MSI did not install $installed"
     }
 
+    # Fresh runner profiles may not have a Run key yet.
+    if (-not (Test-Path -LiteralPath $runKey)) {
+        New-Item -Path $runKey | Out-Null
+    }
     $managed = '"{0}" --wcenter-managed-autostart' -f $installed.Replace('/', '\')
     Set-ItemProperty -Path $runKey -Name $valueName -Value $managed
     $runningResident = Start-Process $installed -ArgumentList @("--wcenter-managed-autostart") -PassThru
@@ -161,7 +165,8 @@ try {
     if ($null -ne $resident -and -not $resident.HasExited) {
         & $installed quit | Out-Null
     }
-    if ($managed -and (Get-Item $runKey).GetValue($valueName) -eq $managed) {
+    if ($managed -and (Test-Path -LiteralPath $runKey) -and
+        (Get-Item -LiteralPath $runKey).GetValue($valueName) -eq $managed) {
         Remove-ItemProperty -Path $runKey -Name $valueName
     }
 }
