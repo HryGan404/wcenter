@@ -37,11 +37,14 @@ cargo build \
 
 install -m 0755 "$repo_root/target/$target/release/wcenter.exe" "$dist/$exe_name"
 install -m 0755 "$repo_root/target/$target/release/wcenter-installer.exe" "$build_dir/$helper_name"
+# WiX reads paths inside the XML without Git Bash argument conversion.
+source_dist=$(cygpath -m "$dist")
+source_build=$(cygpath -m "$build_dir")
 sed \
     -e "s|@WCENTER_VERSION@|$version|g" \
     -e "s|@WCENTER_PRODUCT_CODE@|$product_code|g" \
-    -e "s|@WCENTER_EXE@|$dist/$exe_name|g" \
-    -e "s|@WCENTER_INSTALLER_HELPER@|$build_dir/$helper_name|g" \
+    -e "s|@WCENTER_EXE@|$source_dist/$exe_name|g" \
+    -e "s|@WCENTER_INSTALLER_HELPER@|$source_build/$helper_name|g" \
     "$repo_root/packaging/windows/wcenter.wxs.in" >"$build_dir/wcenter.wxs"
 
 candle.exe -nologo -arch x64 -out "$build_dir/wcenter.wixobj" "$build_dir/wcenter.wxs"
@@ -54,7 +57,9 @@ light.exe \
 
 (
     cd "$dist"
-    sha256sum "$exe_name" "$msi_name" >windows-x64-SHA256SUMS
+    # Git Bash marks binary inputs with '*'; the release manifest uses two spaces.
+    sums=$(sha256sum "$exe_name" "$msi_name")
+    printf '%s\n' "$sums" | sed 's/ \*/  /' >windows-x64-SHA256SUMS
 )
 python3 "$repo_root/scripts/check-windows-artifacts.py" \
     --dist "$dist" \

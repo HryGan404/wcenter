@@ -42,13 +42,16 @@
       </Directory>
     </Directory>
     <DirectoryRef Id="INSTALLFOLDER">
-      <Component Id="WcenterExecutable" Guid="*" Win64="yes">
+      <Component Id="WcenterExecutable" Guid="{60C1B607-CF40-4A05-B314-668C02AF0132}" Win64="yes">
         <File
             Id="WcenterExe"
             Source="@WCENTER_EXE@"
-            KeyPath="yes"
             Vital="yes"
             Name="wcenter.exe" />
+        <RegistryValue Root="HKCU" Key="Software\wcenter" Name="install-dir"
+            Type="string" Value="[INSTALLFOLDER]" KeyPath="yes" />
+        <RemoveFolder Id="RemoveInstallFolder" On="uninstall" />
+        <RemoveFolder Id="RemoveProgramsFolder" Directory="ProgramsFolder" On="uninstall" />
       </Component>
     </DirectoryRef>
 
@@ -79,22 +82,22 @@
     <CustomAction
         Id="StopResidentBeforeInstall"
         BinaryKey="WcenterInstallerExe"
-        ExeCommand="--action stop-daemon --install-dir &quot;[INSTALLFOLDER]&quot;"
+        ExeCommand="--action stop-daemon --install-dir &quot;[INSTALLFOLDER].&quot;"
         Execute="immediate"
         Return="check" />
     <CustomAction
         Id="CleanManagedAutostart"
         BinaryKey="WcenterInstallerExe"
-        ExeCommand="--action clean-autostart --install-dir &quot;[INSTALLFOLDER]&quot;"
+        ExeCommand="--action clean-autostart --install-dir &quot;[INSTALLFOLDER].&quot;"
         Execute="immediate"
         Return="check" />
 
     <InstallExecuteSequence>
       <Custom Action="StopResidentBeforeInstall" Before="InstallValidate">
-        <Condition><![CDATA[REMOVE = "" OR REMOVE = "ALL" OR UPGRADINGPRODUCTCODE OR WIX_UPGRADE_DETECTED]]></Condition>
+        <![CDATA[REMOVE = "" OR REMOVE = "ALL" OR UPGRADINGPRODUCTCODE OR WIX_UPGRADE_DETECTED]]>
       </Custom>
       <Custom Action="CleanManagedAutostart" Before="RemoveFiles">
-        <Condition><![CDATA[REMOVE = "ALL" AND NOT UPGRADINGPRODUCTCODE]]></Condition>
+        <![CDATA[REMOVE = "ALL" AND NOT UPGRADINGPRODUCTCODE]]>
       </Custom>
     </InstallExecuteSequence>
 

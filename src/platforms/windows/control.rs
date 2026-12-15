@@ -271,6 +271,14 @@ pub fn dispatch_bytes<W: WindowSystem>(
     service: &ApplicationService<W>,
     bytes: &[u8],
 ) -> DispatchOutcome {
+    dispatch_bytes_with(service, bytes, |_, _| {})
+}
+
+pub(super) fn dispatch_bytes_with<W: WindowSystem>(
+    service: &ApplicationService<W>,
+    bytes: &[u8],
+    observe: impl FnOnce(Request, &Result<Response, ServiceError>),
+) -> DispatchOutcome {
     if bytes.len() > MAX_REQUEST_BYTES {
         return DispatchOutcome::rejected();
     }
@@ -280,8 +288,10 @@ pub fn dispatch_bytes<W: WindowSystem>(
             return DispatchOutcome::rejected();
         }
     };
-    let result = service
-        .request(request.service_request())
+    let command = request.service_request();
+    let result = service.request(command);
+    observe(command, &result);
+    let result = result
         .map_err(ControlError::Service)
         .and_then(|response| format_response(response).map_err(|_| ControlError::InvalidRequest));
     let quit_accepted =
@@ -292,40 +302,6 @@ pub fn dispatch_bytes<W: WindowSystem>(
             Err(_) => encode_response(Err(ControlError::InvalidRequest)),
         },
         quit_accepted: quit_accepted && service.shutdown().requested(),
-    }
-}
-
-#[cfg(target_os = "windows")]
-#[derive(Default)]
-struct CloseGate {
-    closed: std::sync::atomic::AtomicBool,
-    listeners: std::sync::Mutex<Vec<std::sync::mpsc::Sender<()>>>,
-}
-
-#[cfg(target_os = "windows")]
-impl CloseGate {
-    fn subscribe(&self) -> std::sync::mpsc::Receiver<()> {
-        let (sender, receiver) = std::sync::mpsc::channel();
-        let mut listeners = self.listeners.lock().expect("close gate listeners");
-        if self.is_closed() {
-            let _ = sender.send(());
-        } else {
-            listeners.push(sender);
-        }
-        receiver
-    }
-
-    fn close(&self) {
-        let mut listeners = self.listeners.lock().expect("close gate listeners");
-        self.closed
-            .store(true, std::sync::atomic::Ordering::Release);
-        for listener in listeners.drain(..) {
-            let _ = listener.send(());
-        }
-    }
-
-    fn is_closed(&self) -> bool {
-        self.closed.load(std::sync::atomic::Ordering::Acquire)
     }
 }
 
@@ -442,8 +418,13 @@ where
     S: QuitCompletionSignal,
     F: FnMut(&str) + ?Sized,
 {
-    let Some(bytes) = io.read_request()? else {
-        return Ok(ServeOutcome::default());
+    let bytes = match io.read_request() {
+        Ok(Some(bytes)) => bytes,
+        result => {
+            // Release the single pipe instance even after EOF or a read timeout.
+            io.disconnect()?;
+            return result.map(|_| ServeOutcome::default());
+        }
     };
     let outcome = if bytes.len() > MAX_REQUEST_BYTES {
         DispatchOutcome::rejected()
@@ -530,20 +511,20 @@ where
         if lifecycle.main_loop_stopped() {
             return Ok(());
         }
-        if !outcome.quit {
+        // Posting completion is asynchronous. The loop closes the stop event
+        // during cleanup, so a successful post needs no fallback wake or log.
+        if !outcome.quit || outcome.quit_notified {
             continue;
         }
         log(
             "accepted Windows Quit was not confirmed by the message loop; keeping control-channel alive",
         );
-        if !outcome.quit_notified {
-            if let Err(error) = lifecycle.request_runtime_exit(
-                "accepted Quit completed without a successful completion notification",
-            ) {
-                log(&format!(
-                    "failed to wake the Windows message loop after accepted Quit: {error}"
-                ));
-            }
+        if let Err(error) = lifecycle.request_runtime_exit(
+            "accepted Quit completed without a successful completion notification",
+        ) {
+            log(&format!(
+                "failed to wake the Windows message loop after accepted Quit: {error}"
+            ));
         }
         quit_pending = true;
         if lifecycle.main_loop_stopped() {
@@ -582,16 +563,48 @@ mod native {
     };
     use windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId;
     use windows_sys::Win32::System::Threading::{
-        CreateEventW, CreateMutexW, GetCurrentProcess, GetCurrentProcessId, OpenProcessToken,
-        WaitForSingleObject,
+        CreateEventW, CreateMutexW, GetCurrentProcess, GetCurrentProcessId, INFINITE,
+        OpenProcessToken, SetEvent, WaitForMultipleObjects, WaitForSingleObject,
     };
 
     use crate::platforms::windows::hotkey::MessageWindowHandle;
 
     use super::{
-        CloseGate, ControlTransport, InstanceNames, MAX_RESPONSE_BYTES, ResponseCompletion,
+        ControlTransport, InstanceNames, MAX_RESPONSE_BYTES, ResponseCompletion,
         SingletonAcquisition, SingletonEffect, runtime_instance_names,
     };
+
+    use std::os::windows::io::{AsRawHandle, FromRawHandle};
+
+    // A manual-reset event keeps shutdown visible to all current and future waits.
+    struct CloseGate(std::os::windows::io::OwnedHandle);
+
+    impl CloseGate {
+        fn new() -> io::Result<Self> {
+            // SAFETY: unnamed, initially nonsignaled event with default security.
+            let event = unsafe { CreateEventW(ptr::null(), 1, 0, ptr::null()) };
+            if event.is_null() {
+                return Err(last_error());
+            }
+            // SAFETY: CreateEventW transferred ownership of this handle.
+            Ok(Self(unsafe {
+                std::os::windows::io::OwnedHandle::from_raw_handle(event)
+            }))
+        }
+
+        fn close(&self) -> io::Result<()> {
+            // SAFETY: the event is owned for the duration of this call.
+            if unsafe { SetEvent(self.0.as_raw_handle()) } == 0 {
+                return Err(last_error());
+            }
+            Ok(())
+        }
+
+        fn is_closed(&self) -> bool {
+            // SAFETY: the event remains alive during this nonblocking check.
+            unsafe { WaitForSingleObject(self.0.as_raw_handle(), 0) == WAIT_OBJECT_0 }
+        }
+    }
 
     const PIPE_TIMEOUT_MS: u32 = 5_000;
     const CONTROL_TIMEOUT: Duration = Duration::from_secs(5);
@@ -657,7 +670,13 @@ mod native {
     }
 
     pub fn native_instance_names() -> io::Result<InstanceNames> {
-        native_instance_names_with_suffix(None)
+        // Unit tests issue real control requests, including Autostart and Quit.
+        // Never connect them to the user's resident process.
+        #[cfg(test)]
+        let suffix = Some(format!("unit-test-{}", std::process::id()));
+        #[cfg(not(test))]
+        let suffix = crate::platforms::windows::runtime::control_only_suffix();
+        native_instance_names_with_suffix(suffix.as_deref())
     }
 
     pub fn native_instance_names_with_suffix(suffix: Option<&str>) -> io::Result<InstanceNames> {
@@ -924,7 +943,7 @@ mod native {
             Ok(())
         }
 
-        fn connect(&mut self, stop: &mpsc::Receiver<()>) -> io::Result<bool> {
+        fn connect(&mut self, stop: &CloseGate) -> io::Result<bool> {
             // SAFETY: valid default event attributes and a named output handle.
             let event = unsafe { CreateEventW(ptr::null(), 1, 0, ptr::null()) };
             if event.is_null() {
@@ -947,44 +966,49 @@ mod native {
                 false
             };
             if pending {
-                let deadline =
-                    std::time::Instant::now() + Duration::from_millis(PIPE_TIMEOUT_MS.into());
-                loop {
-                    // SAFETY: the event handle remains valid for this wait.
-                    let wait = unsafe { WaitForSingleObject(event.0, 50) };
-                    if wait == WAIT_OBJECT_0 {
-                        break;
-                    }
-                    if wait != WAIT_TIMEOUT {
-                        return Err(last_error());
-                    }
-                    if stop.try_recv().is_ok() || std::time::Instant::now() >= deadline {
-                        self.cancel_pending(&mut overlapped)?;
-                        // SAFETY: cancellation does not release OVERLAPPED/event
-                        // until the kernel has completed the operation.
-                        if unsafe { WaitForSingleObject(event.0, PIPE_TIMEOUT_MS) } != WAIT_OBJECT_0
-                        {
-                            return Err(last_error());
-                        }
-                        let mut transferred = 0;
-                        if unsafe {
-                            GetOverlappedResult(self.handle.0, &overlapped, &mut transferred, 0)
-                        } == 0
-                        {
-                            let error = last_error();
-                            if error.raw_os_error() != Some(ERROR_OPERATION_ABORTED as i32) {
-                                return Err(error);
-                            }
-                        }
-                        return Ok(false);
-                    }
+                return self.wait_pending(stop, &mut overlapped, &mut 0, INFINITE);
+            }
+            Ok(true)
+        }
+
+        fn wait_pending(
+            &self,
+            stop: &CloseGate,
+            overlapped: &mut OVERLAPPED,
+            transferred: &mut u32,
+            timeout: u32,
+        ) -> io::Result<bool> {
+            let events = [overlapped.hEvent, stop.0.as_raw_handle()];
+            // SAFETY: the operation and stop event both outlive the wait.
+            let wait = unsafe { WaitForMultipleObjects(2, events.as_ptr(), 0, timeout) };
+            let mut failure = None;
+            if wait != WAIT_OBJECT_0 {
+                if wait != WAIT_OBJECT_0 + 1 && wait != WAIT_TIMEOUT {
+                    failure = Some(last_error());
                 }
-                let mut transferred = 0;
-                if unsafe { GetOverlappedResult(self.handle.0, &overlapped, &mut transferred, 0) }
-                    == 0
-                {
-                    return Err(last_error());
+                if let Err(error) = self.cancel_pending(overlapped) {
+                    failure = Some(error);
                 }
+            }
+            // SAFETY: drain even a racing cancellation before dropping the stack
+            // OVERLAPPED or its buffer. A completed operation wins the race.
+            let completed =
+                unsafe { GetOverlappedResult(self.handle.0, overlapped, transferred, 1) };
+            if let Some(error) = failure {
+                return Err(error);
+            }
+            if completed == 0 {
+                let error = last_error();
+                if error.raw_os_error() == Some(ERROR_OPERATION_ABORTED as i32) {
+                    if wait == WAIT_TIMEOUT {
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "pipe I/O timed out",
+                        ));
+                    }
+                    return Ok(false);
+                }
+                return Err(error);
             }
             Ok(true)
         }
@@ -1032,6 +1056,7 @@ mod native {
     pub enum IpcStopError {
         TimedOut,
         Panicked,
+        System(io::Error),
     }
 
     impl IpcStopError {
@@ -1041,6 +1066,7 @@ mod native {
                     io::ErrorKind::TimedOut,
                     "the Windows control-channel thread did not stop within 5 seconds",
                 ),
+                Self::System(error) => error,
                 Self::Panicked => io::Error::other("the Windows control-channel thread panicked"),
             }
         }
@@ -1053,17 +1079,16 @@ mod native {
             diagnostics: std::sync::Arc<dyn crate::effects::diagnostics::Diagnostics + Send + Sync>,
         ) -> io::Result<Self> {
             let server = ControlServer::create(&pipe_name)?;
-            let gate = Arc::new(CloseGate::default());
+            let gate = Arc::new(CloseGate::new()?);
             let server_gate = Arc::clone(&gate);
             let quit_completion = super::QuitCompletionGate::default();
             let (visible, visibility) = mpsc::channel();
             let join = std::thread::spawn(move || {
-                let stop = server_gate.subscribe();
                 let _ = visible.send(());
                 let mut lifecycle = IpcLifecycle {
                     server,
                     handle,
-                    stop,
+                    stop: server_gate,
                     diagnostics,
                     quit_completion,
                 };
@@ -1073,7 +1098,7 @@ mod native {
                 });
             });
             if visibility.recv_timeout(CONTROL_TIMEOUT).is_err() {
-                gate.close();
+                gate.close()?;
                 let _ = join.join();
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
@@ -1087,22 +1112,15 @@ mod native {
         }
 
         pub fn stop(&mut self) -> Result<(), IpcStopError> {
-            self.gate.close();
-            let deadline = std::time::Instant::now() + CONTROL_TIMEOUT;
-            while !self
-                .join
-                .as_ref()
-                .is_some_and(std::thread::JoinHandle::is_finished)
-                && std::time::Instant::now() < deadline
-            {
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            if !self
-                .join
-                .as_ref()
-                .is_some_and(std::thread::JoinHandle::is_finished)
-            {
-                return Err(IpcStopError::TimedOut);
+            self.gate.close().map_err(IpcStopError::System)?;
+            let Some(join) = &self.join else {
+                return Ok(());
+            };
+            // SAFETY: the JoinHandle owns the thread handle until join below.
+            match unsafe { WaitForSingleObject(join.as_raw_handle(), PIPE_TIMEOUT_MS) } {
+                WAIT_OBJECT_0 => {}
+                WAIT_TIMEOUT => return Err(IpcStopError::TimedOut),
+                _ => return Err(IpcStopError::System(last_error())),
             }
             let join_error = self
                 .join
@@ -1131,8 +1149,7 @@ mod native {
 
     impl crate::platforms::windows::runtime::CleanupStep for std::sync::Arc<CloseGate> {
         fn run(&mut self) -> io::Result<()> {
-            self.close();
-            Ok(())
+            self.close()
         }
     }
 
@@ -1175,7 +1192,7 @@ mod native {
     struct IpcLifecycle {
         server: ControlServer,
         handle: MessageWindowHandle,
-        stop: mpsc::Receiver<()>,
+        stop: Arc<CloseGate>,
         diagnostics: Arc<dyn crate::effects::diagnostics::Diagnostics + Send + Sync>,
         quit_completion: super::QuitCompletionGate,
     }
@@ -1206,13 +1223,13 @@ mod native {
         }
 
         fn is_closed(&self) -> bool {
-            self.stop.try_recv().is_ok()
+            self.stop.is_closed()
         }
     }
 
     struct NativeIo<'a> {
         server: &'a mut ControlServer,
-        stop: &'a mpsc::Receiver<()>,
+        stop: &'a CloseGate,
     }
 
     impl super::ResponseCompletion for NativeIo<'_> {
@@ -1230,9 +1247,8 @@ mod native {
             let mut bytes = vec![0u8; super::MAX_REQUEST_BYTES + 1];
             let mut read = 0;
             if let Err(error) = overlapped_io(
-                self.server.handle.0,
-                Some(self.stop),
-                |overlapped| self.server.cancel_pending(overlapped),
+                self.server,
+                self.stop,
                 |event, bytes_read| {
                     // SAFETY: server owns the connected handle and `bytes` is writable.
                     unsafe {
@@ -1256,6 +1272,9 @@ mod native {
                 }
                 return Err(error);
             }
+            if self.stop.is_closed() {
+                return Ok(None);
+            }
             bytes.truncate(read as usize);
             Ok(Some(bytes))
         }
@@ -1268,14 +1287,13 @@ mod native {
     fn serve_one(
         server: &mut ControlServer,
         handle: &MessageWindowHandle,
-        stop: &mpsc::Receiver<()>,
+        stop: &CloseGate,
         diagnostics: &(dyn crate::effects::diagnostics::Diagnostics + Send + Sync),
         quit_completion: &super::QuitCompletionGate,
     ) -> io::Result<super::ServeOutcome> {
-        match server.connect(stop) {
-            Ok(connected) if connected => {}
-            Ok(_) => return Err(io::Error::new(io::ErrorKind::TimedOut, "pipe stopped")),
-            Err(error) => return Err(error),
+        if !server.connect(stop)? {
+            // Shutdown interrupted the pending connection.
+            return Ok(super::ServeOutcome::default());
         }
         let mut io = NativeIo { server, stop };
         let mut dispatcher = handle;
@@ -1288,16 +1306,11 @@ mod native {
         )
     }
 
-    fn write_response(
-        server: &ControlServer,
-        stop: &mpsc::Receiver<()>,
-        response: &[u8],
-    ) -> io::Result<()> {
+    fn write_response(server: &ControlServer, stop: &CloseGate, response: &[u8]) -> io::Result<()> {
         let mut written = 0;
         overlapped_io(
-            server.handle.0,
-            Some(stop),
-            |overlapped| server.cancel_pending(overlapped),
+            server,
+            stop,
             |event, bytes_written| {
                 // SAFETY: the server handle and response bytes are valid.
                 unsafe {
@@ -1383,16 +1396,14 @@ mod native {
         }
     }
 
-    fn overlapped_io<F, C>(
-        handle: HANDLE,
-        stop: Option<&mpsc::Receiver<()>>,
-        cancel: C,
+    fn overlapped_io<F>(
+        server: &ControlServer,
+        stop: &CloseGate,
         start: F,
         transferred: &mut u32,
     ) -> io::Result<()>
     where
         F: FnOnce(*mut OVERLAPPED, *mut u32) -> i32,
-        C: Fn(*mut OVERLAPPED) -> io::Result<()>,
     {
         // SAFETY: valid default event attributes and a named output handle.
         let event = unsafe { CreateEventW(ptr::null(), 1, 0, ptr::null()) };
@@ -1411,41 +1422,7 @@ mod native {
             if error.raw_os_error() != Some(ERROR_IO_PENDING as i32) {
                 return Err(error);
             }
-            let deadline =
-                std::time::Instant::now() + Duration::from_millis(PIPE_TIMEOUT_MS.into());
-            loop {
-                // SAFETY: `event` remains alive for this wait.
-                let wait = unsafe { WaitForSingleObject(event.0, 50) };
-                if wait == WAIT_OBJECT_0 {
-                    break;
-                }
-                if wait != WAIT_TIMEOUT {
-                    return Err(last_error());
-                }
-                if stop.is_some_and(|stop| stop.try_recv().is_ok()) {
-                    cancel(&mut overlapped)?;
-                    // SAFETY: cancellation still requires waiting for completion
-                    // before OVERLAPPED, event, and caller buffers leave scope.
-                    if unsafe { WaitForSingleObject(event.0, PIPE_TIMEOUT_MS) } != WAIT_OBJECT_0 {
-                        return Err(last_error());
-                    }
-                    break;
-                }
-                if std::time::Instant::now() >= deadline {
-                    cancel(&mut overlapped)?;
-                    if unsafe { WaitForSingleObject(event.0, PIPE_TIMEOUT_MS) } != WAIT_OBJECT_0 {
-                        return Err(last_error());
-                    }
-                    break;
-                }
-            }
-            // SAFETY: `overlapped` initialized this operation and is complete.
-            if unsafe { GetOverlappedResult(handle, &overlapped, transferred, 0) } == 0 {
-                let error = last_error();
-                if error.raw_os_error() != Some(ERROR_OPERATION_ABORTED as i32) {
-                    return Err(error);
-                }
-            }
+            server.wait_pending(stop, &mut overlapped, transferred, PIPE_TIMEOUT_MS)?;
         } else {
             // SAFETY: a synchronous completion populated the byte count.
             *transferred = ignored;
@@ -1473,6 +1450,60 @@ mod tests {
     use std::io;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn tray_quit_stops_an_idle_pipe_without_waiting_for_a_client() {
+        use crate::effects::diagnostics::NoopDiagnostics;
+        use std::time::{Duration, Instant};
+        use windows_sys::Win32::System::Pipes::WaitNamedPipeW;
+
+        let pipe = format!(r"\\.\pipe\wcenter.tray-quit-{}", std::process::id());
+        let name: Vec<_> = pipe.encode_utf16().chain([0]).collect();
+        let handle = MessageWindowHandle::synthetic(DispatchOutcome::default());
+        let mut ipc = IpcThread::start(pipe, handle.clone(), Arc::new(NoopDiagnostics)).unwrap();
+        // SAFETY: the NUL-terminated name is valid for this wait. Wait for
+        // ConnectNamedPipe to be pending without connecting a CLI client.
+        assert_ne!(unsafe { WaitNamedPipeW(name.as_ptr(), 2000) }, 0);
+        handle.mark_main_loop_stopped_for_test();
+        let start = Instant::now();
+        let result = ipc.stop();
+        let elapsed = start.elapsed();
+        eprintln!("idle pipe shutdown: {elapsed:?}");
+        assert!(result.is_ok());
+        assert!(elapsed < Duration::from_secs(1));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn pipe_recovers_after_client_eof_and_shutdown_interrupts_the_next_read() {
+        use crate::effects::diagnostics::NoopDiagnostics;
+        use std::time::{Duration, Instant};
+        use windows_sys::Win32::System::Pipes::WaitNamedPipeW;
+
+        let pipe = format!(r"\\.\pipe\wcenter.pending-read-{}", std::process::id());
+        let name: Vec<_> = pipe.encode_utf16().chain([0]).collect();
+        let handle = MessageWindowHandle::synthetic(DispatchOutcome::default());
+        let mut ipc =
+            IpcThread::start(pipe.clone(), handle.clone(), Arc::new(NoopDiagnostics)).unwrap();
+        // SAFETY: name is NUL-terminated and alive during the call.
+        assert_ne!(unsafe { WaitNamedPipeW(name.as_ptr(), 2000) }, 0);
+        let connect = || {
+            std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&pipe)
+                .unwrap()
+        };
+        drop(connect());
+        // SAFETY: wait for the server to release the disconnected client.
+        assert_ne!(unsafe { WaitNamedPipeW(name.as_ptr(), 2000) }, 0);
+        let _client = connect();
+        handle.mark_main_loop_stopped_for_test();
+        let start = Instant::now();
+        assert!(ipc.stop().is_ok());
+        assert!(start.elapsed() < Duration::from_secs(1));
+    }
 
     struct ScriptedIo {
         request: Option<Vec<u8>>,
@@ -1764,60 +1795,31 @@ mod tests {
 
     #[cfg(target_os = "windows")]
     #[test]
-    fn real_serve_one_stops_loop_when_completion_notification_fails() {
+    fn repeated_failed_completion_posts_leave_quit_unconfirmed() {
         let service = ApplicationService::new(TestWindow, TestAutostart);
         let reply = dispatch_bytes(&service, b"quit\n");
         let handle = MessageWindowHandle::synthetic(reply);
         handle.fail_completion_posts();
         let gate = super::QuitCompletionGate::default();
-        let mut io = SyntheticIo::new(b"quit\n".to_vec(), None, None, None, None);
-        let mut dispatcher = &handle;
         let mut logs = Vec::new();
-        let mut attempt = 0;
 
-        let first = super::serve_one(
-            &mut io,
-            &mut dispatcher,
-            &gate,
-            &mut NativeQuitSignal::new(&handle),
-            &mut |message| {
-                attempt += 1;
-                logs.push(message.to_owned())
-            },
-        )
-        .expect("accepted quit with completion fallback");
-        io.reset_request(b"quit\n".to_vec());
-        let second = super::serve_one(
-            &mut io,
-            &mut dispatcher,
-            &gate,
-            &mut NativeQuitSignal::new(&handle),
-            &mut |message| {
-                attempt += 1;
-                logs.push(message.to_owned())
-            },
-        )
-        .expect("retry accepted quit");
-
-        assert_eq!(
-            first,
-            super::ServeOutcome {
-                quit: true,
-                quit_notified: true,
-            }
-        );
-        assert_eq!(
-            second,
-            super::ServeOutcome {
-                quit: true,
-                quit_notified: true,
-            }
-        );
+        for _ in 0..2 {
+            let mut io = SyntheticIo::new(b"quit\n".to_vec(), None, None, None, None);
+            let outcome = super::serve_one(
+                &mut io,
+                &mut &handle,
+                &gate,
+                &mut NativeQuitSignal::new(&handle),
+                &mut |message| logs.push(message.to_owned()),
+            )
+            .expect("accepted quit");
+            assert!(outcome.quit);
+            assert!(!outcome.quit_notified);
+        }
         assert_eq!(handle.posted_completions(), 0);
-        assert_eq!(attempt, 1);
         assert_eq!(
             logs,
-            ["control-quit completion failed: synthetic completion post failed"]
+            ["control-quit completion failed: failed to post IPC write completion"; 2]
         );
     }
 
@@ -1933,6 +1935,19 @@ mod tests {
                 self.served > 1
             }
         }
+
+        let mut notified = Lifecycle {
+            outcomes: [Ok(ServeOutcome {
+                quit: true,
+                quit_notified: true,
+            })]
+            .into(),
+            wake_attempts: 0,
+            served: 0,
+        };
+        super::run_control_lifecycle(&mut notified, &mut |message| panic!("{message}")).unwrap();
+        assert_eq!(notified.wake_attempts, 0);
+        assert_eq!(notified.served, 2);
 
         let mut lifecycle = Lifecycle {
             outcomes: [Ok(ServeOutcome {

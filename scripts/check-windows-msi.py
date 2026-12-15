@@ -4,11 +4,10 @@
 from __future__ import annotations
 
 import re
-import struct
+import subprocess
 import sys
 import xml.etree.ElementTree as ET
 from pathlib import Path
-from urllib.request import urlopen
 
 WIX_NS = "http://schemas.microsoft.com/wix/2006/wi"
 UTIL_NS = "http://schemas.microsoft.com/wix/UtilExtension"
@@ -39,29 +38,10 @@ def main() -> None:
     source_text = wix_source.read_text(encoding="utf-8")
     helper_type = ""
     if sys.platform == "win32":
-        wix_installer = repo / "target/windows-packaging/wix314.exe"
-        if not wix_installer.exists():
-            wix_installer.parent.mkdir(parents=True, exist_ok=True)
-            with urlopen(
-                "https://github.com/wixtoolset/wix3/releases/download/wix3141rtm/wix314.exe"
-            ) as response:
-                wix_installer.write_bytes(response.read())
-        tools = repo / f"target/windows-packaging/wix-{pin.read_text(encoding='utf-8').strip()}"
+        tools = repo / "target/windows-packaging"
         tools.mkdir(parents=True, exist_ok=True)
-        # A non-zero exit here is almost always "already extracted".
-        import subprocess
-
-        subprocess.run(
-            [str(wix_installer), "/q", f"/extract:{tools}"],
-            check=False,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-        stub = repo / "target/windows-packaging/WcenterStructuralCheck.exe"
-        stub.parent.mkdir(parents=True, exist_ok=True)
-        # Minimal PE32+ placeholder lets candle/light validate the package even
-        # though this job is structural rather than an artifact build.
-        stub.write_bytes(b"MZ" + bytes(0x3C - 2) + struct.pack("<I", 0x40) + bytes(0x40 - 0x40))
+        # Use a real PE for the structural build, before Cargo builds the product.
+        stub = Path(sys.executable)
         source_text = source_text.replace(
             "@WCENTER_INSTALLER_HELPER@", str(stub)
         )
@@ -75,7 +55,7 @@ def main() -> None:
         rendered.write_text(source_text, encoding="utf-8")
         subprocess.run(
             [
-                str(tools / "candle.exe"),
+                "candle.exe",
                 "-nologo",
                 "-arch",
                 "x64",
@@ -87,7 +67,7 @@ def main() -> None:
         )
         subprocess.run(
             [
-                str(tools / "light.exe"),
+                "light.exe",
                 "-nologo",
                 "-ext",
                 "WixUIExtension",
@@ -159,7 +139,7 @@ def main() -> None:
     scheduled = {
         action.get("Action"): (
             action.get("Before") or action.get("After"),
-            (action.findtext("wix:Condition", default="", namespaces=NS) or "").strip(),
+            (action.text or "").strip(),
         )
         for action in sequence.findall("wix:Custom", NS)
     }

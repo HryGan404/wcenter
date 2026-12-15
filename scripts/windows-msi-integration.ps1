@@ -16,7 +16,10 @@ New-Item -ItemType Directory -Force $logs | Out-Null
 
 function Build-Msi([string]$productCode, [string]$name) {
     $env:WCENTER_PRODUCT_CODE = $productCode
-    bash ./scripts/package-windows.sh
+    bash ./scripts/package-windows.sh | Out-Host
+    if ($LASTEXITCODE -ne 0) {
+        throw "package script failed with exit code $LASTEXITCODE"
+    }
     $msi = Get-ChildItem $dist -Filter "wcenter-*-windows-x64.msi" |
         Sort-Object LastWriteTime |
         Select-Object -Last 1
@@ -69,6 +72,12 @@ function Installed-Exe {
     return Join-Path $env:LOCALAPPDATA "Programs/wcenter/wcenter.exe"
 }
 
+if ((Test-Path (Installed-Exe)) -or (Get-Process wcenter -ErrorAction SilentlyContinue) -or
+    (Get-ItemProperty -Path $runKey -Name $valueName -ErrorAction SilentlyContinue) -or
+    (Test-Path "HKCU:\Software\wcenter")) {
+    throw "MSI integration requires a clean wcenter profile"
+}
+
 try {
     $resident = $null
     $first = Build-Msi $productCodes[0] "ticket19-first"
@@ -84,7 +93,7 @@ try {
         throw "MSI did not install $installed"
     }
 
-    $managed = '"{0}" --wcenter-managed-autostart' -f $installed
+    $managed = '"{0}" --wcenter-managed-autostart' -f $installed.Replace('/', '\')
     Set-ItemProperty -Path $runKey -Name $valueName -Value $managed
     $runningResident = Start-Process $installed -ArgumentList @("--wcenter-managed-autostart") -PassThru
     $ready = $false
@@ -152,5 +161,7 @@ try {
     if ($null -ne $resident -and -not $resident.HasExited) {
         & $installed quit | Out-Null
     }
-    Remove-ItemProperty -Path $runKey -Name $valueName -ErrorAction SilentlyContinue
+    if ($managed -and (Get-Item $runKey).GetValue($valueName) -eq $managed) {
+        Remove-ItemProperty -Path $runKey -Name $valueName
+    }
 }

@@ -1,8 +1,6 @@
 //! Windows resident composition for the first usable Trigger path.
 
-#[cfg(target_os = "windows")]
-use crate::application::Response;
-use crate::application::{ApplicationService, Request, RunState};
+use crate::application::{ApplicationService, Request, Response, RunState, ServiceError};
 #[cfg(target_os = "windows")]
 use crate::effects::diagnostics::Diagnostics;
 use std::sync::mpsc;
@@ -116,14 +114,12 @@ where
     }
 
     pub fn sync_tray(&mut self, tray: &mut dyn TraySurface) -> std::io::Result<()> {
-        let Some(model) = &self.tray_state else {
+        let Some(model) = &mut self.tray_state else {
             return Ok(());
         };
         if tray.render(model).is_err() {
-            self.refresh_tray_state();
-            if let Some(model) = &self.tray_state {
-                tray.render(model)?;
-            }
+            Self::refresh_tray_state(&self.service, model);
+            tray.render(model)?;
         }
         Ok(())
     }
@@ -157,7 +153,12 @@ where
                 if let Err(error) = &service_result {
                     self.service.diagnostics().control_error(&error.to_string());
                 }
-                self.refresh_tray_state();
+                Self::update_snapshot(
+                    &self.service,
+                    &mut self.tray_state,
+                    request,
+                    &service_result,
+                );
                 self.accepted_quit |=
                     quit_accepted && service_result.is_ok() && self.service.shutdown().requested();
                 #[cfg(target_os = "windows")]
@@ -175,10 +176,14 @@ where
             }
             RuntimeEvent::TrayTaskbarCreated => true,
             RuntimeEvent::ControlBytes { bytes, reply } => {
-                let outcome =
-                    crate::platforms::windows::control::dispatch_bytes(&self.service, &bytes);
+                let outcome = crate::platforms::windows::control::dispatch_bytes_with(
+                    &self.service,
+                    &bytes,
+                    |request, result| {
+                        Self::update_snapshot(&self.service, &mut self.tray_state, request, result);
+                    },
+                );
                 self.accepted_quit |= outcome.quit_accepted;
-                self.refresh_tray_state();
                 let _ = reply.send(outcome);
                 // Keep the message window alive until the response is written
                 // and the completion event, when applicable, is processed.
@@ -188,14 +193,55 @@ where
         }
     }
 
-    fn refresh_tray_state(&mut self) {
-        if self.tray_state.is_none() {
-            return;
+    fn update_snapshot(
+        service: &ApplicationService<W>,
+        snapshot: &mut Option<crate::platforms::windows::tray::MenuModel>,
+        request: Request,
+        result: &Result<Response, ServiceError>,
+    ) {
+        use crate::application::AutostartRequest;
+        use crate::platforms::windows::tray::{MenuAction, MenuModel};
+        let Some(menu) = snapshot else { return };
+        match result {
+            Ok(Response::Paused | Response::Resumed) => {
+                let state = service.state();
+                if state != menu.state {
+                    let checked = menu
+                        .items
+                        .iter()
+                        .any(|item| item.action == MenuAction::ToggleAutostart && item.checked);
+                    *menu = MenuModel::new(state, checked);
+                }
+            }
+            Ok(Response::Status { autostart, .. } | Response::Autostart(autostart)) => {
+                *menu = MenuModel::new(service.state(), *autostart);
+            }
+            Err(_)
+                if matches!(
+                    request,
+                    Request::Autostart(AutostartRequest::On | AutostartRequest::Off)
+                ) =>
+            {
+                // A write can succeed even if reading its result failed.
+                Self::refresh_tray_state(service, menu);
+            }
+            Err(error) if matches!(request, Request::Status | Request::Autostart(_)) => {
+                service
+                    .diagnostics()
+                    .tray_error(&format!("failed to refresh tray state: {error}"));
+            }
+            _ => {}
         }
-        match crate::platforms::windows::tray::MenuModel::from_service(&self.service) {
-            Ok(model) => self.tray_state = Some(model),
-            Err(error) => self.service.diagnostics().tray_error(&format!(
-                "failed to refresh tray state; keeping the last usable menu: {error}"
+    }
+
+    fn refresh_tray_state(
+        service: &ApplicationService<W>,
+        menu: &mut crate::platforms::windows::tray::MenuModel,
+    ) {
+        match crate::platforms::windows::tray::MenuModel::from_service(service) {
+            Ok(model) => *menu = model,
+            Err(error) => service.diagnostics().tray_error(&format!(
+                "failed to refresh tray state; keeping the last Autostart value: {error}"
             )),
         }
     }
@@ -573,12 +619,14 @@ mod tests {
 
     #[derive(Default)]
     struct FlakyAutostart {
+        reads: AtomicUsize,
         fail_status: std::sync::atomic::AtomicBool,
         enabled: std::sync::atomic::AtomicBool,
     }
 
     impl Autostart for FlakyAutostart {
         fn status(&self) -> Result<bool, AutostartError> {
+            self.reads.fetch_add(1, Ordering::SeqCst);
             if self.fail_status.load(Ordering::SeqCst) {
                 Err(AutostartError::Environment("status refresh failed".into()))
             } else {
@@ -973,23 +1021,60 @@ mod tests {
     }
 
     #[test]
-    fn failed_tray_refresh_does_not_block_pause_resume_or_trigger() {
+    fn control_requests_only_read_autostart_when_needed() {
+        use crate::application::ApplicationService;
+        use std::sync::mpsc;
+
+        let autostart = Arc::new(FlakyAutostart::default());
+        let service = ApplicationService::new(
+            WindowsWindowSystem::new(CountingNative::new(Arc::default())),
+            Arc::clone(&autostart),
+        );
+        let initial = crate::platforms::windows::tray::MenuModel::new(service.state(), false);
+        let mut runtime = MessageLoop::new(service).with_tray_state(initial);
+        for (command, reads) in [
+            ("pause", 0),
+            ("resume", 0),
+            ("invalid", 0),
+            ("status", 1),
+            ("autostart on", 2),
+            ("autostart status", 3),
+            ("autostart off", 4),
+            ("quit", 4),
+        ] {
+            let (reply, _response) = mpsc::channel();
+            runtime.dispatch(RuntimeEvent::ControlBytes {
+                bytes: format!("{command}\n").into_bytes(),
+                reply,
+            });
+            assert_eq!(autostart.reads.load(Ordering::SeqCst), reads, "{command}");
+        }
+    }
+
+    #[test]
+    fn pause_resume_and_trigger_keep_the_cached_autostart_value() {
         let diagnostics = CapturedDiagnostics::default();
         let autostart = Arc::new(FlakyAutostart::default());
         autostart.fail_status.store(true, Ordering::SeqCst);
         let service = crate::application::ApplicationService::with_diagnostics(
             WindowsWindowSystem::new(CountingNative::new(Arc::default())),
-            autostart,
+            Arc::clone(&autostart),
             diagnostics,
         );
-        let initial = crate::platforms::windows::tray::MenuModel::new(service.state(), false);
+        let initial = crate::platforms::windows::tray::MenuModel::new(service.state(), true);
         let mut message_loop = MessageLoop::new(service).with_tray_state(initial);
 
         assert!(message_loop.dispatch(RuntimeEvent::Control(Request::Pause)));
         assert_eq!(message_loop.service().state(), RunState::Paused);
+        let paused = message_loop.tray_state().unwrap();
+        assert_eq!(paused.state, RunState::Paused);
+        assert!(paused.items[1].checked);
         assert!(message_loop.dispatch(RuntimeEvent::Control(Request::Resume)));
         assert_eq!(message_loop.service().state(), RunState::Active);
+        assert_eq!(message_loop.tray_state().unwrap().state, RunState::Active);
         assert!(message_loop.dispatch(RuntimeEvent::Hotkey));
+        assert!(message_loop.dispatch(RuntimeEvent::Control(Request::Quit)));
+        assert_eq!(autostart.reads.load(Ordering::SeqCst), 0);
     }
 
     #[test]

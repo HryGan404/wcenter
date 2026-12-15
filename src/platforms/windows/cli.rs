@@ -65,20 +65,10 @@ pub fn execute(command: Command) -> Result<Option<String>, WindowsCliError> {
 fn control(
     request: crate::platforms::windows::control::ControlRequest,
 ) -> Result<Option<String>, WindowsCliError> {
-    let test_suffix = crate::platforms::windows::runtime::control_only_suffix();
-    let names = match test_suffix.as_deref() {
-        Some(suffix) => {
-            crate::platforms::windows::control::native_instance_names_with_suffix(Some(suffix))
-        }
-        None => crate::platforms::windows::control::native_instance_names(),
-    }
-    .map_err(WindowsCliError::InstanceIdentity)?;
-    let output = crate::platforms::windows::control::request_with(
-        &crate::platforms::windows::control::NamedPipeTransport::new(),
-        &names,
-        request,
-    )?;
-    Ok((!output.is_empty()).then_some(output))
+    use crate::platforms::windows::control::{NamedPipeTransport, native_instance_names};
+
+    let names = native_instance_names().map_err(WindowsCliError::InstanceIdentity)?;
+    dispatch_control(&NamedPipeTransport::new(), &names, request)
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -163,21 +153,9 @@ mod tests {
             pipe: r"\\.\pipe\Local\test.control".into(),
         };
         for (request, response, expected) in [
-            (
-                ControlRequest::Pause,
-                b"OK\n".as_slice(),
-                Some(String::new()),
-            ),
-            (
-                ControlRequest::Resume,
-                b"OK\n".as_slice(),
-                Some(String::new()),
-            ),
-            (
-                ControlRequest::Quit,
-                b"OK\n".as_slice(),
-                Some(String::new()),
-            ),
+            (ControlRequest::Pause, b"OK\n".as_slice(), None),
+            (ControlRequest::Resume, b"OK\n".as_slice(), None),
+            (ControlRequest::Quit, b"OK\n".as_slice(), None),
             (
                 ControlRequest::Status,
                 b"OK\nrunning (active)\ntrigger: Ctrl+Alt+C\nautostart: on\n",

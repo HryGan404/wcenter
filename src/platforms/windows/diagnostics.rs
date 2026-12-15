@@ -401,7 +401,8 @@ impl<F: FileEffect> DiagnosticsEffect for WindowsDiagnostics<F> {
 
     fn trigger_succeeded(&self, outcome: crate::application::TriggerOutcome) {
         self.diagnostic(&format!(
-            "trigger window={} original=({}, {}, {}, {}) target=({}, {}, {}, {})",
+            concat!("trigger window={} original=({}, {}, {}, {}) target=({}, {}, {}, {}) ",
+                    "display={} work_area={} rect=({}, {}, {}, {}) source={:?} source_fallback={:?} selection_fallback={:?}"),
             outcome.window,
             outcome.original.x,
             outcome.original.y,
@@ -410,10 +411,7 @@ impl<F: FileEffect> DiagnosticsEffect for WindowsDiagnostics<F> {
             outcome.target.x,
             outcome.target.y,
             outcome.target.width,
-            outcome.target.height
-        ));
-        self.diagnostic(&format!(
-            "trigger display={} work_area={} rect=({}, {}, {}, {}) source={:?} source_fallback={:?} selection_fallback={:?}",
+            outcome.target.height,
             outcome.work_area.candidate.index,
             outcome.work_area.candidate.index,
             outcome.work_area.candidate.rect.x,
@@ -1150,6 +1148,11 @@ mod tests {
                 .clone(),
         )
         .expect("UTF-8 diagnostics");
+        let trigger = text
+            .lines()
+            .find(|line| line.contains("trigger window=42"))
+            .unwrap();
+        assert!(trigger.contains("display=2") && trigger.contains("work_area=2"));
         for required in [
             "wcenter started",
             "trigger Ctrl+Alt+C registered",

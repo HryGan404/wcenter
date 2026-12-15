@@ -42,7 +42,7 @@ def msi_bytes() -> bytes:
     return chained_msi_bytes(3, 2)
 
 
-def chained_msi_bytes(major: int, win_index: int) -> bytes:
+def chained_msi_bytes(major: int, tables_index: int) -> bytes:
     if major == 3:
         sector_shift = 9
     elif major == 4:
@@ -91,8 +91,10 @@ def chained_msi_bytes(major: int, win_index: int) -> bytes:
         struct.pack_into("<I", data, offset + 76, child)
 
     set_entry(0, "Root Entry", 5, 1, 0xFFFFFFFF)
-    set_entry(1, "_Tables", 2, 0xFFFFFFFF, win_index)
-    set_entry(win_index, "Win", 2, 0xFFFFFFFF, 0xFFFFFFFF)
+    root = header_size + sector_size
+    data[root + 80 : root + 96] = bytes.fromhex("84100c0000000000c000000000000046")
+    set_entry(1, "Win", 2, 0xFFFFFFFF, tables_index)
+    set_entry(tables_index, "\u4840\u3f7f\u4164\u422f\u4836", 2, 0xFFFFFFFF, 0xFFFFFFFF)
     return bytes(data)
 
 
@@ -294,14 +296,14 @@ class ArtifactChecksTest(unittest.TestCase):
         if existing is not None:
             module.inspect_msi(existing)
 
-    def test_win_stream_can_appear_after_first_four_entries(self) -> None:
+    def test_tables_stream_can_appear_after_first_four_entries(self) -> None:
         module = load_module()
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "wcenter-late-win.msi"
             path.write_bytes(chained_msi_bytes(3, 5))
             module.inspect_msi(path)
 
-    def test_win_stream_can_cross_directory_fat_sector(self) -> None:
+    def test_tables_stream_can_cross_directory_fat_sector(self) -> None:
         module = load_module()
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "wcenter-fat-win.msi"
@@ -309,19 +311,29 @@ class ArtifactChecksTest(unittest.TestCase):
             path.write_bytes(chained_msi_bytes(4, entries + 2))
             module.inspect_msi(path)
 
-    def test_win_storage_entry_is_rejected(self) -> None:
+    def test_msi_requires_database_clsid(self) -> None:
+        module = load_module()
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "wrong-class.msi"
+            data = bytearray(msi_bytes())
+            data[1024 + 80] = 0
+            path.write_bytes(data)
+            with self.assertRaisesRegex(module.ArtifactError, "CLSID"):
+                module.inspect_msi(path)
+
+    def test_tables_storage_entry_is_rejected(self) -> None:
         module = load_module()
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "wcenter-win-storage.msi"
             data = bytearray(chained_msi_bytes(3, 5))
             struct.pack_into("<H", data, 0x1E, 9)
-            win_offset = 1024 + 5 * 128
-            data[win_offset + 66] = 1
+            tables_offset = 1024 + 5 * 128
+            data[tables_offset + 66] = 1
             path.write_bytes(data)
             with self.assertRaisesRegex(module.ArtifactError, "database stream"):
                 module.inspect_msi(path)
 
-    def test_win_stream_entry_is_accepted(self) -> None:
+    def test_tables_stream_entry_is_accepted(self) -> None:
         module = load_module()
         data = chained_msi_bytes(3, 5)
         entries = module.cfb_directory_names(
@@ -331,7 +343,7 @@ class ArtifactChecksTest(unittest.TestCase):
             512,
             512,
         )
-        self.assertEqual(entries["Win"], 2)
+        self.assertEqual(entries["\u4840\u3f7f\u4164\u422f\u4836"], 2)
 
     def test_directory_fat_cycle_is_rejected(self) -> None:
         module = load_module()
@@ -664,7 +676,7 @@ class ArtifactChecksTest(unittest.TestCase):
                     release_commit="a" * 40,
                 )
 
-    def test_msi_with_missing_win_stream_is_rejected(self) -> None:
+    def test_msi_with_missing_tables_stream_is_rejected(self) -> None:
         module = load_module()
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "wcenter-no-win.msi"

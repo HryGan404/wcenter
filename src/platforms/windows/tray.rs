@@ -6,6 +6,8 @@ use crate::system::WindowSystem;
 pub const ICON_ID: u32 = 1;
 pub const TASKBAR_CREATED_MESSAGE: &str = "TaskbarCreated";
 pub const CALLBACK_MESSAGE: u32 = 0x8002;
+#[cfg(target_os = "windows")]
+const OPEN_MENU_MESSAGE: u32 = 0x8003;
 pub const PAUSE_COMMAND: usize = 1;
 pub const AUTOSTART_COMMAND: usize = 2;
 pub const QUIT_COMMAND: usize = 3;
@@ -26,12 +28,14 @@ pub struct MenuItem {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct MenuModel {
+    pub state: RunState,
     pub items: Vec<MenuItem>,
 }
 
 impl MenuModel {
     pub fn new(state: RunState, autostart: bool) -> Self {
         Self {
+            state,
             items: vec![
                 MenuItem {
                     label: match state {
@@ -114,15 +118,9 @@ pub enum ShellEvent {
 }
 
 fn classify_icon_callback(event: u32) -> Option<ShellEvent> {
-    (event == 0x0400
-        || event == 0x0401
-        || event == 0x0402
-        || event == 0x0403
-        || event == 0x0404
-        || event == 0x0405
-        || event == 0x0202
-        || event == 0x0205
-        || event == 0x007B)
+    // NIN_SELECT, NIN_KEYSELECT, left/right button up and WM_CONTEXTMENU.
+    // Balloon and hover notifications must never open a menu.
+    matches!(event, 0x0400 | 0x0401 | 0x0202 | 0x0205 | 0x007B)
         .then_some(ShellEvent::IconCallback(event))
 }
 
@@ -277,8 +275,8 @@ pub struct WindowsTray {
     hwnd: windows_sys::Win32::Foundation::HWND,
     icon: windows_sys::Win32::UI::WindowsAndMessaging::HICON,
     menu: windows_sys::Win32::UI::WindowsAndMessaging::HMENU,
-    icon_present: bool,
     current_menu: Option<MenuModel>,
+    tooltip_state: Option<RunState>,
 }
 
 #[cfg(target_os = "windows")]
@@ -297,6 +295,26 @@ impl WindowsTray {
             wparam: usize,
             lparam: isize,
         ) -> isize {
+            use windows_sys::Win32::UI::WindowsAndMessaging::{
+                GWLP_USERDATA, GetWindowLongPtrW, PostMessageW, SetWindowLongPtrW,
+            };
+            if message == CALLBACK_MESSAGE {
+                // Sent callbacks bypass GetMessageW. Queue the menu outside the
+                // window procedure so we never block Explorer in TrackPopupMenu.
+                if classify_icon_callback(lparam as u32 & 0xffff).is_some() {
+                    // SAFETY: only this window's thread uses its userdata. Keep
+                    // the flag set through the menu's nested message pump to
+                    // coalesce button-up and selection events for one click.
+                    unsafe {
+                        if GetWindowLongPtrW(hwnd, GWLP_USERDATA) == 0
+                            && PostMessageW(hwnd, OPEN_MENU_MESSAGE, wparam, lparam) != 0
+                        {
+                            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 1);
+                        }
+                    }
+                }
+                return 0;
+            }
             unsafe {
                 windows_sys::Win32::UI::WindowsAndMessaging::DefWindowProcW(
                     hwnd, message, wparam, lparam,
@@ -356,8 +374,8 @@ impl WindowsTray {
             hwnd,
             icon: std::ptr::null_mut(),
             menu: ptr::null_mut(),
-            icon_present: false,
             current_menu: None,
+            tooltip_state: None,
         })
     }
 
@@ -366,34 +384,69 @@ impl WindowsTray {
     }
 
     pub fn callback_message(&self) -> u32 {
-        CALLBACK_MESSAGE
+        OPEN_MENU_MESSAGE
     }
 
     pub fn sync(&mut self, model: &MenuModel) -> std::io::Result<()> {
-        if self.current_menu.as_ref() == Some(model) {
-            return Ok(());
+        use windows_sys::Win32::UI::Shell::{NIM_MODIFY, Shell_NotifyIconW};
+
+        if self.current_menu.as_ref() != Some(model) {
+            self.rebuild_menu(model)?;
         }
-        self.rebuild_menu(model)
+        if self.tooltip_state.is_some_and(|state| state != model.state) {
+            let data = Self::tooltip_data(self.hwnd, model.state);
+            // SAFETY: the window owns this icon and the tooltip is NUL-terminated.
+            if unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) } == 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            self.tooltip_state = Some(model.state);
+        }
+        Ok(())
+    }
+
+    fn tooltip_data(
+        hwnd: windows_sys::Win32::Foundation::HWND,
+        state: RunState,
+    ) -> windows_sys::Win32::UI::Shell::NOTIFYICONDATAW {
+        use windows_sys::Win32::UI::Shell::{NIF_SHOWTIP, NIF_TIP, NOTIFYICONDATAW};
+
+        let status = match state {
+            RunState::Active => "Listening",
+            RunState::Paused => "Paused",
+        };
+        let text = format!(
+            "wcenter v{}\r\n{status} ({})",
+            env!("CARGO_PKG_VERSION"),
+            crate::application::TRIGGER_LABEL
+        );
+        let mut data = NOTIFYICONDATAW {
+            cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: hwnd,
+            uID: ICON_ID,
+            // Version 4 icons must opt in to the standard shell tooltip.
+            uFlags: NIF_TIP | NIF_SHOWTIP,
+            ..Default::default()
+        };
+        for (target, value) in data.szTip.iter_mut().zip(text.encode_utf16()) {
+            *target = value;
+        }
+        data
     }
 
     fn add_icon(&mut self) -> std::io::Result<()> {
         use windows_sys::Win32::UI::Shell::{
-            NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_SETVERSION, NOTIFYICON_VERSION_4,
-            NOTIFYICONDATAW, Shell_NotifyIconW,
+            NIF_ICON, NIF_MESSAGE, NIM_ADD, NIM_SETVERSION, NOTIFYICON_VERSION_4, Shell_NotifyIconW,
         };
 
-        let mut data = NOTIFYICONDATAW {
-            cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
-            hWnd: self.hwnd,
-            uID: ICON_ID,
-            uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
-            uCallbackMessage: CALLBACK_MESSAGE,
-            hIcon: self.icon,
-            ..Default::default()
-        };
-        for (target, value) in data.szTip.iter_mut().zip("wcenter".encode_utf16()) {
-            *target = value;
-        }
+        let state = self
+            .current_menu
+            .as_ref()
+            .ok_or_else(|| std::io::Error::other("cannot add the tray icon without a menu"))?
+            .state;
+        let mut data = Self::tooltip_data(self.hwnd, state);
+        data.uFlags |= NIF_MESSAGE | NIF_ICON;
+        data.uCallbackMessage = CALLBACK_MESSAGE;
+        data.hIcon = self.icon;
         // SAFETY: NOTIFYICONDATAW is initialized and NUL-terminated in szTip.
         if unsafe { Shell_NotifyIconW(NIM_ADD, &data) } == 0 {
             return Err(std::io::Error::last_os_error());
@@ -403,7 +456,7 @@ impl WindowsTray {
         unsafe {
             Shell_NotifyIconW(NIM_SETVERSION, &data);
         }
-        self.icon_present = true;
+        self.tooltip_state = Some(state);
         Ok(())
     }
 
@@ -420,7 +473,7 @@ impl WindowsTray {
         unsafe {
             Shell_NotifyIconW(NIM_DELETE, &data);
         }
-        self.icon_present = false;
+        self.tooltip_state = None;
     }
 
     fn rebuild_menu(&mut self, model: &MenuModel) -> std::io::Result<()> {
@@ -464,6 +517,15 @@ impl WindowsTray {
     }
 
     pub fn choose_action(&mut self) -> std::io::Result<Option<MenuAction>> {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{GWLP_USERDATA, SetWindowLongPtrW};
+
+        let result = self.show_menu();
+        // SAFETY: the tray still owns the window, including after cancellation or error.
+        unsafe { SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0) };
+        result
+    }
+
+    fn show_menu(&self) -> std::io::Result<Option<MenuAction>> {
         use windows_sys::Win32::Foundation::POINT;
         use windows_sys::Win32::UI::WindowsAndMessaging::{
             GetCursorPos, SetForegroundWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD,
@@ -546,12 +608,7 @@ impl ShellEffect for WindowsTray {
             ));
         }
         self.icon = *icon;
-        self.icon_present = true;
-        let result = self.add_icon();
-        if result.is_err() {
-            self.icon_present = false;
-        }
-        result
+        self.add_icon()
     }
 
     fn update_menu(&mut self, menu: &MenuModel) -> std::io::Result<()> {
@@ -603,6 +660,42 @@ mod tests {
     use std::rc::Rc;
 
     use crate::effects::diagnostics::Diagnostics;
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    #[ignore = "requires an interactive Explorer notification area"]
+    fn shell_accepts_tooltip_updates_across_pause_recreation_and_resume() {
+        let mut tray = WindowsTray::create("tooltip-test").unwrap();
+        let active = MenuModel::new(RunState::Active, false);
+        tray.update_menu(&active).unwrap();
+        let icon = tray.load_fallback_icon().unwrap();
+        ShellEffect::add_icon(&mut tray, &icon, CALLBACK_MESSAGE).unwrap();
+        assert_eq!(tray.tooltip_state, Some(RunState::Active));
+        tray.sync(&MenuModel::new(RunState::Paused, false)).unwrap();
+        assert_eq!(tray.tooltip_state, Some(RunState::Paused));
+        tray.update_icon_after_taskbar_created().unwrap();
+        assert_eq!(tray.tooltip_state, Some(RunState::Paused));
+        tray.sync(&active).unwrap();
+        assert_eq!(tray.tooltip_state, Some(RunState::Active));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn standard_tooltip_identifies_the_app_and_current_hotkey_state() {
+        use windows_sys::Win32::UI::Shell::{NIF_SHOWTIP, NIF_TIP};
+
+        for (state, expected) in [
+            (RunState::Active, "Listening (Ctrl+Alt+C)"),
+            (RunState::Paused, "Paused (Ctrl+Alt+C)"),
+        ] {
+            let data = WindowsTray::tooltip_data(std::ptr::null_mut(), state);
+            assert_eq!(data.uFlags, NIF_TIP | NIF_SHOWTIP);
+            let end = data.szTip.iter().position(|&ch| ch == 0).unwrap();
+            let text = String::from_utf16(&data.szTip[..end]).unwrap();
+            let title = concat!("wcenter v", env!("CARGO_PKG_VERSION"));
+            assert_eq!(text.lines().collect::<Vec<_>>(), [title, expected]);
+        }
+    }
 
     #[test]
     fn menu_contains_exactly_pause_or_resume_autostart_and_quit() {
@@ -794,5 +887,47 @@ mod tests {
             shell_event(CALLBACK_MESSAGE, 0xC123, 8, CALLBACK_MESSAGE, 7, 2),
             None
         );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn sent_icon_activations_reach_the_runtime_queue() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            MSG, PM_REMOVE, PeekMessageW, SendMessageW, WM_CONTEXTMENU, WM_LBUTTONUP, WM_RBUTTONUP,
+        };
+
+        for event in [WM_LBUTTONUP, WM_RBUTTONUP, WM_CONTEXTMENU, 0x400, 0x401] {
+            let tray = WindowsTray::create("callback-test").unwrap();
+            let callback = tray.callback_message();
+            let packed = ((ICON_ID << 16) | event) as isize;
+            let mut message = MSG::default();
+            // SAFETY: the test owns the window and only sends scalar shell parameters.
+            unsafe {
+                SendMessageW(tray.hwnd(), CALLBACK_MESSAGE, 0, 0x404);
+                SendMessageW(tray.hwnd(), CALLBACK_MESSAGE, 0, packed);
+                SendMessageW(tray.hwnd(), CALLBACK_MESSAGE, 0, packed);
+                assert_ne!(
+                    PeekMessageW(&mut message, tray.hwnd(), callback, callback, PM_REMOVE),
+                    0,
+                    "missing activation {event:#x}"
+                );
+            }
+            assert_eq!(
+                shell_event(
+                    message.message,
+                    0,
+                    tray.hwnd() as usize,
+                    callback,
+                    message.hwnd as usize,
+                    message.lParam,
+                ),
+                Some(ShellEvent::IconCallback(event))
+            );
+            // SAFETY: consume only this window's private menu messages.
+            assert_eq!(
+                unsafe { PeekMessageW(&mut message, tray.hwnd(), callback, callback, PM_REMOVE) },
+                0
+            );
+        }
     }
 }

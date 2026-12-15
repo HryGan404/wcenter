@@ -244,7 +244,11 @@ def inspect_msi(path: Path) -> None:
         sector_size,
         directory_sector_count if major == 4 else None,
     )
-    if entries.get("Win") != 2:
+    # Windows Installer database CLSID and the MSI-encoded _Tables stream.
+    root = (first_directory_sector + 1) * sector_size
+    if data[root + 80 : root + 96] != bytes.fromhex("84100c0000000000c000000000000046"):
+        raise ArtifactError(f"{path.name} has no Windows Installer database CLSID")
+    if entries.get("\u4840\u3f7f\u4164\u422f\u4836") != 2:
         raise ArtifactError(f"{path.name} has no Windows Installer database stream")
 
 

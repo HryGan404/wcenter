@@ -161,7 +161,7 @@ pub struct MessageWindowHandle {
 #[cfg(test)]
 #[derive(Debug, Default)]
 pub struct TestMessageWindowHook {
-    pub reply: std::sync::Mutex<Option<crate::platforms::windows::control::DispatchOutcome>>,
+    pub reply: crate::platforms::windows::control::DispatchOutcome,
     pub posted_completions: std::sync::atomic::AtomicUsize,
     pub completion_error: std::sync::atomic::AtomicBool,
     pub stop_error: std::sync::atomic::AtomicBool,
@@ -530,13 +530,7 @@ impl MessageWindowHandle {
     ) -> Result<(), HotkeyStartupError> {
         #[cfg(test)]
         if let Some(hook) = &self.test_hook {
-            let outcome = hook
-                .reply
-                .lock()
-                .expect("synthetic message reply")
-                .take()
-                .ok_or_else(|| HotkeyStartupError::Other("synthetic reply exhausted".into()))?;
-            let _ = reply.send(outcome);
+            let _ = reply.send(hook.reply.clone());
             return Ok(());
         }
         use crate::platforms::windows::runtime::{CONTROL_MESSAGE, RuntimeEvent};
@@ -740,7 +734,7 @@ impl MessageWindowHandle {
                 main_loop_stopped: false,
             })),
             test_hook: Some(std::sync::Arc::new(TestMessageWindowHook {
-                reply: std::sync::Mutex::new(Some(reply)),
+                reply,
                 posted_completions: std::sync::atomic::AtomicUsize::new(0),
                 completion_error: std::sync::atomic::AtomicBool::new(false),
                 stop_error: std::sync::atomic::AtomicBool::new(false),
