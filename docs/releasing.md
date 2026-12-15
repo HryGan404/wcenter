@@ -1,7 +1,6 @@
 # Releasing wcenter
 
-No GitHub Release has been published yet. Once the release prerequisites below
-are configured, a `v<semver>` tag whose version exactly matches `Cargo.toml`
+A `v<semver>` tag whose version exactly matches `Cargo.toml`
 publishes `wcenter_<version>_amd64.deb`, accompanied by `SHA256SUMS`.
 
 ## Compatibility
@@ -75,7 +74,7 @@ workflow fails before publishing.
 Users install the deb with:
 
 ```bash
-sudo apt install ./wcenter_0.1.0_amd64.deb
+sudo apt install ./wcenter_0.1.1_amd64.deb
 wcenter --version
 ```
 

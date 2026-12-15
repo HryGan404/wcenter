@@ -23,17 +23,16 @@
 运行环境需要支持 EWMH 的窗口管理器，以及当前用户的 D-Bus session bus。托盘功能还需要
 StatusNotifier/AppIndicator 宿主；没有宿主时，其余功能不受影响。
 
-打包流程会生成 Debian 包（`.deb`）。目前还没有发布 GitHub Release；推送匹配版本标签后，
-发布工作流才会运行。AppImage 暂未提供。
+推送匹配版本的标签会触发 Debian 包（`.deb`）发布流程。AppImage 暂未提供。
 
 ## 安装
 
-首次 GitHub Release 发布后，下载 `wcenter_<version>_amd64.deb` 和 `SHA256SUMS`，
+从 [GitHub Releases](https://github.com/HryGan404/wcenter/releases) 下载 `wcenter_<version>_amd64.deb` 和 `SHA256SUMS`，
 放到同一目录后执行：
 
 ```bash
 sha256sum -c SHA256SUMS
-sudo apt install ./wcenter_0.1.0_amd64.deb
+sudo apt install ./wcenter_0.1.1_amd64.deb
 wcenter --version
 ```
 
@@ -147,8 +146,7 @@ autostart: off
 ### 托盘
 
 托盘菜单固定为英文，只有 `Pause`/`Resume`、`Autostart` 和 `Quit`。StatusNotifier 菜单
-不提供居中动作。托盘宿主在运行中消失后，程序不会重新连接；重启 `wcenter` 时会再次
-尝试注册。
+不提供居中动作。图标注册成功后，如果托盘宿主暂时断开，宿主恢复时图标会自动重新出现。
 
 ### 自启
 
@@ -315,7 +313,7 @@ README 中的版本化下载示例一致。完整流程见 [docs/releasing.md](d
 - 单一逻辑屏幕是可靠支持范围。
 - 独立多显示器会根据窗口与工作区的交集选择目标，但 GNOME 特定布局仍为尽力支持。
 - 缺少 frame extents 时使用客户区几何计算。合成器绘制的阴影不参与计算。
-- 托盘宿主缺失或运行中消失时，托盘功能不可用。
+- 如果启动时没有托盘宿主，需在宿主可用后重启 `wcenter` 才能显示图标。
 - 目前还不提供 AppImage、自动更新或设置界面。
 
 ## 验证状态

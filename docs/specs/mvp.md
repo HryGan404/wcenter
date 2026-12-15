@@ -283,8 +283,9 @@ If no StatusNotifierWatcher/Host is found at startup:
 - Continue starting the core features, Trigger, and D-Bus control.
 - Do not show a dialog or treat a missing tray as a startup failure.
 
-If the host disappears during runtime, do not rebuild the tray dynamically. Try
-to register again after the process restarts.
+In 0.1.0, losing the host required a process restart to restore the icon.
+After 0.1.0, keep the initialized indicator alive so it automatically
+re-registers when the watcher returns.
 
 ## 7. Autostart
 
@@ -500,8 +501,8 @@ This probe remains a maintenance gate, not a public feature promise of the MVP.
 - `_KDE_NET_WM_WINDOW_TYPE_OVERRIDE` is accepted only when the window also
   explicitly includes `_NET_WM_WINDOW_TYPE_NORMAL` and `_NET_WM_ACTION_MOVE`.
   A real Weixin installation has not been verified.
-- There is no graphical icon when the tray host is missing and no dynamic
-  recovery.
+- If the tray host is missing at startup, the icon requires a process
+  restart once the host is available.
 - The first version does not provide an uninstaller. Removing the deb or binary
   does not automatically disable Autostart.
 

@@ -286,7 +286,11 @@ impl TestSession {
             .collect()
     }
 
-    fn registered_sender_and_path(&self) -> (String, String) {
+    fn wait_for_tray_registration(&self) -> (String, String) {
+        let deadline = Instant::now() + WAIT;
+        while Instant::now() < deadline && self.read_registrations().is_empty() {
+            std::thread::sleep(Duration::from_millis(20));
+        }
         self.read_registrations()
             .into_iter()
             .find_map(|line| {
@@ -994,11 +998,7 @@ fn tray_quit_exits_cleanly_and_releases_the_session_and_trigger() {
     let mut resident = session.spawn_start();
     session.wait_for_control();
 
-    let deadline = Instant::now() + WAIT;
-    while Instant::now() < deadline && session.read_registrations().is_empty() {
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    let (owner, registration) = session.registered_sender_and_path();
+    let (owner, registration) = session.wait_for_tray_registration();
     let entries = session.menu_items_for_registration(&owner, &registration);
     assert_eq!(
         entries
@@ -1045,11 +1045,7 @@ fn tray_pause_resume_and_autostart_events_delegate_to_the_service() {
     let mut resident = session.spawn_start();
     session.wait_for_control();
 
-    let deadline = Instant::now() + WAIT;
-    while Instant::now() < deadline && session.read_registrations().is_empty() {
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    let (owner, registration) = session.registered_sender_and_path();
+    let (owner, registration) = session.wait_for_tray_registration();
     let menu_path = session.tray_menu_path_for_owner(&owner, &registration);
     let entries = session.tray_menu_items(&owner, &menu_path);
     let pause_id = entries[0].id;
@@ -1099,7 +1095,7 @@ fn tray_pause_resume_and_autostart_events_delegate_to_the_service() {
 }
 
 #[test]
-fn tray_is_not_restored_after_the_status_notifier_host_restarts() {
+fn tray_is_restored_after_the_status_notifier_host_restarts() {
     let _serial = SERIAL
         .get_or_init(Default::default)
         .lock()
@@ -1110,42 +1106,22 @@ fn tray_is_not_restored_after_the_status_notifier_host_restarts() {
     let mut resident = session.spawn_start();
     session.wait_for_control();
 
-    let deadline = Instant::now() + WAIT;
-    while Instant::now() < deadline && session.read_registrations().is_empty() {
-        std::thread::sleep(Duration::from_millis(20));
+    session.wait_for_tray_registration();
+    for _ in 0..2 {
+        session.stop_status_notifier_host();
+        std::fs::remove_file(&session.registrations_path)
+            .expect("clear previous host registrations");
+        assert_success(&session.run(&["pause"]));
+        assert_eq!(session.status_state(), "running (paused)");
+        session = session.with_status_notifier_host();
+
+        let (owner, registration) = session.wait_for_tray_registration();
+        let menu_path = session.tray_menu_path_for_owner(&owner, &registration);
+        let entries = session.tray_menu_items(&owner, &menu_path);
+        assert_eq!(entries[0].label, "Resume");
+        session.click_menu_entry(&owner, &menu_path, entries[0].id);
+        assert_eq!(session.status_state(), "running (active)");
     }
-    assert_eq!(
-        session
-            .read_registrations()
-            .iter()
-            .filter(|line| line
-                .split_once('\t')
-                .is_some_and(|(_, item)| item.ends_with("/org/ayatana/NotificationItem/wcenter")))
-            .count(),
-        1
-    );
-
-    session.stop_status_notifier_host();
-    std::thread::sleep(Duration::from_millis(250));
-    session = session.with_status_notifier_host();
-    std::thread::sleep(Duration::from_millis(500));
-
-    assert_eq!(
-        session
-            .read_registrations()
-            .iter()
-            .filter(|line| line
-                .split_once('\t')
-                .is_some_and(|(_, item)| item.ends_with("/org/ayatana/NotificationItem/wcenter")))
-            .count(),
-        1,
-        "tray must not dynamically register with a restarted host:\n{}",
-        std::fs::read_to_string(&session.stderr_path).unwrap_or_default()
-    );
-    assert_eq!(session.status_state(), "running (active)");
-    assert_success(&session.run(&["pause"]));
-    assert_eq!(session.status_state(), "running (paused)");
-    assert_success(&session.run(&["resume"]));
 
     assert_success(&session.run(&["quit"]));
     let status = session.wait_for_exit(&mut resident);
