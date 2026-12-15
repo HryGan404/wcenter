@@ -29,19 +29,18 @@ The runtime requires an EWMH-compatible window manager and the user's D-Bus
 session bus. The tray also requires a StatusNotifier/AppIndicator host; without
 one, the other features continue to work.
 
-Packaging is configured to produce a Debian package (`.deb`). No GitHub Release
-has been published yet; the release workflow runs when a matching version tag
-is pushed. An AppImage is not available yet.
+The release workflow publishes a Debian package (`.deb`) for each matching
+version tag. An AppImage is not available yet.
 
 ## Installation
 
-After the first GitHub Release is published, download
+From [GitHub Releases](https://github.com/HryGan404/wcenter/releases), download
 `wcenter_<version>_amd64.deb` and `SHA256SUMS`, place both files in the same
 directory, and run:
 
 ```bash
 sha256sum -c SHA256SUMS
-sudo apt install ./wcenter_0.1.0_amd64.deb
+sudo apt install ./wcenter_0.1.1_amd64.deb
 wcenter --version
 ```
 
@@ -167,8 +166,8 @@ Exit codes:
 
 The tray menu is always in English and contains only `Pause`/`Resume`,
 `Autostart`, and `Quit`. The StatusNotifier menu does not provide a centering
-action. If the tray host disappears while `wcenter` is running, it does not
-reconnect; `wcenter` tries again after a restart.
+action. If the tray host temporarily disappears after the icon has been
+registered, the icon returns automatically when the host comes back.
 
 ### Autostart
 
@@ -373,7 +372,7 @@ examples in both READMEs. See
   Work area, but GNOME-specific layouts remain best-effort.
 - When frame extents are missing, the client geometry is used. Shadows drawn by
   the compositor do not participate in the calculation.
-- The tray is unavailable when its host is missing or disappears at runtime.
+- If no tray host is available at startup, restart `wcenter` once the host is available.
 - An AppImage, automatic updates, and a settings UI are not available yet.
 
 ## Verification status

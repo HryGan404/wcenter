@@ -2,8 +2,8 @@
 
 A `v<semver>` tag whose version exactly matches `Cargo.toml` publishes the
 Supported Linux release, `wcenter_<version>_amd64.deb`, accompanied by
-`SHA256SUMS`. Windows builds use a separate, later promotion path after physical
-acceptance; the tag-triggered Linux Release does not wait for that build.
+`SHA256SUMS`. Windows builds use a separate promotion workflow after physical
+acceptance. The tag-triggered Linux Release does not wait for that build.
 
 ## Compatibility
 
@@ -80,7 +80,7 @@ publishing.
 Users install the deb with:
 
 ```bash
-sudo apt install ./wcenter_0.1.0_amd64.deb
+sudo apt install ./wcenter_0.1.1_amd64.deb
 wcenter --version
 ```
 

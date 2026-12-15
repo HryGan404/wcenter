@@ -113,8 +113,7 @@ pub enum MenuActionOutcome {
     QuitRequested,
 }
 
-/// StatusNotifier host state at process startup. This is never re-armed after
-/// initialization; a host that disappears remains absent until the next run.
+/// StatusNotifier host state at process startup.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum HostState {
     Available,
@@ -134,17 +133,15 @@ pub fn startup_action(host: HostState) -> StartupAction {
     }
 }
 
-/// A tray adapter that was initialized during this process start. Dropping it
-/// removes the indicator; it is never recreated after host loss.
+/// Owns the indicator and menu for the lifetime of the daemon.
 pub struct TrayRuntime<W>
 where
     W: WindowSystem + Send + Sync + 'static,
 {
     service: Arc<ApplicationService<W>>,
     diagnostics: Arc<dyn Diagnostics + Send + Sync>,
-    // Keep the indicator alive while connected. `connection-changed(false)`
-    // permanently removes it so it cannot reconnect to a later watcher.
-    _indicator: std::rc::Rc<std::cell::RefCell<Option<appindicator3::Indicator>>>,
+    // AppIndicator re-registers with a returning watcher while the indicator is alive.
+    _indicator: appindicator3::Indicator,
     _menu: gtk::Menu,
     pause: gtk::MenuItem,
     autostart: gtk::CheckMenuItem,
@@ -359,32 +356,6 @@ where
     indicator.set_title(Some("wcenter"));
     indicator.set_menu(Some(&menu));
     indicator.set_status(appindicator3::IndicatorStatus::Active);
-    let indicator = std::rc::Rc::new(std::cell::RefCell::new(Some(indicator)));
-    let had_connection = std::rc::Rc::new(std::cell::Cell::new(false));
-    {
-        let indicator_slot = std::rc::Rc::clone(&indicator);
-        indicator
-            .borrow()
-            .as_ref()
-            .expect("tray indicator is initialized")
-            .connect_connection_changed(move |_, connected| {
-                if connected {
-                    had_connection.set(true);
-                    return;
-                }
-                if !had_connection.get() {
-                    return;
-                }
-                let indicator = {
-                    let mut slot = indicator_slot.borrow_mut();
-                    slot.take()
-                };
-                if let Some(indicator) = indicator {
-                    indicator.set_status(appindicator3::IndicatorStatus::Passive);
-                    drop(indicator);
-                }
-            });
-    }
     indicator_app_ready();
 
     let runtime = TrayRuntime {
