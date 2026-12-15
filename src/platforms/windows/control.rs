@@ -543,8 +543,8 @@ mod native {
 
     use windows_sys::Win32::Foundation::{
         CloseHandle, ERROR_ALREADY_EXISTS, ERROR_BROKEN_PIPE, ERROR_IO_PENDING, ERROR_MORE_DATA,
-        ERROR_OPERATION_ABORTED, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, GENERIC_READ,
-        GENERIC_WRITE, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+        ERROR_NO_DATA, ERROR_OPERATION_ABORTED, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED,
+        GENERIC_READ, GENERIC_WRITE, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT,
     };
     use windows_sys::Win32::Security::Authorization::{
         ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
@@ -897,6 +897,36 @@ mod native {
         }
     }
 
+    #[cfg(test)]
+    #[test]
+    fn pipe_recovers_when_client_leaves_before_connect_named_pipe() {
+        let pipe = format!(r"\\.\pipe\wcenter.early-eof-{}", std::process::id());
+        let mut server = ControlServer::create(&pipe).unwrap();
+        let stop = CloseGate::new().unwrap();
+        let client = || {
+            std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&pipe)
+                .unwrap()
+        };
+        // Force the client to open and close between CreateNamedPipeW and ConnectNamedPipe.
+        drop(client());
+        assert!(!server.connect(&stop).unwrap());
+        // The server must listen again before a second client can open the pipe.
+        std::thread::scope(|scope| {
+            let listener = scope.spawn(|| server.connect(&stop));
+            let name = wide(&pipe);
+            // SAFETY: name is NUL-terminated and lives for this call.
+            if unsafe { WaitNamedPipeW(name.as_ptr(), 2000) } == 0 {
+                stop.close().unwrap();
+                panic!("pipe did not become available after early disconnect");
+            }
+            let _next = client();
+            assert!(listener.join().unwrap().unwrap());
+        });
+    }
+
     pub struct ControlServer {
         handle: OwnedHandle,
     }
@@ -959,6 +989,12 @@ mod native {
                 let error = last_error();
                 match error.raw_os_error().map(|code| code as u32) {
                     Some(ERROR_PIPE_CONNECTED) => return Ok(true),
+                    Some(ERROR_NO_DATA) => {
+                        // A client opened and closed the instance before ConnectNamedPipe.
+                        // Disconnect it before the lifecycle waits for another client.
+                        self.discard_current_instance()?;
+                        return Ok(false);
+                    }
                     Some(ERROR_IO_PENDING) => true,
                     _ => return Err(error),
                 }
@@ -1292,7 +1328,7 @@ mod native {
         quit_completion: &super::QuitCompletionGate,
     ) -> io::Result<super::ServeOutcome> {
         if !server.connect(stop)? {
-            // Shutdown interrupted the pending connection.
+            // Shutdown or an early client disconnect left no request to serve.
             return Ok(super::ServeOutcome::default());
         }
         let mut io = NativeIo { server, stop };
