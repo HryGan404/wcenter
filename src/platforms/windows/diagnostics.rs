@@ -11,7 +11,7 @@ use std::time::SystemTime;
 use crate::effects::diagnostics::{
     DiagnosticSink, Diagnostics as DiagnosticsEffect, LocalTimeFormatter, TimeSource,
 };
-use crate::windows::path;
+use crate::platforms::windows::path;
 
 pub const LOG_LIMIT: u64 = 1_048_576;
 

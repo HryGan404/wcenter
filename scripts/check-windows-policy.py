@@ -69,7 +69,7 @@ def forbidden_dependencies(tree: str) -> list[str]:
 
 
 def windows_source_files(repo: Path) -> list[Path]:
-    files = sorted((repo / "src/windows").glob("**/*.rs"))
+    files = sorted((repo / "src/platforms/windows").glob("**/*.rs"))
     for relative in (
         "build.rs",
         "src/main.rs",

@@ -12,7 +12,7 @@ use dbus::arg::Variant;
 use dbus::arg::messageitem::MessageItem;
 use dbus::blocking::{BlockingSender as _, Connection};
 use dbus::message::Message;
-use wcenter::control::{INTERFACE, OBJECT_PATH, SERVICE_NAME};
+use wcenter::platforms::linux::control::{INTERFACE, OBJECT_PATH, SERVICE_NAME};
 use x11rb::COPY_DEPTH_FROM_PARENT;
 use x11rb::connection::Connection as _;
 use x11rb::protocol::xproto::{

@@ -1,7 +1,7 @@
 #[cfg(windows)]
 fn main() -> std::process::ExitCode {
     std::process::ExitCode::from(
-        wcenter::windows::installer::helper_main_with_args(std::env::args()) as u8,
+        wcenter::platforms::windows::installer::helper_main_with_args(std::env::args()) as u8,
     )
 }
 

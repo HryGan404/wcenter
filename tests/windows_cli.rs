@@ -6,10 +6,17 @@ fn run(arguments: &[&str]) -> std::process::Output {
     run_for(arguments, &test_instance_id())
 }
 
-fn run_for(arguments: &[&str], instance: &str) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_wcenter"))
+fn command_for(instance: &str) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_wcenter"));
+    command
         .env("WCENTER_WINDOWS_CONTROL_ONLY", "1")
         .env("WCENTER_WINDOWS_CONTROL_STATE", instance)
+        .stdin(std::process::Stdio::null());
+    command
+}
+
+fn run_for(arguments: &[&str], instance: &str) -> std::process::Output {
+    command_for(instance)
         .args(arguments)
         .output()
         .expect("run Windows wcenter command")
@@ -18,12 +25,9 @@ fn run_for(arguments: &[&str], instance: &str) -> std::process::Output {
 #[test]
 fn duplicate_start_is_idempotent_and_prints_the_exact_result() {
     let instance = test_instance_id();
-    let mut first = Command::new(env!("CARGO_BIN_EXE_wcenter"))
-        .env("WCENTER_WINDOWS_CONTROL_ONLY", "1")
-        .env("WCENTER_WINDOWS_CONTROL_STATE", &instance)
-        .stdin(std::process::Stdio::null())
+    let mut first = command_for(&instance)
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
         .spawn()
         .expect("spawn first control-only instance");
 
@@ -56,10 +60,7 @@ fn duplicate_start_is_idempotent_and_prints_the_exact_result() {
 #[test]
 fn quit_response_precedes_a_clean_process_exit_and_restart() {
     let instance = test_instance_id();
-    let mut first = Command::new(env!("CARGO_BIN_EXE_wcenter"))
-        .env("WCENTER_WINDOWS_CONTROL_ONLY", "1")
-        .env("WCENTER_WINDOWS_CONTROL_STATE", &instance)
-        .stdin(std::process::Stdio::null())
+    let mut first = command_for(&instance)
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn()
@@ -72,10 +73,7 @@ fn quit_response_precedes_a_clean_process_exit_and_restart() {
         Some(0)
     );
 
-    let mut restarted = Command::new(env!("CARGO_BIN_EXE_wcenter"))
-        .env("WCENTER_WINDOWS_CONTROL_ONLY", "1")
-        .env("WCENTER_WINDOWS_CONTROL_STATE", &instance)
-        .stdin(std::process::Stdio::null())
+    let mut restarted = command_for(&instance)
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn()

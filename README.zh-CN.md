@@ -217,24 +217,41 @@ X11 被动按键抓取 ──────► ApplicationService
 
 ```text
 src/
-├── main.rs          # 进程入口和退出码
-├── cli.rs           # 命令行解析与输出格式
-├── daemon.rs        # 常驻进程和事件循环
-├── control.rs       # D-Bus 单实例名称和控制接口
-├── application.rs   # 运行状态、居中规则和统一请求接口
-├── system.rs        # WindowSystem trait 和窗口系统数据
-├── x11.rs           # X11/EWMH 适配器
-├── tray.rs          # StatusNotifier/dbusmenu 适配器
-├── autostart.rs     # XDG Autostart 文件
-└── logging.rs       # 标准错误与轮转日志
+├── main.rs              # 进程入口和退出码
+├── cli.rs               # 命令行解析与输出格式
+├── application.rs       # 运行状态、居中规则和统一请求接口
+├── system.rs            # WindowSystem trait 和窗口系统数据
+├── platform.rs          # Platform 运行时组合
+├── platforms.rs         # Platform 模块选择
+└── platforms/
+    ├── windows.rs       # Windows 入口
+    ├── linux.rs         # Linux 入口
+    ├── linux/
+    │   ├── daemon.rs    # 常驻进程和事件循环
+    │   ├── control.rs   # D-Bus 所有权和控制接口
+    │   ├── x11.rs       # X11/EWMH 适配器
+    │   ├── tray.rs      # StatusNotifier/dbusmenu 适配器
+    │   ├── autostart.rs # XDG Autostart 文件
+    │   └── logging.rs   # 标准错误与轮转日志
+    └── windows/
+        ├── cli.rs       # Windows 命令分发
+        ├── runtime.rs   # 常驻进程和事件循环
+        ├── control.rs   # 命名管道控制接口
+        ├── window.rs    # Win32 窗口适配器
+        ├── hotkey.rs    # Win32 Trigger 和消息窗口
+        ├── tray.rs      # 通知区域适配器
+        ├── autostart.rs # 当前用户 Run 值
+        ├── diagnostics.rs
+        ├── installer.rs
+        └── path.rs
 ```
 
 `ApplicationService` 保存 Active/Paused 状态，并处理
 `Pause`、`Resume`、`Status`、`Autostart`、`Trigger` 和 `Quit` 请求。快捷键、CLI、
 托盘和 D-Bus 都通过这个服务处理操作。
 
-`system.rs` 定义 `WindowSystem`，`x11.rs` 实现这个接口。EWMH 属性读取、快捷键抓取、
-几何计算和移动请求都在 X11 适配器里。`control.rs` 使用
+`system.rs` 定义 `WindowSystem`，`platforms/linux/x11.rs` 实现这个接口。EWMH 属性读取、
+快捷键抓取、几何计算和移动请求都在 X11 适配器里。`platforms/linux/control.rs` 使用
 `org.wcenter.Wcenter`、`/org/wcenter/Wcenter` 和 `org.wcenter.Control1`
 提供 D-Bus 控制接口。
 

@@ -34,15 +34,3 @@ fn windows_composition_selects_native_adapters() {
         }
     );
 }
-
-#[test]
-fn windows_tray_is_native_while_linux_tray_remains_status_notifier() {
-    assert_eq!(
-        choose_platform(Platform::Windows).tray,
-        TrayRuntime::NativeNotificationArea
-    );
-    assert_eq!(
-        choose_platform(Platform::Linux).tray,
-        TrayRuntime::StatusNotifier
-    );
-}

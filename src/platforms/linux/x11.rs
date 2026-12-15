@@ -2443,7 +2443,7 @@ mod tests {
         };
         let service = crate::application::ApplicationService::new(
             system,
-            crate::autostart::XdgAutostart::from_parts(
+            crate::platforms::linux::autostart::XdgAutostart::from_parts(
                 std::env::temp_dir().join("wcenter-x11-test-autostart.desktop"),
                 std::env::current_exe().expect("current test executable"),
             ),
@@ -2548,7 +2548,7 @@ mod tests {
         };
         let service = crate::application::ApplicationService::new(
             system,
-            crate::autostart::XdgAutostart::from_parts(
+            crate::platforms::linux::autostart::XdgAutostart::from_parts(
                 std::env::temp_dir().join("wcenter-x11-weixin-autostart.desktop"),
                 std::env::current_exe().expect("current test executable"),
             ),
@@ -3125,7 +3125,7 @@ mod tests {
         };
         let service = crate::application::ApplicationService::new(
             system,
-            crate::autostart::XdgAutostart::from_parts(
+            crate::platforms::linux::autostart::XdgAutostart::from_parts(
                 std::env::temp_dir().join("wcenter-x11-acceptance-autostart.desktop"),
                 std::env::current_exe().expect("current test executable"),
             ),

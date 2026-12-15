@@ -54,7 +54,7 @@ class WindowsPolicyTest(unittest.TestCase):
         module = load_module()
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            clean = root / "src/windows"
+            clean = root / "src/platforms/windows"
             clean.mkdir(parents=True)
             for relative in (
                 "build.rs",

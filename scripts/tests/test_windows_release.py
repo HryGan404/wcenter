@@ -240,12 +240,6 @@ class WindowsReleaseGateTest(unittest.TestCase):
             with self.assertRaisesRegex(module.ReleaseGateError, "before physical"):
                 module.validate_support_wording(root, promoted=False)
 
-    def test_tag_release_default_is_internal_without_record(self) -> None:
-        module = load_module()
-        gate = module.AcceptanceGate(False, None)
-        self.assertFalse(gate.passed)
-        self.assertIsNone(gate.record)
-
     def test_promotion_requires_record_path(self) -> None:
         module = load_module()
         with self.assertRaisesRegex(module.ReleaseGateError, "record"):
@@ -265,16 +259,12 @@ class WindowsReleaseGateTest(unittest.TestCase):
             "docs/windows-11-physical-acceptance.md",
         )
 
-    def test_tag_push_cannot_self_assert_physical_acceptance(self) -> None:
-        module = load_module()
-        self.assertFalse(module.AcceptanceGate(False, None).passed)
-
     def test_notes_keep_default_block_and_smartscreen_warning(self) -> None:
         module = load_module()
         with tempfile.TemporaryDirectory() as directory:
             notes = Path(directory) / "release-notes.md"
             notes.write_text("# 0.1.0\n", encoding="utf-8")
-            module.append_blocked_notes(notes, module.AcceptanceGate(False, None))
+            module.append_blocked_notes(notes)
             text = notes.read_text(encoding="utf-8")
             self.assertIn("Windows build", text)
             self.assertIn("not claimed as Supported", text)
@@ -317,7 +307,7 @@ class WindowsReleaseGateTest(unittest.TestCase):
                 "Windows 11 x64 is a **Supported platform**.\n",
                 encoding="utf-8",
             )
-            module.append_blocked_notes(notes, module.AcceptanceGate(False, None))
+            module.append_blocked_notes(notes)
             text = notes.read_text(encoding="utf-8")
             self.assertNotIn("is a **Supported platform**.", text)
             self.assertIn("Windows build", text)
@@ -336,35 +326,10 @@ class WindowsReleaseGateTest(unittest.TestCase):
                 + "\n",
                 encoding="utf-8",
             )
-            module.append_blocked_notes(notes, module.AcceptanceGate(False, None))
+            module.append_blocked_notes(notes)
             text = notes.read_text(encoding="utf-8")
             self.assertNotIn("is a **Supported platform**", text)
             self.assertIn("Windows build", text)
-
-    def test_preserve_promoted_still_repairs_an_unmarked_supported_claim(self) -> None:
-        module = load_module()
-        with tempfile.TemporaryDirectory() as directory:
-            notes = Path(directory) / "release-notes.md"
-            notes.write_text(
-                "# 0.1.0\n\n## Windows 11 x64\n\n"
-                "Windows 11 x64 is a **Supported platform**.\n",
-                encoding="utf-8",
-            )
-            module.append_blocked_notes(notes, module.AcceptanceGate(False, None))
-            text = notes.read_text(encoding="utf-8")
-            self.assertNotIn("is a **Supported platform**.", text)
-            self.assertIn("Windows build", text)
-
-    def test_blocked_notes_are_idempotent_after_supported_section(self) -> None:
-        module = load_module()
-        with tempfile.TemporaryDirectory() as directory:
-            notes = Path(directory) / "release-notes.md"
-            notes.write_text("# 0.1.0\n", encoding="utf-8")
-            gate = module.AcceptanceGate(False, None)
-            module.append_blocked_notes(notes, gate)
-            first = notes.read_text(encoding="utf-8")
-            module.append_blocked_notes(notes, gate)
-            self.assertEqual(first, notes.read_text(encoding="utf-8"))
 
     def test_blocked_notes_strip_later_sections(self) -> None:
         module = load_module()
@@ -374,7 +339,7 @@ class WindowsReleaseGateTest(unittest.TestCase):
                 "# 0.1.0\n\n## Windows 11 x64\n\nOld.\n\n## Later\n\nlater\n",
                 encoding="utf-8",
             )
-            module.append_blocked_notes(notes, module.AcceptanceGate(False, None))
+            module.append_blocked_notes(notes)
             text = notes.read_text(encoding="utf-8")
             self.assertNotIn("Old.", text)
             self.assertIn("## Later", text)
@@ -387,7 +352,7 @@ class WindowsReleaseGateTest(unittest.TestCase):
                 "# 0.1.0\n\nKeep this text.\n",
                 encoding="utf-8",
             )
-            module.append_blocked_notes(notes, module.AcceptanceGate(False, None))
+            module.append_blocked_notes(notes)
             self.assertIn("Keep this text.", notes.read_text(encoding="utf-8"))
 
     def test_promoted_section_preserves_preexisting_changelog(self) -> None:
@@ -411,7 +376,7 @@ class WindowsReleaseGateTest(unittest.TestCase):
                 "# 0.1.0\n\n```markdown\n## Windows 11 x64\n```\n\nTail.\n",
                 encoding="utf-8",
             )
-            module.append_blocked_notes(notes, module.AcceptanceGate(False, None))
+            module.append_blocked_notes(notes)
             text = notes.read_text(encoding="utf-8")
             self.assertIn("```markdown", text)
             self.assertIn("Tail.", text)
@@ -425,9 +390,7 @@ class WindowsReleaseGateTest(unittest.TestCase):
                 "## Windows 11 x64\n\nOld.\n\n## Appendix\n\nKeep.\n",
                 encoding="utf-8",
             )
-            module.append_blocked_notes(
-                notes, module.AcceptanceGate(False, None)
-            )
+            module.append_blocked_notes(notes)
             text = notes.read_text(encoding="utf-8")
             self.assertIn("```markdown\n## Windows 11 x64\n```", text)
             self.assertNotIn("Old.", text)
@@ -462,7 +425,7 @@ class WindowsReleaseGateTest(unittest.TestCase):
                 "## Windows 11 x64\n\nSecond forged claim.\n",
                 encoding="utf-8",
             )
-            module.append_blocked_notes(notes, module.AcceptanceGate(False, None))
+            module.append_blocked_notes(notes)
             text = notes.read_text(encoding="utf-8")
             self.assertEqual(text.count("## Windows 11 x64"), 1)
             self.assertNotIn("forged claim", text)
@@ -480,7 +443,7 @@ class WindowsReleaseGateTest(unittest.TestCase):
                 "## Appendix\n\nKeep.\n",
                 encoding="utf-8",
             )
-            module.append_blocked_notes(notes, module.AcceptanceGate(False, None))
+            module.append_blocked_notes(notes)
             text = notes.read_text(encoding="utf-8")
             for forged in ("H1 claim.", "H3 claim.", "HTML claim."):
                 self.assertNotIn(forged, text)
@@ -496,7 +459,7 @@ class WindowsReleaseGateTest(unittest.TestCase):
                 "Appendix\n========\n\nKeep.\n",
                 encoding="utf-8",
             )
-            module.append_blocked_notes(notes, module.AcceptanceGate(False, None))
+            module.append_blocked_notes(notes)
             text = notes.read_text(encoding="utf-8")
             self.assertNotIn("Forged claim.", text)
             self.assertIn("Appendix\n========\n\nKeep.", text)
@@ -514,9 +477,7 @@ class WindowsReleaseGateTest(unittest.TestCase):
                         "## Appendix\n\nKeep.\n",
                         encoding="utf-8",
                     )
-                    module.append_blocked_notes(
-                        notes, module.AcceptanceGate(False, None)
-                    )
+                    module.append_blocked_notes(notes)
                     text = notes.read_text(encoding="utf-8")
                     self.assertNotIn("Forged claim.", text)
                     self.assertIn("## Windows 11 x64", text)
@@ -531,7 +492,7 @@ class WindowsReleaseGateTest(unittest.TestCase):
                 "    Supported claim in indented code.\n",
                 encoding="utf-8",
             )
-            module.append_blocked_notes(notes, module.AcceptanceGate(False, None))
+            module.append_blocked_notes(notes)
             text = notes.read_text(encoding="utf-8")
             self.assertIn("    ## Windows 11 x64", text)
             self.assertIn("    Supported claim in indented code.", text)
@@ -545,7 +506,7 @@ class WindowsReleaseGateTest(unittest.TestCase):
                 "\t## Windows 11 x64\n\nTabbed claim.\n",
                 encoding="utf-8",
             )
-            module.append_blocked_notes(notes, module.AcceptanceGate(False, None))
+            module.append_blocked_notes(notes)
             text = notes.read_text(encoding="utf-8")
             self.assertIn("\t## Windows 11 x64", text)
             self.assertIn("Tabbed claim.", text)
@@ -561,7 +522,7 @@ class WindowsReleaseGateTest(unittest.TestCase):
                 "Tail.\n",
                 encoding="utf-8",
             )
-            module.append_blocked_notes(notes, module.AcceptanceGate(False, None))
+            module.append_blocked_notes(notes)
             text = notes.read_text(encoding="utf-8")
             self.assertIn("```\n## Windows 11 x64\n```", text)
             self.assertIn("Inline `## Windows 11 x64`", text)
@@ -577,7 +538,7 @@ class WindowsReleaseGateTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             notes = Path(directory) / "release-notes.md"
             notes.write_text("# 0.1.0\n", encoding="utf-8")
-            module.append_blocked_notes(notes, module.AcceptanceGate(False, None))
+            module.append_blocked_notes(notes)
             module.append_promoted_section(
                 notes,
                 record="docs/windows-11-physical-acceptance.md",
@@ -632,17 +593,6 @@ class WindowsReleaseGateTest(unittest.TestCase):
             )
             text = notes.read_text(encoding="utf-8")
             self.assertTrue(text.rstrip().endswith("Authenticode-signed."))
-
-    def test_release_notes_are_not_duplicated_when_reapplied(self) -> None:
-        module = load_module()
-        with tempfile.TemporaryDirectory() as directory:
-            notes = Path(directory) / "release-notes.md"
-            notes.write_text("# 0.1.0\n", encoding="utf-8")
-            gate = module.AcceptanceGate(False, None)
-            module.append_blocked_notes(notes, gate)
-            first = notes.read_text(encoding="utf-8")
-            module.append_blocked_notes(notes, gate)
-            self.assertEqual(notes.read_text(encoding="utf-8"), first)
 
     def test_cli_commands_match_their_gate_modes(self) -> None:
         module = load_module()

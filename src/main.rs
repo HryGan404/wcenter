@@ -5,12 +5,12 @@ use std::process::ExitCode;
 #[cfg(target_os = "linux")]
 use wcenter::application::AutostartRequest;
 use wcenter::cli::{self, Command, ParseError};
-#[cfg(target_os = "linux")]
-use wcenter::control;
-#[cfg(target_os = "linux")]
-use wcenter::daemon::{self, Startup};
 #[cfg(target_os = "windows")]
 use wcenter::platform;
+#[cfg(target_os = "linux")]
+use wcenter::platforms::linux::control;
+#[cfg(target_os = "linux")]
+use wcenter::platforms::linux::daemon::{self, Startup};
 
 fn main() -> ExitCode {
     #[cfg(target_os = "windows")]
@@ -86,7 +86,7 @@ enum ExitCodeValue {
 
 #[cfg(target_os = "linux")]
 fn report_diagnostic(message: &str) {
-    wcenter::logging::diagnostic(message);
+    wcenter::platforms::linux::logging::diagnostic(message);
 }
 
 #[cfg(target_os = "windows")]
@@ -149,7 +149,7 @@ fn run_linux(command: Command) -> Result<(), ExitCodeValue> {
 
 #[cfg(target_os = "windows")]
 fn run_windows(command: Command) -> Result<(), ExitCodeValue> {
-    match wcenter::windows::cli::execute(command) {
+    match wcenter::platforms::windows::cli::execute(command) {
         Ok(Some(output)) => {
             print!("{output}");
             Ok(())

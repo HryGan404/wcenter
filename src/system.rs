@@ -33,7 +33,6 @@ pub struct NativeWindowFacts {
     pub cloaked: bool,
     pub top_level: bool,
     pub nonzero_size: bool,
-    pub frameless: bool,
     pub minimized: bool,
     pub maximized: bool,
     pub outer_frame: Option<Rect>,
@@ -42,7 +41,7 @@ pub struct NativeWindowFacts {
     pub tool_window: bool,
     pub no_activate: bool,
     pub dialog: bool,
-    pub shell: WindowShell,
+    pub shell_surface: bool,
     pub same_session: bool,
     pub integrity: IntegrityRelation,
 }
@@ -54,7 +53,6 @@ impl NativeWindowFacts {
         cloaked: false,
         top_level: true,
         nonzero_size: true,
-        frameless: false,
         minimized: false,
         maximized: false,
         outer_frame: None,
@@ -63,19 +61,10 @@ impl NativeWindowFacts {
         tool_window: false,
         no_activate: false,
         dialog: false,
-        shell: WindowShell::Application,
+        shell_surface: false,
         same_session: true,
         integrity: IntegrityRelation::Equal,
     };
-}
-
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum WindowShell {
-    #[default]
-    Application,
-    ExplorerFile,
-    UwpWinUi,
-    SystemUi,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -104,7 +93,7 @@ pub fn classify_application(facts: &NativeWindowFacts) -> Eligibility {
         Eligibility::Ineligible(SkipReason::Maximized)
     } else if fullscreen_frame(facts.outer_frame, facts.monitor) {
         Eligibility::Ineligible(SkipReason::Fullscreen)
-    } else if facts.shell == WindowShell::SystemUi {
+    } else if facts.shell_surface {
         Eligibility::Ineligible(SkipReason::ShellSurface)
     } else if facts.owned {
         Eligibility::Ineligible(SkipReason::Owned)
@@ -132,10 +121,9 @@ const FULLSCREEN_TOLERANCE: i64 = 1;
 /// within one pixel of one Display's `rcMonitor`.
 ///
 /// This deliberately does not consult `rcWork` or the window style: an
-/// auto-hidden taskbar must not hide a real fullscreen window, and frameless
-/// normal windows must remain eligible. A window larger than or spanning a
-/// Display exceeds the near-exact tolerance and is therefore not classified
-/// as fullscreen.
+/// auto-hidden taskbar must not hide a real fullscreen window. A window larger
+/// than or spanning a Display exceeds the near-exact tolerance and is therefore
+/// not classified as fullscreen.
 fn fullscreen_frame(window: Option<Rect>, monitor: Option<Rect>) -> bool {
     let (Some(window), Some(monitor)) = (window, monitor) else {
         return false;

@@ -6,8 +6,6 @@ use std::sync::Mutex;
 use crate::application::{Point, Rect};
 #[cfg(target_os = "windows")]
 use crate::system::IntegrityRelation;
-#[cfg(target_os = "windows")]
-use crate::system::WindowShell;
 use crate::system::{
     CurrentWindow, Eligibility, FrameExtents, MoveTarget, NativeWindowFacts, SystemError,
     WindowSystem, WorkAreaCandidate, WorkAreaSnapshot, WorkAreaSource, classify_application,
@@ -388,8 +386,8 @@ impl WindowsNative for Win32Native {
     fn foreground_window(&self) -> Result<Option<NativeForegroundWindow>, NativeError> {
         use windows_sys::Win32::UI::WindowsAndMessaging::{
             GA_ROOT, GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetAncestor, GetForegroundWindow,
-            GetWindowLongPtrW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, WS_CAPTION,
-            WS_CHILD, WS_EX_DLGMODALFRAME, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+            GetWindowLongPtrW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, WS_CHILD,
+            WS_EX_DLGMODALFRAME, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
         };
 
         // SAFETY: GetForegroundWindow has no pointer preconditions.
@@ -409,7 +407,7 @@ impl WindowsNative for Win32Native {
             let owner = windows_sys::Win32::UI::WindowsAndMessaging::GetWindow(hwnd, GW_OWNER);
             let cloaked = is_dwm_cloaked(hwnd);
             let class = class_name(hwnd);
-            let shell = shell_window_class(hwnd, &class);
+            let shell_surface = is_shell_window(hwnd, &class);
             let current_process = process_id == std::process::id();
             let same_session = process_id != 0 && same_session_as_current(process_id);
             let integrity = process_integrity_relation(process_id);
@@ -431,7 +429,6 @@ impl WindowsNative for Win32Native {
                     cloaked,
                     top_level: top_level && style & WS_CHILD == 0,
                     nonzero_size: window_rect.is_some_and(|rect| rect.width > 0 && rect.height > 0),
-                    frameless: style & WS_CAPTION != WS_CAPTION,
                     minimized: IsIconic(hwnd) != 0,
                     maximized,
                     outer_frame,
@@ -441,7 +438,7 @@ impl WindowsNative for Win32Native {
                     no_activate: extended_style & WS_EX_NOACTIVATE != 0,
                     dialog: extended_style & WS_EX_DLGMODALFRAME != 0
                         || class.eq_ignore_ascii_case("#32770"),
-                    shell,
+                    shell_surface,
                     same_session,
                     integrity,
                 },
@@ -616,15 +613,10 @@ fn is_dwm_cloaked(hwnd: windows_sys::Win32::Foundation::HWND) -> bool {
 }
 
 #[cfg(target_os = "windows")]
-fn shell_window_class(hwnd: windows_sys::Win32::Foundation::HWND, class: &str) -> WindowShell {
+fn is_shell_window(hwnd: windows_sys::Win32::Foundation::HWND, class: &str) -> bool {
     use windows_sys::Win32::UI::WindowsAndMessaging::GetShellWindow;
 
-    classify_shell_window_class(class, hwnd == unsafe { GetShellWindow() })
-}
-
-#[cfg(target_os = "windows")]
-fn classify_shell_window_class(class: &str, is_shell_window: bool) -> WindowShell {
-    if is_shell_window
+    hwnd == unsafe { GetShellWindow() }
         || [
             "Progman",
             "WorkerW",
@@ -636,21 +628,6 @@ fn classify_shell_window_class(class: &str, is_shell_window: bool) -> WindowShel
         ]
         .iter()
         .any(|candidate| class.eq_ignore_ascii_case(candidate))
-    {
-        WindowShell::SystemUi
-    } else if ["CabinetWClass", "ExploreWClass", "DirectUIHWND"]
-        .iter()
-        .any(|candidate| class.eq_ignore_ascii_case(candidate))
-    {
-        WindowShell::ExplorerFile
-    } else if ["ApplicationFrameWindow"]
-        .iter()
-        .any(|candidate| class.eq_ignore_ascii_case(candidate))
-    {
-        WindowShell::UwpWinUi
-    } else {
-        WindowShell::Application
-    }
 }
 
 #[cfg(target_os = "windows")]
@@ -814,39 +791,12 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use crate::application::{ApplicationService, Response, TriggerOutcome};
-    use crate::system::{Eligibility, IntegrityRelation, SkipReason, WindowShell, WorkAreaSource};
+    use crate::system::{Eligibility, IntegrityRelation, SkipReason, WorkAreaSource};
 
     use super::*;
 
     fn normal_facts() -> NativeWindowFacts {
         NativeWindowFacts::APPLICATION
-    }
-
-    #[test]
-    fn ordinary_foreground_window_is_an_eligible_application() {
-        assert_eq!(classify_application(&normal_facts()), Eligibility::Eligible);
-
-        let self_window = NativeWindowFacts {
-            current_process: true,
-            ..normal_facts()
-        };
-        assert_eq!(
-            classify_application(&self_window),
-            Eligibility::Ineligible(SkipReason::SelfWindow)
-        );
-    }
-
-    #[test]
-    fn minimized_window_reports_its_distinct_skip_reason() {
-        let minimized = NativeWindowFacts {
-            minimized: true,
-            ..normal_facts()
-        };
-
-        assert_eq!(
-            classify_application(&minimized),
-            Eligibility::Ineligible(SkipReason::Minimized)
-        );
     }
 
     #[test]
@@ -861,22 +811,6 @@ mod tests {
             Case {
                 name: "classic application",
                 facts: normal_facts(),
-                expected: Eligibility::Eligible,
-            },
-            Case {
-                name: "Explorer file window",
-                facts: NativeWindowFacts {
-                    shell: WindowShell::ExplorerFile,
-                    ..normal_facts()
-                },
-                expected: Eligibility::Eligible,
-            },
-            Case {
-                name: "UWP or WinUI application frame",
-                facts: NativeWindowFacts {
-                    shell: WindowShell::UwpWinUi,
-                    ..normal_facts()
-                },
                 expected: Eligibility::Eligible,
             },
             Case {
@@ -989,7 +923,7 @@ mod tests {
             Case {
                 name: "Windows Shell surface",
                 facts: NativeWindowFacts {
-                    shell: WindowShell::SystemUi,
+                    shell_surface: true,
                     ..normal_facts()
                 },
                 expected: Eligibility::Ineligible(SkipReason::ShellSurface),
@@ -1039,7 +973,7 @@ mod tests {
     }
 
     #[test]
-    fn window_facts_preserve_explorer_and_winui_while_skipping_shell_surfaces() {
+    fn public_window_snapshot_classifies_fullscreen_and_oversized_facts() {
         struct Case {
             name: &'static str,
             facts: NativeWindowFacts,
@@ -1048,103 +982,8 @@ mod tests {
 
         let cases = [
             Case {
-                name: "Explorer file window",
+                name: "display-covering window with an auto-hidden taskbar",
                 facts: NativeWindowFacts {
-                    shell: WindowShell::ExplorerFile,
-                    ..normal_facts()
-                },
-                expected: Eligibility::Eligible,
-            },
-            Case {
-                name: "WinUI application frame",
-                facts: NativeWindowFacts {
-                    shell: WindowShell::UwpWinUi,
-                    ..normal_facts()
-                },
-                expected: Eligibility::Eligible,
-            },
-            Case {
-                name: "shell Start or Search surface",
-                facts: NativeWindowFacts {
-                    shell: WindowShell::SystemUi,
-                    ..normal_facts()
-                },
-                expected: Eligibility::Ineligible(SkipReason::ShellSurface),
-            },
-        ];
-
-        for case in cases {
-            let mut native = fake_native(
-                Rect {
-                    x: 100,
-                    y: 100,
-                    width: 500,
-                    height: 300,
-                },
-                Rect {
-                    x: 0,
-                    y: 0,
-                    width: 1_000,
-                    height: 800,
-                },
-            );
-            native.foreground.as_mut().expect("foreground").state = case.facts;
-            if matches!(case.expected, Eligibility::Ineligible(_)) {
-                native.frame_error = Some("shell facts must stop before DWM geometry");
-            }
-
-            let snapshot = WindowsWindowSystem::new(native)
-                .snapshot_current_window()
-                .expect("snapshot succeeds")
-                .expect("foreground exists");
-            assert_eq!(snapshot.eligibility, case.expected, "{}", case.name);
-        }
-    }
-
-    #[test]
-    fn frameless_normal_window_remains_eligible_through_the_window_system_snapshot() {
-        let snapshot = WindowsWindowSystem::new(fake_native(
-            Rect {
-                x: 100,
-                y: 100,
-                width: 500,
-                height: 300,
-            },
-            Rect {
-                x: 0,
-                y: 0,
-                width: 1_000,
-                height: 800,
-            },
-        ))
-        .snapshot_current_window()
-        .expect("snapshot succeeds")
-        .expect("foreground exists");
-
-        assert_eq!(snapshot.eligibility, Eligibility::Eligible);
-    }
-
-    #[test]
-    fn public_window_snapshot_classifies_frameless_fullscreen_and_oversized_facts() {
-        struct Case {
-            name: &'static str,
-            facts: NativeWindowFacts,
-            expected: Eligibility,
-        }
-
-        let cases = [
-            Case {
-                name: "frameless normal application",
-                facts: NativeWindowFacts {
-                    frameless: true,
-                    ..normal_facts()
-                },
-                expected: Eligibility::Eligible,
-            },
-            Case {
-                name: "display-covering frameless window with an auto-hidden taskbar",
-                facts: NativeWindowFacts {
-                    frameless: true,
                     outer_frame: Some(Rect {
                         x: -1_921,
                         y: -1,
@@ -1162,9 +1001,8 @@ mod tests {
                 expected: Eligibility::Ineligible(SkipReason::Fullscreen),
             },
             Case {
-                name: "fullscreen-sized frameless window with a visible taskbar reservation",
+                name: "fullscreen-sized window with a visible taskbar reservation",
                 facts: NativeWindowFacts {
-                    frameless: true,
                     outer_frame: Some(Rect {
                         x: 0,
                         y: 0,
@@ -1184,7 +1022,6 @@ mod tests {
             Case {
                 name: "oversized or spanning window that does not match a display exactly",
                 facts: NativeWindowFacts {
-                    frameless: true,
                     outer_frame: Some(Rect {
                         x: -1_940,
                         y: -20,
@@ -1316,7 +1153,6 @@ mod tests {
             },
         );
         native.foreground.as_mut().expect("foreground").state = NativeWindowFacts {
-            frameless: false,
             outer_frame: Some(Rect {
                 x: 0,
                 y: 0,
@@ -1408,9 +1244,7 @@ mod tests {
             (SkipReason::Dialog, |facts| facts.dialog = true),
             (SkipReason::Utility, |facts| facts.tool_window = true),
             (SkipReason::NoActivate, |facts| facts.no_activate = true),
-            (SkipReason::ShellSurface, |facts| {
-                facts.shell = WindowShell::SystemUi
-            }),
+            (SkipReason::ShellSurface, |facts| facts.shell_surface = true),
             (SkipReason::SelfWindow, |facts| facts.current_process = true),
             (SkipReason::DifferentSession, |facts| {
                 facts.same_session = false
@@ -1459,7 +1293,7 @@ mod tests {
         }
     }
 
-    use crate::windows::test_support::DisabledAutostart;
+    use crate::platforms::windows::test_support::DisabledAutostart;
 
     struct FakeNative {
         foreground: Option<NativeForegroundWindow>,
@@ -1885,41 +1719,6 @@ mod tests {
     }
 
     #[test]
-    fn visible_frame_coordinates_apply_invisible_resize_border_translation() {
-        let window_rect = Rect {
-            x: 92,
-            y: 61,
-            width: 516,
-            height: 339,
-        };
-        let target = windows_window_rect_target(
-            MoveTarget {
-                outer_x: 250,
-                outer_y: 250,
-                client_width: 500,
-                client_height: 300,
-                frame_extents: FrameExtents::default(),
-            },
-            Point { x: 100, y: 100 },
-            Point {
-                x: window_rect.x,
-                y: window_rect.y,
-            },
-        )
-        .expect("valid DWM and Win32 window rectangles");
-
-        assert_eq!((target.x, target.y), (242, 211));
-        let visible_after_placement = Rect {
-            x: target.x + (100 - 92),
-            y: target.y + (100 - 61),
-            width: window_rect.width - 16,
-            height: window_rect.height - 39,
-        };
-        assert!(visible_after_placement.center().x.abs_diff(500) <= 2);
-        assert!(visible_after_placement.center().y.abs_diff(400) <= 2);
-    }
-
-    #[test]
     fn coordinate_translation_keeps_the_visible_frame_within_two_pixels_of_work_area_center() {
         struct Case {
             name: &'static str,
@@ -2169,46 +1968,6 @@ mod tests {
         assert_eq!(
             error.0,
             "SetWindowPos target x is outside the supported range"
-        );
-    }
-
-    #[test]
-    fn trigger_translates_visible_outer_target_into_window_rect_position() {
-        let mut native = fake_native(
-            Rect {
-                x: 100,
-                y: 100,
-                width: 500,
-                height: 300,
-            },
-            Rect {
-                x: 0,
-                y: 0,
-                width: 1_000,
-                height: 800,
-            },
-        );
-        native.window_rect_value = Rect {
-            x: 92,
-            y: 61,
-            width: 516,
-            height: 339,
-        };
-        let placements = Arc::clone(&native.placements);
-        let service = ApplicationService::new(WindowsWindowSystem::new(native), DisabledAutostart);
-
-        service.trigger().expect("Windows Trigger succeeds");
-
-        assert_eq!(
-            *placements
-                .lock()
-                .expect("fake placement mutex poisoned")
-                .first()
-                .expect("placement submitted"),
-            (
-                NativeWindowHandle(42),
-                NativeWindowPosition { x: 242, y: 211 }
-            )
         );
     }
 

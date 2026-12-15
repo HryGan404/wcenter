@@ -4,7 +4,7 @@
 //! behavior can be tested without a display or system tray host.
 
 use crate::application::{ApplicationService, Request, Response, RunState};
-use crate::logging::{DiagnosticSink, Diagnostics};
+use crate::platforms::linux::logging::{DiagnosticSink, Diagnostics};
 use crate::system::WindowSystem;
 use std::sync::Arc;
 
@@ -192,7 +192,7 @@ impl TrayCallbackEffects {
     fn for_diagnostics(diagnostics: Arc<dyn Diagnostics + Send + Sync>) -> Self {
         Self {
             diagnostics: TrayDiagnosticSink(diagnostics),
-            stderr: Arc::new(crate::logging::stderr_diagnostic),
+            stderr: Arc::new(crate::platforms::linux::logging::stderr_diagnostic),
         }
     }
 
@@ -409,7 +409,7 @@ fn indicator_app_ready() {
 }
 
 pub fn probe_host_state() -> HostState {
-    let available = crate::control::call_control_on_bus(
+    let available = crate::platforms::linux::control::call_control_on_bus(
         WATCHER_NAME,
         WATCHER_PATH,
         "org.freedesktop.DBus.Properties",
@@ -436,7 +436,7 @@ pub fn probe_host_state() -> HostState {
 mod tests {
     use super::*;
     use crate::application::Rect;
-    use crate::autostart::{Autostart, AutostartError};
+    use crate::platforms::linux::autostart::{Autostart, AutostartError};
     use crate::system::{
         CurrentWindow, MoveTarget, SystemError, WorkAreaCandidate, WorkAreaSnapshot, WorkAreaSource,
     };

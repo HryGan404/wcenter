@@ -223,7 +223,7 @@ where
 mod tests {
     use super::*;
     use crate::application::Rect;
-    use crate::autostart::{Autostart, AutostartError};
+    use crate::platforms::linux::autostart::{Autostart, AutostartError};
     use crate::system::{
         CurrentWindow, MoveTarget, SystemError, WorkAreaCandidate, WorkAreaSnapshot, WorkAreaSource,
     };

@@ -7,11 +7,11 @@ use x11rb::connection::Connection;
 use x11rb::protocol::Event;
 
 use crate::application::{ApplicationService, Request};
-use crate::autostart::XdgAutostart;
-use crate::control::{self, Ownership};
-use crate::logging::Diagnostics;
+use crate::platforms::linux::autostart::XdgAutostart;
+use crate::platforms::linux::control::{self, Ownership};
+use crate::platforms::linux::logging::Diagnostics;
+use crate::platforms::linux::x11::{X11Error, X11WindowSystem};
 use crate::system::WindowSystem;
-use crate::x11::{X11Error, X11WindowSystem};
 
 #[derive(Debug, thiserror::Error)]
 pub enum StartupError {
@@ -49,7 +49,7 @@ pub enum Startup {
 pub struct Resident {
     service: Arc<ApplicationService<Arc<X11WindowSystem>>>,
     connection: dbus::ffidisp::Connection,
-    _tray: Option<crate::tray::TrayRuntime<Arc<X11WindowSystem>>>,
+    _tray: Option<crate::platforms::linux::tray::TrayRuntime<Arc<X11WindowSystem>>>,
 }
 
 impl Resident {
@@ -78,7 +78,8 @@ impl Drop for Resident {
 /// Ownership acquisition is intentionally first. A duplicate process must
 /// not touch X11 or the Trigger.
 pub fn start() -> Result<Startup, StartupFailure> {
-    let diagnostics = Arc::new(crate::logging::FileDiagnostics::from_environment());
+    let diagnostics =
+        Arc::new(crate::platforms::linux::logging::FileDiagnostics::from_environment());
     let connection = match control::acquire_singleton_name() {
         Ok(Ownership::AlreadyRunning) => return Ok(Startup::AlreadyRunning),
         Ok(Ownership::Acquired(connection)) => connection,
@@ -112,8 +113,8 @@ pub fn start() -> Result<Startup, StartupFailure> {
         Arc::clone(&diagnostics),
         Arc::default(),
     ));
-    let host = crate::tray::probe_host_state();
-    let tray = match crate::tray::initialize_with_host_state(
+    let host = crate::platforms::linux::tray::probe_host_state();
+    let tray = match crate::platforms::linux::tray::initialize_with_host_state(
         Arc::clone(&service),
         Arc::clone(&diagnostics),
         host,
@@ -126,7 +127,7 @@ pub fn start() -> Result<Startup, StartupFailure> {
             None
         }
     };
-    if host == crate::tray::HostState::Missing {
+    if host == crate::platforms::linux::tray::HostState::Missing {
         diagnostics
             .diagnostic("warning: StatusNotifier host is unavailable; continuing without tray");
     }
@@ -277,8 +278,8 @@ fn process_trigger_event<W: WindowSystem>(
 mod tests {
     use super::*;
     use crate::application::{Rect, Response};
-    use crate::autostart::{Autostart, AutostartError};
-    use crate::logging::Diagnostics;
+    use crate::platforms::linux::autostart::{Autostart, AutostartError};
+    use crate::platforms::linux::logging::Diagnostics;
     use crate::system::{
         CurrentWindow, MoveTarget, SystemError, WindowSystem, WorkAreaCandidate, WorkAreaSnapshot,
         WorkAreaSource,
@@ -394,12 +395,13 @@ mod tests {
         let error = X11Error::Operation("allow-events probe failure".into());
         let captured = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
         let messages = std::sync::Arc::clone(&captured);
-        let sink: crate::logging::DiagnosticSink = std::sync::Arc::new(move |message| {
-            messages
-                .lock()
-                .expect("diagnostic capture mutex poisoned")
-                .push(message.to_owned());
-        });
+        let sink: crate::platforms::linux::logging::DiagnosticSink =
+            std::sync::Arc::new(move |message| {
+                messages
+                    .lock()
+                    .expect("diagnostic capture mutex poisoned")
+                    .push(message.to_owned());
+            });
 
         let service = ApplicationService::with_diagnostics(
             NoopWindowSystem,
@@ -431,7 +433,7 @@ mod tests {
         assert_eq!(service.state(), crate::application::RunState::Active);
     }
 
-    struct TestDiagnostics(crate::logging::DiagnosticSink);
+    struct TestDiagnostics(crate::platforms::linux::logging::DiagnosticSink);
 
     impl Diagnostics for TestDiagnostics {
         fn started(&self) {}

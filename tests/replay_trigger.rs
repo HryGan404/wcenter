@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use dbus::blocking::{BlockingSender as _, Connection as DbusConnection};
 use dbus::message::Message;
-use wcenter::control::SERVICE_NAME;
+use wcenter::platforms::linux::control::SERVICE_NAME;
 use x11rb::connection::Connection as _;
 use x11rb::protocol::Event;
 use x11rb::protocol::xproto::{

@@ -366,7 +366,7 @@ def main() -> None:
     for action in ("StopResidentBeforeInstall", "CleanManagedAutostart"):
         if action not in integration:
             fail(f"Windows MSI integration test must verify {action} in msiexec logs")
-    path_tests = (repo / "src/windows/path.rs").read_text(encoding="utf-8")
+    path_tests = (repo / "src/platforms/windows/path.rs").read_text(encoding="utf-8")
     for token in ("\\\\?\\UNC\\", "c:/users/alice", "sub\\.."):
         if token not in path_tests:
             fail(f"Windows path equivalence tests are missing {token}")

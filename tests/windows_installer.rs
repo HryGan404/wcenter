@@ -3,19 +3,23 @@
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-fn run_for(arguments: &[&str], instance: &str) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_wcenter"))
+fn command_for(instance: &str) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_wcenter"));
+    command
         .env("WCENTER_WINDOWS_CONTROL_ONLY", "1")
-        .env("WCENTER_WINDOWS_CONTROL_STATE", instance)
+        .env("WCENTER_WINDOWS_CONTROL_STATE", instance);
+    command
+}
+
+fn run_for(arguments: &[&str], instance: &str) -> std::process::Output {
+    command_for(instance)
         .args(arguments)
         .output()
         .expect("run Windows wcenter command")
 }
 
 fn spawn_resident(instance: &str) -> Child {
-    Command::new(env!("CARGO_BIN_EXE_wcenter"))
-        .env("WCENTER_WINDOWS_CONTROL_ONLY", "1")
-        .env("WCENTER_WINDOWS_CONTROL_STATE", instance)
+    command_for(instance)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -109,7 +113,7 @@ fn installer_stop_action_quits_the_running_daemon_and_then_returns_success() {
         .env("WCENTER_WINDOWS_CONTROL_STATE", &instance)
         .args([
             "--action",
-            wcenter::windows::installer::HELPER_STOP,
+            wcenter::platforms::windows::installer::HELPER_STOP,
             "--install-dir",
             &install_dir,
         ])
@@ -132,7 +136,7 @@ fn installer_stop_action_accepts_an_already_stopped_daemon() {
         .env("WCENTER_WINDOWS_CONTROL_STATE", &instance)
         .args([
             "--action",
-            wcenter::windows::installer::HELPER_STOP,
+            wcenter::platforms::windows::installer::HELPER_STOP,
             "--install-dir",
             &install_dir,
         ])
@@ -152,7 +156,7 @@ fn installer_helper_detects_and_stops_the_production_suffixed_resident() {
         .env_remove("WCENTER_WINDOWS_CONTROL_STATE")
         .args([
             "--action",
-            wcenter::windows::installer::HELPER_STOP,
+            wcenter::platforms::windows::installer::HELPER_STOP,
             "--install-dir",
             &install_dir,
         ])

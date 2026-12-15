@@ -248,26 +248,43 @@ index.
 
 ```text
 src/
-├── main.rs          # process entry point and exit codes
-├── cli.rs           # command-line parsing and output
-├── daemon.rs        # resident process and event loop
-├── control.rs       # D-Bus single-instance name and control interface
-├── application.rs   # run state, centering rules, and request interface
-├── system.rs        # WindowSystem trait and window-system data
-├── x11.rs           # X11/EWMH adapter
-├── tray.rs          # StatusNotifier/dbusmenu adapter
-├── autostart.rs     # XDG Autostart files
-└── logging.rs       # standard error and rotating log
+├── main.rs              # process entry point and exit codes
+├── cli.rs               # command-line parsing and output
+├── application.rs       # run state, centering rules, and request interface
+├── system.rs            # WindowSystem trait and window-system data
+├── platform.rs          # Platform runtime composition
+├── platforms.rs         # Platform module selection
+└── platforms/
+    ├── windows.rs       # Windows entry point
+    ├── linux.rs         # Linux entry point
+    ├── linux/
+    │   ├── daemon.rs    # resident process and event loop
+    │   ├── control.rs   # D-Bus ownership and control interface
+    │   ├── x11.rs       # X11/EWMH adapter
+    │   ├── tray.rs      # StatusNotifier/dbusmenu adapter
+    │   ├── autostart.rs # XDG Autostart files
+    │   └── logging.rs   # standard error and rotating log
+    └── windows/
+        ├── cli.rs       # Windows command dispatch
+        ├── runtime.rs   # resident process and event loop
+        ├── control.rs   # named-pipe control interface
+        ├── window.rs    # Win32 window adapter
+        ├── hotkey.rs    # Win32 Trigger and message window
+        ├── tray.rs      # notification-area adapter
+        ├── autostart.rs # current-user Run value
+        ├── diagnostics.rs
+        ├── installer.rs
+        └── path.rs
 ```
 
 `ApplicationService` owns the Active/Paused state and handles `Pause`, `Resume`,
 `Status`, `Autostart`, `Trigger`, and `Quit` requests. The Trigger, CLI, tray,
 and D-Bus all route operations through this service.
 
-`system.rs` defines `WindowSystem`, and `x11.rs` implements it. EWMH property
-reads, key grabs, geometry calculations, and move requests live in the X11
-adapter. `control.rs` exposes the D-Bus control interface at
-`org.wcenter.Wcenter`, `/org/wcenter/Wcenter`, and `org.wcenter.Control1`.
+`system.rs` defines `WindowSystem`, and `platforms/linux/x11.rs` implements it.
+EWMH property reads, key grabs, geometry calculations, and move requests live in
+the X11 adapter. `platforms/linux/control.rs` exposes the D-Bus control interface
+at `org.wcenter.Wcenter`, `/org/wcenter/Wcenter`, and `org.wcenter.Control1`.
 
 ### Startup
 

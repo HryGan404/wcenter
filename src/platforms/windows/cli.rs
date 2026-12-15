@@ -11,7 +11,7 @@ pub enum WindowsCliError {
     #[error("cannot identify the current Windows user session: {0}")]
     InstanceIdentity(#[source] std::io::Error),
     #[error(transparent)]
-    Control(#[from] crate::windows::control::ControlClientError),
+    Control(#[from] crate::platforms::windows::control::ControlClientError),
 }
 
 pub struct UnavailableWindowSystem;
@@ -40,51 +40,41 @@ pub fn execute(command: Command) -> Result<Option<String>, WindowsCliError> {
         Command::Help => Ok(Some(format!("{}\n", crate::cli::USAGE))),
         Command::Autostart(operation) => control(match operation {
             AutostartCommand::On => {
-                crate::windows::control::ControlRequest::Autostart(AutostartRequest::On)
+                crate::platforms::windows::control::ControlRequest::Autostart(AutostartRequest::On)
             }
             AutostartCommand::Off => {
-                crate::windows::control::ControlRequest::Autostart(AutostartRequest::Off)
+                crate::platforms::windows::control::ControlRequest::Autostart(AutostartRequest::Off)
             }
             AutostartCommand::Status => {
-                crate::windows::control::ControlRequest::Autostart(AutostartRequest::Status)
+                crate::platforms::windows::control::ControlRequest::Autostart(
+                    AutostartRequest::Status,
+                )
             }
         }),
-        Command::Start => crate::windows::runtime::run()
+        Command::Start => crate::platforms::windows::runtime::run()
             .map(|()| None)
             .map_err(|error| WindowsCliError::Resident(error.to_string())),
-        Command::Pause => control(crate::windows::control::ControlRequest::Pause),
-        Command::Resume => control(crate::windows::control::ControlRequest::Resume),
-        Command::Status => control(crate::windows::control::ControlRequest::Status),
-        Command::Quit => control(crate::windows::control::ControlRequest::Quit),
+        Command::Pause => control(crate::platforms::windows::control::ControlRequest::Pause),
+        Command::Resume => control(crate::platforms::windows::control::ControlRequest::Resume),
+        Command::Status => control(crate::platforms::windows::control::ControlRequest::Status),
+        Command::Quit => control(crate::platforms::windows::control::ControlRequest::Quit),
     }
 }
 
 #[cfg(target_os = "windows")]
 fn control(
-    request: crate::windows::control::ControlRequest,
+    request: crate::platforms::windows::control::ControlRequest,
 ) -> Result<Option<String>, WindowsCliError> {
-    let suffix = std::env::var(crate::windows::runtime::CONTROL_ONLY_ENV).ok();
-    let test_suffix = std::env::var(crate::windows::runtime::CONTROL_STATE_ENV)
-        .ok()
-        .or_else(|| {
-            suffix
-                .as_deref()
-                .map(|suffix| {
-                    if suffix == "1" {
-                        "public-behavior-test"
-                    } else {
-                        suffix
-                    }
-                })
-                .map(str::to_owned)
-        });
+    let test_suffix = crate::platforms::windows::runtime::control_only_suffix();
     let names = match test_suffix.as_deref() {
-        Some(suffix) => crate::windows::control::native_instance_names_with_suffix(Some(suffix)),
-        None => crate::windows::control::native_instance_names(),
+        Some(suffix) => {
+            crate::platforms::windows::control::native_instance_names_with_suffix(Some(suffix))
+        }
+        None => crate::platforms::windows::control::native_instance_names(),
     }
     .map_err(WindowsCliError::InstanceIdentity)?;
-    let output = crate::windows::control::request(
-        &crate::windows::control::NamedPipeTransport::new(),
+    let output = crate::platforms::windows::control::request_with(
+        &crate::platforms::windows::control::NamedPipeTransport::new(),
         &names,
         request,
     )?;
@@ -93,20 +83,20 @@ fn control(
 
 #[cfg(not(target_os = "windows"))]
 fn control(
-    _request: crate::windows::control::ControlRequest,
+    _request: crate::platforms::windows::control::ControlRequest,
 ) -> Result<Option<String>, WindowsCliError> {
     Err(WindowsCliError::Control(
-        crate::windows::control::ControlClientError::DaemonUnavailable,
+        crate::platforms::windows::control::ControlClientError::DaemonUnavailable,
     ))
 }
 
 #[cfg(any(target_os = "windows", test))]
-pub fn dispatch_control<T: crate::windows::control::ControlTransport>(
+pub fn dispatch_control<T: crate::platforms::windows::control::ControlTransport>(
     transport: &T,
-    names: &crate::windows::control::InstanceNames,
-    request: crate::windows::control::ControlRequest,
+    names: &crate::platforms::windows::control::InstanceNames,
+    request: crate::platforms::windows::control::ControlRequest,
 ) -> Result<Option<String>, WindowsCliError> {
-    let output = crate::windows::control::request(transport, names, request)?;
+    let output = crate::platforms::windows::control::request_with(transport, names, request)?;
     Ok((!output.is_empty()).then_some(output))
 }
 
@@ -124,7 +114,7 @@ mod tests {
         assert!(matches!(
             execute(Command::Status),
             Err(WindowsCliError::Control(
-                crate::windows::control::ControlClientError::DaemonUnavailable
+                crate::platforms::windows::control::ControlClientError::DaemonUnavailable
             ))
         ));
     }
@@ -139,7 +129,7 @@ mod tests {
             assert!(matches!(
                 execute(Command::Autostart(operation)),
                 Err(WindowsCliError::Control(
-                    crate::windows::control::ControlClientError::DaemonUnavailable
+                    crate::platforms::windows::control::ControlClientError::DaemonUnavailable
                 ))
             ));
         }
@@ -155,7 +145,7 @@ mod tests {
             assert!(matches!(
                 execute(command),
                 Err(WindowsCliError::Control(
-                    crate::windows::control::ControlClientError::DaemonUnavailable
+                    crate::platforms::windows::control::ControlClientError::DaemonUnavailable
                 ))
             ));
         }
@@ -164,7 +154,9 @@ mod tests {
     #[cfg(target_os = "windows")]
     #[test]
     fn pipe_control_maps_each_public_command_to_the_internal_request() {
-        use crate::windows::control::{ControlRequest, InstanceNames, NamedPipeTransport};
+        use crate::platforms::windows::control::{
+            ControlRequest, InstanceNames, NamedPipeTransport,
+        };
 
         let names = InstanceNames {
             singleton: r"Local\test.mutex".into(),
@@ -203,23 +195,27 @@ mod tests {
 
     #[test]
     fn autostart_wire_response_is_rendered_exactly() {
-        let names = crate::windows::control::InstanceNames {
+        let names = crate::platforms::windows::control::InstanceNames {
             singleton: r"Local\test.mutex".into(),
             pipe: r"\\.\pipe\Local\test.control".into(),
         };
         for (request, response, expected) in [
             (
-                crate::windows::control::ControlRequest::Autostart(AutostartRequest::On),
+                crate::platforms::windows::control::ControlRequest::Autostart(AutostartRequest::On),
                 b"OK\nautostart: on\n".as_slice(),
                 "autostart: on\n",
             ),
             (
-                crate::windows::control::ControlRequest::Autostart(AutostartRequest::Off),
+                crate::platforms::windows::control::ControlRequest::Autostart(
+                    AutostartRequest::Off,
+                ),
                 b"OK\nautostart: off\n".as_slice(),
                 "autostart: off\n",
             ),
             (
-                crate::windows::control::ControlRequest::Autostart(AutostartRequest::Status),
+                crate::platforms::windows::control::ControlRequest::Autostart(
+                    AutostartRequest::Status,
+                ),
                 b"OK\nautostart: off\n".as_slice(),
                 "autostart: off\n",
             ),
@@ -236,15 +232,16 @@ mod tests {
 
     #[test]
     fn production_control_uses_the_shared_production_suffix() {
-        let production = crate::windows::control::runtime_instance_names("S-1-5-21-1", 2, None)
-            .expect("production names");
+        let production =
+            crate::platforms::windows::control::runtime_instance_names("S-1-5-21-1", 2, None)
+                .expect("production names");
         assert!(production.singleton.ends_with(".session-2.prod.mutex"));
         assert!(production.pipe.ends_with(".session-2.prod.control"));
     }
 
     #[test]
     fn daemon_operation_failure_remains_a_cli_failure() {
-        let names = crate::windows::control::InstanceNames {
+        let names = crate::platforms::windows::control::InstanceNames {
             singleton: r"Local\test.mutex".into(),
             pipe: r"\\.\pipe\Local\test.control".into(),
         };
@@ -256,10 +253,10 @@ mod tests {
             super::dispatch_control(
                 &transport,
                 &names,
-                crate::windows::control::ControlRequest::Autostart(AutostartRequest::On),
+                crate::platforms::windows::control::ControlRequest::Autostart(AutostartRequest::On),
             ),
             Err(WindowsCliError::Control(
-                crate::windows::control::ControlClientError::OperationFailed
+                crate::platforms::windows::control::ControlClientError::OperationFailed
             ))
         ));
     }
@@ -268,7 +265,7 @@ mod tests {
         response: Vec<u8>,
     }
 
-    impl crate::windows::control::ControlTransport for RecordingTransport {
+    impl crate::platforms::windows::control::ControlTransport for RecordingTransport {
         fn call(&self, _: &str, _: &[u8]) -> io::Result<Vec<u8>> {
             Ok(self.response.clone())
         }

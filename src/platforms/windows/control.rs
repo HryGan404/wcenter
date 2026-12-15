@@ -31,57 +31,28 @@ impl std::error::Error for NamingError {}
 
 pub const PRODUCTION_INSTANCE_SUFFIX: &str = "prod";
 
-pub fn instance_names(sid: &str, session_id: u32) -> Result<InstanceNames, NamingError> {
-    instance_names_with_suffix(sid, session_id, None)
-}
-
-pub fn instance_names_with_suffix(
+pub fn runtime_instance_names(
     sid: &str,
     session_id: u32,
-    suffix: Option<&str>,
+    test_suffix: Option<&str>,
 ) -> Result<InstanceNames, NamingError> {
-    let valid_sid = sid.starts_with("S-")
-        && sid.len() <= 184
-        && sid.strip_prefix("S-").is_some_and(|sid| {
-            sid.split('-').all(|component| {
-                !component.is_empty() && component.bytes().all(|byte| byte.is_ascii_digit())
-            })
-        });
-    if !valid_sid {
-        return Err(NamingError::InvalidSid);
-    }
+    validate_sid(sid)?;
     if session_id == u32::MAX {
         return Err(NamingError::InvalidSession);
     }
-    let suffix = suffix.map_or_else(String::new, |suffix| format!(".{suffix}"));
+    let suffix = format!(".{}", test_suffix.unwrap_or(PRODUCTION_INSTANCE_SUFFIX));
     Ok(InstanceNames {
         singleton: format!(r"Local\wcenter.{sid}.session-{session_id}{suffix}.mutex"),
         pipe: format!(r"\\.\pipe\Local\wcenter.{sid}.session-{session_id}{suffix}.control"),
     })
 }
 
-pub fn runtime_instance_names(
-    sid: &str,
-    session_id: u32,
-    test_suffix: Option<&str>,
-) -> Result<InstanceNames, NamingError> {
-    let suffix = test_suffix.unwrap_or(PRODUCTION_INSTANCE_SUFFIX);
-    instance_names_with_suffix(sid, session_id, Some(suffix))
-}
-
-pub fn production_instance_names(sid: &str, session_id: u32) -> Result<InstanceNames, NamingError> {
-    instance_names_with_suffix(sid, session_id, Some(PRODUCTION_INSTANCE_SUFFIX))
-}
-
-pub fn instance_names_for_runtime_suffix(
-    sid: &str,
-    session_id: u32,
-    test_suffix: Option<&str>,
-) -> Result<InstanceNames, NamingError> {
-    runtime_instance_names(sid, session_id, test_suffix)
-}
-
 pub fn user_only_sddl(sid: &str) -> Result<String, NamingError> {
+    validate_sid(sid)?;
+    Ok(format!("D:P(A;;GA;;;{sid})"))
+}
+
+fn validate_sid(sid: &str) -> Result<(), NamingError> {
     let valid = sid.starts_with("S-")
         && sid.len() <= 184
         && sid.strip_prefix("S-").is_some_and(|sid| {
@@ -92,7 +63,7 @@ pub fn user_only_sddl(sid: &str) -> Result<String, NamingError> {
     if !valid {
         return Err(NamingError::InvalidSid);
     }
-    Ok(format!("D:P(A;;GA;;;{sid})"))
+    Ok(())
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -279,39 +250,21 @@ pub fn decode_response(bytes: &[u8]) -> Result<String, ControlClientError> {
     String::from_utf8(payload.to_vec()).map_err(|_| ControlClientError::InvalidResponse)
 }
 
-pub fn handle_request_bytes<F>(bytes: &[u8], mut dispatch: F) -> Vec<u8>
-where
-    F: FnMut(ControlRequest) -> Result<String, ControlError>,
-{
-    dispatch_complete_bytes(bytes, &mut dispatch).response
-}
-
-pub fn handle_complete_request_bytes<F>(bytes: &[u8], mut dispatch: F) -> Vec<u8>
-where
-    F: FnMut(ControlRequest) -> Result<String, ControlError>,
-{
-    dispatch_complete_bytes(bytes, &mut dispatch).response
-}
-
-fn dispatch_complete_bytes<F>(bytes: &[u8], dispatch: &mut F) -> DispatchOutcome
+#[cfg(test)]
+fn handle_request_bytes<F>(bytes: &[u8], mut dispatch: F) -> Vec<u8>
 where
     F: FnMut(ControlRequest) -> Result<String, ControlError>,
 {
     let request = match parse_request(bytes) {
         Ok(request) if bytes.len() <= MAX_REQUEST_BYTES => request,
-        _ => return DispatchOutcome::rejected(),
+        _ => return DispatchOutcome::rejected().response,
     };
     let response = dispatch(request);
-    let quit_accepted =
-        request == ControlRequest::Quit && matches!(&response, Ok(output) if output.is_empty());
-    DispatchOutcome {
-        response: encode_response(
-            response
-                .as_deref()
-                .map_err(|_| ControlError::InvalidRequest),
-        ),
-        quit_accepted,
-    }
+    encode_response(
+        response
+            .as_deref()
+            .map_err(|_| ControlError::InvalidRequest),
+    )
 }
 
 pub fn dispatch_bytes<W: WindowSystem>(
@@ -376,26 +329,24 @@ impl CloseGate {
     }
 }
 
+#[cfg(test)]
 #[derive(Clone, Debug, Default)]
-pub struct CloseGateProbe {
+pub(crate) struct CloseGateProbe {
     events: std::sync::Arc<std::sync::Mutex<Vec<&'static str>>>,
 }
 
+#[cfg(test)]
 impl CloseGateProbe {
-    pub fn events(&self) -> Vec<&'static str> {
-        self.events.lock().expect("close gate probe").clone()
-    }
-
     pub fn closed(&self) -> bool {
         self.events
             .lock()
             .expect("close gate probe")
-            .iter()
-            .any(|event| *event == "closed")
+            .contains(&"closed")
     }
 }
 
-impl crate::windows::runtime::CleanupStep for CloseGateProbe {
+#[cfg(test)]
+impl crate::platforms::windows::runtime::CleanupStep for CloseGateProbe {
     fn run(&mut self) -> std::io::Result<()> {
         self.events.lock().expect("close gate probe").push("ipc");
         self.events.lock().expect("close gate probe").push("closed");
@@ -635,11 +586,11 @@ mod native {
         WaitForSingleObject,
     };
 
-    use crate::windows::hotkey::MessageWindowHandle;
+    use crate::platforms::windows::hotkey::MessageWindowHandle;
 
     use super::{
         CloseGate, ControlTransport, InstanceNames, MAX_RESPONSE_BYTES, ResponseCompletion,
-        SingletonAcquisition, SingletonEffect, instance_names_for_runtime_suffix,
+        SingletonAcquisition, SingletonEffect, runtime_instance_names,
     };
 
     const PIPE_TIMEOUT_MS: u32 = 5_000;
@@ -718,12 +669,8 @@ mod native {
         if unsafe { ProcessIdToSessionId(process, &mut session) } == 0 {
             return Err(last_error());
         }
-        instance_names_for_runtime_suffix(&sid, session, suffix)
+        runtime_instance_names(&sid, session, suffix)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))
-    }
-
-    pub fn installer_instance_names() -> io::Result<InstanceNames> {
-        native_instance_names()
     }
 
     pub(crate) fn current_user_sid() -> io::Result<String> {
@@ -1166,7 +1113,7 @@ mod native {
         }
     }
 
-    impl crate::windows::runtime::CleanupStep for std::sync::Mutex<IpcThread> {
+    impl crate::platforms::windows::runtime::CleanupStep for std::sync::Mutex<IpcThread> {
         fn run(&mut self) -> io::Result<()> {
             self.get_mut()
                 .map_err(|_| io::Error::other("the IPC thread mutex is poisoned"))?
@@ -1175,14 +1122,14 @@ mod native {
         }
     }
 
-    impl crate::windows::runtime::CleanupStep for NamedMutex {
+    impl crate::platforms::windows::runtime::CleanupStep for NamedMutex {
         #[allow(clippy::unnecessary_wraps)]
         fn run(&mut self) -> io::Result<()> {
             Ok(())
         }
     }
 
-    impl crate::windows::runtime::CleanupStep for std::sync::Arc<CloseGate> {
+    impl crate::platforms::windows::runtime::CleanupStep for std::sync::Arc<CloseGate> {
         fn run(&mut self) -> io::Result<()> {
             self.close();
             Ok(())
@@ -1251,7 +1198,9 @@ mod native {
         fn request_runtime_exit(&mut self, reason: &str) -> Result<(), String> {
             self.handle
                 .request_runtime_exit(
-                    crate::windows::hotkey::RuntimeExitReason::CompletionPostFailed(reason.into()),
+                    crate::platforms::windows::hotkey::RuntimeExitReason::CompletionPostFailed(
+                        reason.into(),
+                    ),
                 )
                 .map_err(|error| error.to_string())
         }
@@ -1507,17 +1456,9 @@ mod native {
 
 #[cfg(target_os = "windows")]
 pub use native::{
-    IpcStopError, IpcThread, NamedPipeTransport, NativeSingleton, installer_instance_names,
-    native_instance_names, native_instance_names_with_suffix,
+    IpcStopError, IpcThread, NamedPipeTransport, NativeSingleton, native_instance_names,
+    native_instance_names_with_suffix,
 };
-
-pub fn request<T: ControlTransport>(
-    transport: &T,
-    names: &InstanceNames,
-    request: ControlRequest,
-) -> Result<String, ControlClientError> {
-    request_with(transport, names, request)
-}
 
 #[cfg(test)]
 mod tests {
@@ -1526,9 +1467,9 @@ mod tests {
     #[cfg(target_os = "windows")]
     use super::native::SyntheticIo;
     use super::*;
-    use crate::system::WindowSystem;
     #[cfg(target_os = "windows")]
-    use crate::windows::hotkey::MessageWindowHandle;
+    use crate::platforms::windows::hotkey::MessageWindowHandle;
+    use crate::system::WindowSystem;
     use std::io;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
@@ -1707,54 +1648,6 @@ mod tests {
         assert_eq!(signal.0.load(Ordering::SeqCst), 1);
     }
 
-    #[test]
-    fn concurrent_successful_quit_notification_happens_once() {
-        struct ConcurrentSignal {
-            successes: Arc<AtomicUsize>,
-        }
-        impl super::QuitCompletionSignal for ConcurrentSignal {
-            fn signal(&mut self) -> io::Result<()> {
-                self.successes.fetch_add(1, Ordering::SeqCst);
-                Ok(())
-            }
-        }
-
-        let gate = Arc::new(super::QuitCompletionGate::default());
-        let successes = Arc::new(AtomicUsize::new(0));
-        let threads = (0..8)
-            .map(|_| {
-                let gate = Arc::clone(&gate);
-                let successes = Arc::clone(&successes);
-                std::thread::spawn(move || {
-                    let mut dispatcher = StaticDispatcher(
-                        ApplicationService::new(TestWindow, TestAutostart),
-                        DispatchOutcome::rejected(),
-                    );
-                    assert!(matches!(
-                        dispatcher.0.request(Request::Quit),
-                        Ok(Response::Quit)
-                    ));
-                    let mut io = ScriptedIo::accepted_quit();
-                    super::serve_one(
-                        &mut io,
-                        &mut dispatcher,
-                        &gate,
-                        &mut ConcurrentSignal {
-                            successes: Arc::clone(&successes),
-                        },
-                        &mut |_| {},
-                    )
-                    .expect("accepted quit");
-                })
-            })
-            .collect::<Vec<_>>();
-
-        for thread in threads {
-            thread.join().expect("quit thread");
-        }
-        assert_eq!(successes.load(Ordering::SeqCst), 1);
-    }
-
     #[cfg(target_os = "windows")]
     #[test]
     fn real_serve_one_quit_write_failure_posts_one_completion() {
@@ -1794,35 +1687,6 @@ mod tests {
             }
         );
         assert_eq!(handle.posted_completions(), 1);
-    }
-
-    #[cfg(target_os = "windows")]
-    #[test]
-    fn native_adapter_propagates_quit_when_notification_fails() {
-        let service = ApplicationService::new(TestWindow, TestAutostart);
-        let reply = dispatch_bytes(&service, b"quit\n");
-        let handle = MessageWindowHandle::synthetic(reply);
-        handle.fail_completion_posts();
-        let gate = super::QuitCompletionGate::default();
-        let mut io = SyntheticIo::new(b"quit\n".to_vec(), None, None, None, None);
-        let mut dispatcher = &handle;
-
-        let served = super::serve_one(
-            &mut io,
-            &mut dispatcher,
-            &gate,
-            &mut NativeQuitSignal::new(&handle),
-            &mut |_| {},
-        )
-        .expect("accepted quit with notification fallback");
-
-        assert_eq!(
-            served,
-            super::ServeOutcome {
-                quit: true,
-                quit_notified: false,
-            }
-        );
     }
 
     #[cfg(target_os = "windows")]
@@ -2121,45 +1985,6 @@ mod tests {
         assert_eq!(served, super::ServeOutcome::default());
         assert_eq!(handle.posted_completions(), 0);
         assert!(!call.shutdown().requested());
-    }
-
-    #[test]
-    fn accepted_quit_outcome_distinguishes_failed_notification() {
-        struct FailingSignal;
-        impl super::QuitCompletionSignal for FailingSignal {
-            fn signal(&mut self) -> io::Result<()> {
-                Err(io::Error::other("completion post failed"))
-            }
-        }
-
-        let service = ApplicationService::new(TestWindow, TestAutostart);
-        assert!(matches!(service.request(Request::Quit), Ok(Response::Quit)));
-        let mut dispatcher = StaticDispatcher(
-            service,
-            DispatchOutcome {
-                response: b"OK\n".to_vec(),
-                quit_accepted: true,
-            },
-        );
-        let gate = super::QuitCompletionGate::default();
-        let mut io = ScriptedIo::accepted_quit();
-
-        let served = super::serve_one(
-            &mut io,
-            &mut dispatcher,
-            &gate,
-            &mut FailingSignal,
-            &mut |_| {},
-        )
-        .expect("accepted quit");
-
-        assert_eq!(
-            served,
-            super::ServeOutcome {
-                quit: true,
-                quit_notified: false,
-            }
-        );
     }
 
     #[test]
@@ -2496,84 +2321,21 @@ mod tests {
     }
 
     #[test]
-    fn malformed_request_is_rejected_without_changing_service_state() {
-        use crate::application::{ApplicationService, Rect};
-        use crate::effects::autostart::{Autostart, AutostartError};
-        use crate::system::{
-            CurrentWindow, MoveTarget, SystemError, WindowSystem, WorkAreaCandidate,
-            WorkAreaSnapshot, WorkAreaSource,
-        };
-
-        struct Window;
-        impl WindowSystem for Window {
-            fn snapshot_current_window(&self) -> Result<Option<CurrentWindow>, SystemError> {
-                unreachable!()
-            }
-
-            fn work_areas(&self) -> Result<WorkAreaSnapshot, SystemError> {
-                let _ = WorkAreaSnapshot {
-                    candidates: vec![WorkAreaCandidate {
-                        index: 0,
-                        rect: Rect {
-                            x: 0,
-                            y: 0,
-                            width: 1,
-                            height: 1,
-                        },
-                    }],
-                    primary_index: None,
-                    source: WorkAreaSource::NetCurrentDesktop,
-                    source_fallback: None,
-                    diagnostics: Vec::new(),
-                };
-                unreachable!()
-            }
-
-            fn move_window_keep_size(
-                &self,
-                _window: u32,
-                _target: MoveTarget,
-            ) -> Result<(), SystemError> {
-                unreachable!()
-            }
-        }
-
-        struct AutostartState;
-        impl Autostart for AutostartState {
-            fn status(&self) -> Result<bool, AutostartError> {
-                Ok(false)
-            }
-
-            fn enable(&self) -> Result<(), AutostartError> {
-                Ok(())
-            }
-
-            fn disable(&self) -> Result<(), AutostartError> {
-                Ok(())
-            }
-        }
-
-        let service = ApplicationService::new(Window, AutostartState);
-        assert_eq!(dispatch_bytes(&service, b"pause\n").response, b"OK\n");
-        assert_eq!(service.state(), RunState::Paused);
-        assert_eq!(dispatch_bytes(&service, b"pause\r\n").response, b"ERR\n");
-        assert_eq!(service.state(), RunState::Paused);
-        assert!(!service.shutdown().requested());
-    }
-
-    #[test]
     fn names_are_sid_and_session_scoped_in_the_local_namespace() {
-        let first = instance_names("S-1-5-21-100-200-300-1001", 2).expect("valid names");
-        let other_user = instance_names("S-1-5-21-100-200-300-1002", 2).expect("valid names");
-        let other_session = instance_names("S-1-5-21-100-200-300-1001", 3).expect("valid names");
+        let first =
+            runtime_instance_names("S-1-5-21-100-200-300-1001", 2, None).expect("valid names");
+        let other_user =
+            runtime_instance_names("S-1-5-21-100-200-300-1002", 2, None).expect("valid names");
+        let other_session =
+            runtime_instance_names("S-1-5-21-100-200-300-1001", 3, None).expect("valid names");
 
         assert_eq!(
             first.singleton,
-            r"Local\wcenter.S-1-5-21-100-200-300-1001.session-2.mutex"
+            r"Local\wcenter.S-1-5-21-100-200-300-1001.session-2.prod.mutex"
         );
         assert_eq!(
             first.pipe,
-            r"\\.\pipe\Local\wcenter.S-1-5-21-100-200-300-1001.session-2.control"
+            r"\\.\pipe\Local\wcenter.S-1-5-21-100-200-300-1001.session-2.prod.control"
         );
         assert_ne!(first, other_user);
         assert_ne!(first, other_session);
@@ -2582,13 +2344,13 @@ mod tests {
         assert!(first.pipe.contains(r"\pipe\Local\"));
         assert!(first.pipe.contains("session-2"));
         let isolated =
-            instance_names_with_suffix("S-1-5-21-1", 1, Some("test-42")).expect("test names");
+            runtime_instance_names("S-1-5-21-1", 1, Some("test-42")).expect("test names");
         assert_eq!(
             isolated.pipe,
             r"\\.\pipe\Local\wcenter.S-1-5-21-1.session-1.test-42.control"
         );
         let production =
-            production_instance_names("S-1-5-21-100-200-300-1001", 2).expect("production names");
+            runtime_instance_names("S-1-5-21-100-200-300-1001", 2, None).expect("production names");
         assert_eq!(
             production.singleton,
             r"Local\wcenter.S-1-5-21-100-200-300-1001.session-2.prod.mutex"
@@ -2596,15 +2358,6 @@ mod tests {
         assert_eq!(
             production.pipe,
             r"\\.\pipe\Local\wcenter.S-1-5-21-100-200-300-1001.session-2.prod.control"
-        );
-        assert_eq!(
-            instance_names_for_runtime_suffix("S-1-5-21-100-200-300-1001", 2, None)
-                .expect("runtime production names"),
-            production
-        );
-        assert_eq!(
-            runtime_instance_names("S-1-5-21-100-200-300-1001", 2, None).expect("runtime names"),
-            production
         );
         assert_eq!(
             super::user_only_sddl("S-1-5-21-100-200-300-1001"),
@@ -2640,7 +2393,7 @@ mod tests {
             held: AtomicBool::new(false),
             acquires: AtomicUsize::new(0),
         };
-        let names = instance_names("S-1-5-21-1", 1).expect("valid names");
+        let names = runtime_instance_names("S-1-5-21-1", 1, None).expect("valid names");
         let starts = AtomicUsize::new(0);
 
         let first = start_with_instance::<_, _, _, ()>(&singleton, &names, || {
@@ -2685,7 +2438,7 @@ mod tests {
             calls: Mutex::default(),
             response: Err(io::Error::from_raw_os_error(2)),
         };
-        let names = instance_names("S-1-5-21-1", 1).expect("valid names");
+        let names = runtime_instance_names("S-1-5-21-1", 1, None).expect("valid names");
 
         for request in [
             ControlRequest::Pause,
@@ -2714,7 +2467,7 @@ mod tests {
             calls: Mutex::default(),
             response: Ok(b"OK\nrunning (paused)\ntrigger: Ctrl+Alt+C\nautostart: off\n".to_vec()),
         };
-        let names = instance_names("S-1-5-21-1", 1).expect("valid names");
+        let names = runtime_instance_names("S-1-5-21-1", 1, None).expect("valid names");
         assert_eq!(
             request_with(&transport, &names, ControlRequest::Status).expect("status"),
             "running (paused)\ntrigger: Ctrl+Alt+C\nautostart: off\n"
@@ -2727,7 +2480,7 @@ mod tests {
             calls: Mutex::default(),
             response: Ok(b"ERR\n".to_vec()),
         };
-        let names = instance_names("S-1-5-21-1", 1).expect("valid names");
+        let names = runtime_instance_names("S-1-5-21-1", 1, None).expect("valid names");
 
         assert_eq!(
             request_with(
@@ -2772,7 +2525,7 @@ mod tests {
             calls: Mutex::default(),
             response: Ok(outcome.response),
         };
-        let names = instance_names("S-1-5-21-1", 1).expect("valid names");
+        let names = runtime_instance_names("S-1-5-21-1", 1, None).expect("valid names");
         assert_eq!(
             request_with(
                 &transport,

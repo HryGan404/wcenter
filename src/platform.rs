@@ -93,15 +93,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn windows_composition_selects_windows_state_adapters() {
-        let composition = choose_platform(Platform::Windows);
-        assert_eq!(composition.window_system, WindowSystemRuntime::Win32);
-        assert_eq!(composition.process, ProcessRuntime::NamedMutex);
-        assert_eq!(composition.control, ControlRuntime::NamedPipes);
-        assert_eq!(composition.diagnostics, DiagnosticsRuntime::WindowsFile);
-        assert_eq!(composition.autostart, AutostartRuntime::WindowsRegistry);
+    fn windows_composition_selects_native_adapters() {
         assert_eq!(
-            composition,
+            choose_platform(Platform::Windows),
             PlatformComposition {
                 platform: Platform::Windows,
                 window_system: WindowSystemRuntime::Win32,

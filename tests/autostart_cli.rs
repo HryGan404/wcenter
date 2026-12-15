@@ -12,8 +12,8 @@ use std::sync::{
 
 use dbus::ffidisp::{Connection as FfiConnection, RequestNameReply};
 use wcenter::application::{ApplicationService, Rect};
-use wcenter::autostart::XdgAutostart;
-use wcenter::control::{self, serve};
+use wcenter::platforms::linux::autostart::XdgAutostart;
+use wcenter::platforms::linux::control::{self, serve};
 use wcenter::system::{
     CurrentWindow, MoveTarget, SystemError, WindowSystem, WorkAreaCandidate, WorkAreaSnapshot,
     WorkAreaSource,

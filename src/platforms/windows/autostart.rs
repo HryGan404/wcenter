@@ -4,7 +4,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::effects::autostart::{Autostart, AutostartError, WINDOWS_MANAGED_MARKER};
-use crate::windows::path;
+use crate::platforms::windows::path;
 
 pub trait RegistryEffect: Send + Sync {
     fn read(&self, value_name: &str) -> io::Result<Option<Vec<u16>>>;

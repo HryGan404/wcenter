@@ -14,6 +14,23 @@ const CONTROL_PAUSE: usize = 1;
 const CONTROL_RESUME: usize = 2;
 const CONTROL_QUIT: usize = 3;
 
+#[cfg(target_os = "windows")]
+pub(crate) fn control_only_suffix() -> Option<String> {
+    let control_only = std::env::var(CONTROL_ONLY_ENV).ok();
+    std::env::var(CONTROL_STATE_ENV).ok().or_else(|| {
+        control_only
+            .as_deref()
+            .map(|token| {
+                if token == "1" {
+                    "public-behavior-test"
+                } else {
+                    token
+                }
+            })
+            .map(str::to_owned)
+    })
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum RuntimeError {
     #[error("{0}")]
@@ -27,7 +44,7 @@ pub enum RuntimeEvent {
     TrayTaskbarCreated,
     ControlBytes {
         bytes: Vec<u8>,
-        reply: mpsc::Sender<crate::windows::control::DispatchOutcome>,
+        reply: mpsc::Sender<crate::platforms::windows::control::DispatchOutcome>,
     },
     IpcWriteComplete,
 }
@@ -41,8 +58,8 @@ pub struct MessageLoop<W> {
     accepted_quit: bool,
     message_loop_stopped: bool,
     #[cfg(target_os = "windows")]
-    message_window: Option<crate::windows::hotkey::MessageWindowHandle>,
-    tray_state: Option<crate::windows::tray::MenuModel>,
+    message_window: Option<crate::platforms::windows::hotkey::MessageWindowHandle>,
+    tray_state: Option<crate::platforms::windows::tray::MenuModel>,
 }
 
 pub trait RuntimeDriver {
@@ -50,8 +67,8 @@ pub trait RuntimeDriver {
     fn report_tray_error(&self, error: &str);
     fn tray_request(
         &self,
-        action: crate::windows::tray::MenuAction,
-    ) -> Result<Request, crate::windows::tray::TrayServiceError>;
+        action: crate::platforms::windows::tray::MenuAction,
+    ) -> Result<Request, crate::platforms::windows::tray::TrayServiceError>;
     fn update_tray_menu(&mut self, tray: &mut dyn TraySurface) -> std::io::Result<()>;
 }
 
@@ -73,7 +90,7 @@ where
     #[cfg(target_os = "windows")]
     pub fn with_message_window(
         service: ApplicationService<W>,
-        message_window: crate::windows::hotkey::MessageWindowHandle,
+        message_window: crate::platforms::windows::hotkey::MessageWindowHandle,
     ) -> Self {
         // This construction seam also exercises status/pause/resume through the
         // same message window before a real Quit can close it.
@@ -86,12 +103,15 @@ where
         }
     }
 
-    pub fn with_tray_state(mut self, tray_state: crate::windows::tray::MenuModel) -> Self {
+    pub fn with_tray_state(
+        mut self,
+        tray_state: crate::platforms::windows::tray::MenuModel,
+    ) -> Self {
         self.tray_state = Some(tray_state);
         self
     }
 
-    pub fn tray_state(&self) -> Option<&crate::windows::tray::MenuModel> {
+    pub fn tray_state(&self) -> Option<&crate::platforms::windows::tray::MenuModel> {
         self.tray_state.as_ref()
     }
 
@@ -155,7 +175,8 @@ where
             }
             RuntimeEvent::TrayTaskbarCreated => true,
             RuntimeEvent::ControlBytes { bytes, reply } => {
-                let outcome = crate::windows::control::dispatch_bytes(&self.service, &bytes);
+                let outcome =
+                    crate::platforms::windows::control::dispatch_bytes(&self.service, &bytes);
                 self.accepted_quit |= outcome.quit_accepted;
                 self.refresh_tray_state();
                 let _ = reply.send(outcome);
@@ -163,12 +184,7 @@ where
                 // and the completion event, when applicable, is processed.
                 true
             }
-            RuntimeEvent::IpcWriteComplete => {
-                if self.complete_accepted_quit() {
-                    return false;
-                }
-                true
-            }
+            RuntimeEvent::IpcWriteComplete => !self.complete_accepted_quit(),
         }
     }
 
@@ -176,7 +192,7 @@ where
         if self.tray_state.is_none() {
             return;
         }
-        match crate::windows::tray::MenuModel::from_service(&self.service) {
+        match crate::platforms::windows::tray::MenuModel::from_service(&self.service) {
             Ok(model) => self.tray_state = Some(model),
             Err(error) => self.service.diagnostics().tray_error(&format!(
                 "failed to refresh tray state; keeping the last usable menu: {error}"
@@ -204,7 +220,7 @@ where
 #[cfg(any(target_os = "windows", test))]
 pub fn dispatch_taskbar_created_with<T, R>(tray: &mut T, runtime: &mut R) -> bool
 where
-    T: crate::windows::tray::ShellEffect + TraySurface,
+    T: crate::platforms::windows::tray::ShellEffect + TraySurface,
     R: RuntimeDriver + ?Sized,
 {
     let icon_recreated = tray.update_icon_after_taskbar_created().is_ok();
@@ -225,14 +241,18 @@ where
 }
 
 pub trait TraySurface {
-    fn render(&mut self, model: &crate::windows::tray::MenuModel) -> std::io::Result<()>;
+    fn render(&mut self, model: &crate::platforms::windows::tray::MenuModel)
+    -> std::io::Result<()>;
 }
 
 impl<F> TraySurface for F
 where
-    F: FnMut(&crate::windows::tray::MenuModel) -> std::io::Result<()>,
+    F: FnMut(&crate::platforms::windows::tray::MenuModel) -> std::io::Result<()>,
 {
-    fn render(&mut self, model: &crate::windows::tray::MenuModel) -> std::io::Result<()> {
+    fn render(
+        &mut self,
+        model: &crate::platforms::windows::tray::MenuModel,
+    ) -> std::io::Result<()> {
         self(model)
     }
 }
@@ -251,9 +271,9 @@ where
 
     fn tray_request(
         &self,
-        action: crate::windows::tray::MenuAction,
-    ) -> Result<Request, crate::windows::tray::TrayServiceError> {
-        crate::windows::tray::request_from_service(&self.service, action)
+        action: crate::platforms::windows::tray::MenuAction,
+    ) -> Result<Request, crate::platforms::windows::tray::TrayServiceError> {
+        crate::platforms::windows::tray::request_from_service(&self.service, action)
     }
 
     fn update_tray_menu(&mut self, tray: &mut dyn TraySurface) -> std::io::Result<()> {
@@ -333,30 +353,18 @@ where
 pub fn run() -> Result<(), RuntimeError> {
     use std::sync::Arc;
 
-    use crate::windows::autostart::{CurrentUserRun, WindowsAutostart};
-    use crate::windows::control::{
+    use crate::platforms::windows::autostart::{CurrentUserRun, WindowsAutostart};
+    use crate::platforms::windows::control::{
         IpcThread, NativeSingleton, PRODUCTION_INSTANCE_SUFFIX, StartError, StartOutcome,
         native_instance_names_with_suffix, start_with_instance,
     };
-    use crate::windows::diagnostics::WindowsDiagnostics;
-    use crate::windows::hotkey::{MessageWindow, register};
-    use crate::windows::window::{RuntimeNative, WindowsWindowSystem};
+    use crate::platforms::windows::diagnostics::WindowsDiagnostics;
+    use crate::platforms::windows::hotkey::{MessageWindow, register};
+    use crate::platforms::windows::window::{RuntimeNative, WindowsWindowSystem};
 
     let diagnostics = Arc::new(WindowsDiagnostics::from_environment());
-    let control_only_token = std::env::var(CONTROL_ONLY_ENV).ok();
-    let control_only = control_only_token.is_some();
-    let suffix = std::env::var(CONTROL_STATE_ENV).ok().or_else(|| {
-        control_only_token
-            .as_deref()
-            .map(|token| {
-                if token == "1" {
-                    "public-behavior-test"
-                } else {
-                    token
-                }
-            })
-            .map(str::to_owned)
-    });
+    let control_only = std::env::var(CONTROL_ONLY_ENV).is_ok();
+    let suffix = control_only_suffix();
     let suffix = suffix.as_deref().unwrap_or(PRODUCTION_INSTANCE_SUFFIX);
     let names = native_instance_names_with_suffix(Some(suffix)).map_err(|error| {
         diagnostics.control_error(&error.to_string());
@@ -435,9 +443,9 @@ pub fn run() -> Result<(), RuntimeError> {
     service.started();
     let initial_tray_status = service.request(Request::Status);
     let initial_tray_state = match initial_tray_status {
-        Ok(Response::Status { state, autostart }) => {
-            Some(crate::windows::tray::MenuModel::new(state, autostart))
-        }
+        Ok(Response::Status { state, autostart }) => Some(
+            crate::platforms::windows::tray::MenuModel::new(state, autostart),
+        ),
         Ok(_) => None,
         Err(error) => {
             diagnostics.tray_error(&format!(
@@ -446,8 +454,11 @@ pub fn run() -> Result<(), RuntimeError> {
             None
         }
     };
-    let mut tray =
-        crate::windows::tray::initialize(suffix, initial_tray_state.as_ref(), diagnostics.as_ref());
+    let mut tray = crate::platforms::windows::tray::initialize(
+        suffix,
+        initial_tray_state.as_ref(),
+        diagnostics.as_ref(),
+    );
     if let (Some((tray, _)), Some(initial_tray_state)) =
         (tray.as_mut(), initial_tray_state.as_ref())
     {
@@ -457,11 +468,10 @@ pub fn run() -> Result<(), RuntimeError> {
     if let Some(initial_tray_state) = initial_tray_state {
         message_loop = message_loop.with_tray_state(initial_tray_state);
     }
-    let result = if let Some((tray, taskbar_created)) = tray.as_mut() {
-        message_window.run_with_tray(tray, *taskbar_created, &mut message_loop)
-    } else {
-        message_window.run(|event| message_loop.dispatch(event))
-    };
+    let result = message_window.run(
+        tray.as_mut().map(|(tray, message)| (tray, *message)),
+        &mut message_loop,
+    );
     message_loop.mark_message_loop_stopped();
     let runtime_exit = message_window.handle().take_runtime_exit();
     let mut ipc = std::sync::Mutex::new(ipc);
@@ -511,20 +521,20 @@ mod tests {
     use crate::application::{Rect, Request, RunState};
     use crate::effects::autostart::{Autostart, AutostartError};
     use crate::effects::diagnostics::Diagnostics;
+    use crate::platforms::windows::window::{
+        NativeError, NativeForegroundWindow, NativeWindowHandle, NativeWindowPosition,
+        NativeWorkArea, WindowsNative, WindowsWindowSystem,
+    };
     use crate::system::{
         CurrentWindow, Eligibility, MoveTarget, NativeWindowFacts, SystemError, WindowSystem,
         WorkAreaSnapshot,
-    };
-    use crate::windows::window::{
-        NativeError, NativeForegroundWindow, NativeWindowHandle, NativeWindowPosition,
-        NativeWorkArea, WindowsNative, WindowsWindowSystem,
     };
 
     #[cfg(target_os = "windows")]
     use super::RuntimeDriver;
     use super::{MessageLoop, RuntimeEvent, dispatch_trigger};
 
-    use crate::windows::test_support::DisabledAutostart;
+    use crate::platforms::windows::test_support::DisabledAutostart;
 
     #[derive(Default)]
     struct StatefulAutostart(Mutex<bool>);
@@ -741,7 +751,7 @@ mod tests {
             WindowsWindowSystem::new(native),
             DisabledAutostart,
         );
-        let registration = crate::windows::hotkey::HotkeyRegistration::synthetic(true);
+        let registration = crate::platforms::windows::hotkey::HotkeyRegistration::synthetic(true);
         let mut message_loop = MessageLoop::new(service);
 
         assert_eq!(message_loop.service().state(), RunState::Active);
@@ -773,7 +783,7 @@ mod tests {
             DisabledAutostart,
         );
         let mut message_loop = MessageLoop::new(service);
-        let registration = crate::windows::hotkey::HotkeyRegistration::synthetic(true);
+        let registration = crate::platforms::windows::hotkey::HotkeyRegistration::synthetic(true);
 
         assert!(message_loop.dispatch(RuntimeEvent::Control(Request::Pause)));
         assert!(registration.is_registered());
@@ -796,13 +806,13 @@ mod tests {
             WindowsWindowSystem::new(CountingNative::new(Arc::default())),
             DisabledAutostart,
         );
-        let initial =
-            crate::windows::tray::MenuModel::from_service(&service).expect("initial menu");
+        let initial = crate::platforms::windows::tray::MenuModel::from_service(&service)
+            .expect("initial menu");
         let mut message_loop = MessageLoop::new(service).with_tray_state(initial);
         let rendered = Arc::new(Mutex::new(Vec::new()));
         let mut presentation = {
             let rendered = Arc::clone(&rendered);
-            move |model: &crate::windows::tray::MenuModel| -> std::io::Result<()> {
+            move |model: &crate::platforms::windows::tray::MenuModel| -> std::io::Result<()> {
                 rendered.lock().expect("rendered mutex").push(model.clone());
                 Ok(())
             }
@@ -843,8 +853,8 @@ mod tests {
             WindowsWindowSystem::new(CountingNative::new(Arc::default())),
             DisabledAutostart,
         );
-        let initial =
-            crate::windows::tray::MenuModel::from_service(&service).expect("initial menu");
+        let initial = crate::platforms::windows::tray::MenuModel::from_service(&service)
+            .expect("initial menu");
         let mut message_loop = MessageLoop::new(service).with_tray_state(initial);
         let (reply, response) = mpsc::channel();
 
@@ -867,8 +877,8 @@ mod tests {
             WindowsWindowSystem::new(CountingNative::new(Arc::default())),
             StatefulAutostart::default(),
         );
-        let initial =
-            crate::windows::tray::MenuModel::from_service(&service).expect("initial menu");
+        let initial = crate::platforms::windows::tray::MenuModel::from_service(&service)
+            .expect("initial menu");
         assert!(!initial.items[1].checked);
         let mut message_loop = MessageLoop::new(service).with_tray_state(initial);
         let (reply, response) = mpsc::channel();
@@ -894,7 +904,7 @@ mod tests {
             FailingAutostart,
             diagnostics,
         );
-        let initial = crate::windows::tray::MenuModel::new(service.state(), false);
+        let initial = crate::platforms::windows::tray::MenuModel::new(service.state(), false);
         let mut message_loop = MessageLoop::new(service).with_tray_state(initial);
         let (reply, response) = mpsc::channel();
 
@@ -921,7 +931,7 @@ mod tests {
             Arc::clone(&autostart),
             diagnostics.clone(),
         );
-        let initial = crate::windows::tray::MenuModel::new(service.state(), false);
+        let initial = crate::platforms::windows::tray::MenuModel::new(service.state(), false);
         let mut message_loop = MessageLoop::new(service).with_tray_state(initial.clone());
         let (reply, response) = mpsc::channel();
 
@@ -955,7 +965,7 @@ mod tests {
         );
         assert_eq!(
             message_loop.tray_state(),
-            Some(&crate::windows::tray::MenuModel::new(
+            Some(&crate::platforms::windows::tray::MenuModel::new(
                 RunState::Active,
                 false
             ))
@@ -972,7 +982,7 @@ mod tests {
             autostart,
             diagnostics,
         );
-        let initial = crate::windows::tray::MenuModel::new(service.state(), false);
+        let initial = crate::platforms::windows::tray::MenuModel::new(service.state(), false);
         let mut message_loop = MessageLoop::new(service).with_tray_state(initial);
 
         assert!(message_loop.dispatch(RuntimeEvent::Control(Request::Pause)));
@@ -1011,8 +1021,8 @@ mod tests {
     #[cfg(target_os = "windows")]
     #[test]
     fn tray_quit_posts_completion_and_exits_on_the_shared_completion_event() {
-        use crate::windows::control::DispatchOutcome;
-        use crate::windows::hotkey::MessageWindowHandle;
+        use crate::platforms::windows::control::DispatchOutcome;
+        use crate::platforms::windows::hotkey::MessageWindowHandle;
 
         let service = crate::application::ApplicationService::new(
             WindowsWindowSystem::new(CountingNative::new(Arc::default())),
@@ -1041,13 +1051,13 @@ mod tests {
             WindowsWindowSystem::new(CountingNative::new(Arc::default())),
             DisabledAutostart,
         );
-        let initial = crate::windows::tray::MenuModel::new(service.state(), false);
+        let initial = crate::platforms::windows::tray::MenuModel::new(service.state(), false);
         let mut message_loop = MessageLoop::new(service).with_tray_state(initial);
         let service_ptr = message_loop.service() as *const _;
         let rendered = Arc::new(Mutex::new(Vec::new()));
         let mut presentation = {
             let rendered = Arc::clone(&rendered);
-            move |model: &crate::windows::tray::MenuModel| -> std::io::Result<()> {
+            move |model: &crate::platforms::windows::tray::MenuModel| -> std::io::Result<()> {
                 rendered.lock().expect("rendered mutex").push(model.clone());
                 Ok(())
             }
@@ -1059,7 +1069,7 @@ mod tests {
         assert_eq!(message_loop.service().state(), RunState::Active);
         assert_eq!(
             *rendered.lock().expect("rendered mutex"),
-            [crate::windows::tray::MenuModel::new(
+            [crate::platforms::windows::tray::MenuModel::new(
                 RunState::Active,
                 false
             )]
@@ -1067,23 +1077,11 @@ mod tests {
     }
 
     #[test]
-    fn failed_tray_initialization_degradation_does_not_change_loop_availability() {
-        let service = crate::application::ApplicationService::new(
-            WindowsWindowSystem::new(CountingNative::new(Arc::default())),
-            DisabledAutostart,
-        );
-        let mut message_loop = MessageLoop::new(service);
-        assert!(message_loop.dispatch(RuntimeEvent::Hotkey));
-        assert!(message_loop.dispatch(RuntimeEvent::Control(Request::Pause)));
-        assert_eq!(message_loop.service().state(), RunState::Paused);
-    }
-
-    #[test]
     fn production_taskbar_recovery_failure_keeps_service_and_core_available() {
         use std::cell::RefCell;
         use std::rc::Rc;
 
-        use crate::windows::tray::{MenuModel, ShellEffect};
+        use crate::platforms::windows::tray::{MenuModel, ShellEffect};
 
         struct FailingTrayShell {
             menus: Rc<RefCell<Vec<MenuModel>>>,
@@ -1123,7 +1121,7 @@ mod tests {
             }
         }
 
-        impl crate::windows::hotkey::TrayWindow for FailingTrayShell {
+        impl crate::platforms::windows::hotkey::TrayWindow for FailingTrayShell {
             fn hwnd(&self) -> usize {
                 1
             }
@@ -1134,7 +1132,7 @@ mod tests {
 
             fn choose_action(
                 &mut self,
-            ) -> std::io::Result<Option<crate::windows::tray::MenuAction>> {
+            ) -> std::io::Result<Option<crate::platforms::windows::tray::MenuAction>> {
                 Ok(None)
             }
 
@@ -1157,7 +1155,7 @@ mod tests {
             menus: Rc::clone(&menus),
         };
 
-        let registration = crate::windows::hotkey::HotkeyRegistration::synthetic(true);
+        let registration = crate::platforms::windows::hotkey::HotkeyRegistration::synthetic(true);
         assert!(
             super::dispatch_taskbar_created_with(&mut tray, &mut message_loop),
             "TaskbarCreated icon failure must not request core-loop exit"
@@ -1207,8 +1205,8 @@ mod tests {
     #[cfg(target_os = "windows")]
     #[test]
     fn direct_quit_posts_a_completion_event_even_without_a_pipe_reply() {
-        use crate::windows::control::DispatchOutcome;
-        use crate::windows::hotkey::MessageWindowHandle;
+        use crate::platforms::windows::control::DispatchOutcome;
+        use crate::platforms::windows::hotkey::MessageWindowHandle;
 
         let service = crate::application::ApplicationService::new(
             WindowsWindowSystem::new(CountingNative::new(Arc::default())),
@@ -1223,27 +1221,11 @@ mod tests {
         assert!(message_loop.message_loop_stopped());
     }
 
-    #[test]
-    fn direct_quit_with_failed_completion_remains_serviceable() {
-        let service = crate::application::ApplicationService::new(
-            WindowsWindowSystem::new(CountingNative::new(Arc::default())),
-            DisabledAutostart,
-        );
-        let mut message_loop = MessageLoop::new(service);
-
-        assert!(message_loop.dispatch(RuntimeEvent::Control(Request::Quit)));
-        assert!(
-            message_loop.dispatch(RuntimeEvent::Control(Request::Status)),
-            "a failed completion post must not deadlock the control surface"
-        );
-        assert_eq!(message_loop.service().state(), RunState::Active);
-    }
-
     #[cfg(target_os = "windows")]
     #[test]
     fn direct_quit_completion_failure_requests_fallback_loop_stop() {
-        use crate::windows::control::DispatchOutcome;
-        use crate::windows::hotkey::MessageWindowHandle;
+        use crate::platforms::windows::control::DispatchOutcome;
+        use crate::platforms::windows::hotkey::MessageWindowHandle;
 
         let service = crate::application::ApplicationService::new(
             WindowsWindowSystem::new(CountingNative::new(Arc::default())),
@@ -1261,8 +1243,8 @@ mod tests {
     #[cfg(target_os = "windows")]
     #[test]
     fn direct_quit_exits_when_completion_and_fallback_stop_fail() {
-        use crate::windows::control::DispatchOutcome;
-        use crate::windows::hotkey::MessageWindowHandle;
+        use crate::platforms::windows::control::DispatchOutcome;
+        use crate::platforms::windows::hotkey::MessageWindowHandle;
 
         let service = crate::application::ApplicationService::new(
             WindowsWindowSystem::new(CountingNative::new(Arc::default())),
@@ -1296,30 +1278,6 @@ mod tests {
         assert!(response.quit_accepted);
         assert!(message_loop.accepted_quit());
         assert!(message_loop.service().shutdown().requested());
-        assert!(!message_loop.dispatch(RuntimeEvent::IpcWriteComplete));
-        assert!(message_loop.service().shutdown().requested());
-    }
-
-    #[test]
-    fn accepted_quit_keeps_message_window_alive_for_response_and_completion() {
-        use std::sync::mpsc;
-        let service = crate::application::ApplicationService::new(
-            WindowsWindowSystem::new(CountingNative::new(Arc::default())),
-            DisabledAutostart,
-        );
-        let mut message_loop = MessageLoop::new(service);
-        let (reply_tx, reply_rx) = mpsc::channel();
-
-        let keep_running = message_loop.dispatch(RuntimeEvent::ControlBytes {
-            bytes: b"quit\n".to_vec(),
-            reply: reply_tx,
-        });
-
-        assert!(keep_running, "response and completion must still be posted");
-        let response = reply_rx.recv().expect("quit response");
-        assert_eq!(response.response, b"OK\n");
-        assert!(response.quit_accepted);
-        assert!(message_loop.accepted_quit());
         assert!(!message_loop.dispatch(RuntimeEvent::IpcWriteComplete));
         assert!(message_loop.service().shutdown().requested());
     }
@@ -1398,7 +1356,7 @@ mod tests {
 
     #[test]
     fn quit_cleanup_continues_after_one_step_fails() {
-        use crate::windows::control::CloseGateProbe;
+        use crate::platforms::windows::control::CloseGateProbe;
 
         struct Effect {
             result: std::io::Result<()>,

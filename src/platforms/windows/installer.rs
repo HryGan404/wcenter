@@ -4,7 +4,7 @@ use std::io;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use crate::windows::control::{
+use crate::platforms::windows::control::{
     ControlClientError, ControlRequest, ControlTransport, InstanceNames, request_with,
 };
 
@@ -70,7 +70,7 @@ where
         return Err(HelperUsageError::UnexpectedArgument);
     }
     let install_dir = PathBuf::from(install_dir);
-    if !crate::windows::path::is_absolute(&install_dir) {
+    if !crate::platforms::windows::path::is_absolute(&install_dir) {
         return Err(HelperUsageError::InstallDirNotAbsolute);
     }
     Ok(match action {
@@ -148,18 +148,12 @@ impl InstallerHandshakeError {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum HandshakeOutcome {
-    NotRunning,
-    Stopped,
-}
-
 /// Runs one MSI custom action through the dedicated installer helper.
 #[cfg(target_os = "windows")]
 fn helper_stop_daemon() -> u32 {
-    use crate::windows::control::{NamedPipeTransport, installer_instance_names};
+    use crate::platforms::windows::control::{NamedPipeTransport, native_instance_names};
 
-    match installer_instance_names() {
+    match native_instance_names() {
         Ok(names) => match stop_existing_resident(
             &NamedPipeTransport::new(),
             &NativeResidentProbe,
@@ -189,7 +183,7 @@ fn helper_stop_daemon() -> u32 {
 
 #[cfg(target_os = "windows")]
 fn helper_clean_autostart(install_dir: PathBuf) -> u32 {
-    use crate::windows::autostart::{CurrentUserRun, WindowsAutostart};
+    use crate::platforms::windows::autostart::{CurrentUserRun, WindowsAutostart};
 
     let install_dir = match install_dir.canonicalize() {
         Ok(path) => path,
@@ -249,12 +243,12 @@ impl ResidentProbe for NativeResidentProbe {
     }
 }
 
-pub fn stop_existing_resident<T, P, C>(
+fn stop_existing_resident<T, P, C>(
     transport: &T,
     probe: &P,
     clock: &C,
     names: &InstanceNames,
-) -> Result<HandshakeOutcome, InstallerHandshakeError>
+) -> Result<(), InstallerHandshakeError>
 where
     T: ControlTransport,
     P: ResidentProbe,
@@ -264,7 +258,7 @@ where
         .is_running(names)
         .map_err(|error| InstallerHandshakeError::Probe(error.to_string()))?;
     if !mutex_present {
-        return Ok(HandshakeOutcome::NotRunning);
+        return Ok(());
     }
 
     match request_with(transport, names, ControlRequest::Quit) {
@@ -290,7 +284,7 @@ where
             .is_running(names)
             .map_err(|error| InstallerHandshakeError::Probe(error.to_string()))?;
         if !running {
-            return Ok(HandshakeOutcome::Stopped);
+            return Ok(());
         }
         if clock.now() >= deadline {
             return Err(InstallerHandshakeError::ExitTimeout {
@@ -309,11 +303,11 @@ mod tests {
     use std::path::PathBuf;
     use std::time::{Duration, Instant};
 
-    use crate::windows::control::{ControlTransport, InstanceNames};
+    use crate::platforms::windows::control::{ControlTransport, InstanceNames};
 
     use super::{
-        HandshakeOutcome, HelperRequest, HelperUsageError, InstallerHandshakeError, ResidentProbe,
-        STOP_TIMEOUT, parse_helper_args, stop_existing_resident,
+        HelperRequest, HelperUsageError, InstallerHandshakeError, ResidentProbe, STOP_TIMEOUT,
+        parse_helper_args, stop_existing_resident,
     };
 
     struct FakeTransport(io::Result<Vec<u8>>);
@@ -435,7 +429,7 @@ mod tests {
 
         assert_eq!(
             stop_existing_resident(&transport, &probe, &clock, &names()),
-            Ok(HandshakeOutcome::NotRunning)
+            Ok(())
         );
         assert!(clock.sleeps.borrow().is_empty());
     }
@@ -448,7 +442,7 @@ mod tests {
 
         assert_eq!(
             stop_existing_resident(&transport, &probe, &clock, &names()),
-            Ok(HandshakeOutcome::Stopped)
+            Ok(())
         );
         assert_eq!(clock.sleeps.borrow().len(), 1);
     }

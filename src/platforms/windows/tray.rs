@@ -66,7 +66,7 @@ impl MenuModel {
     }
 }
 
-pub fn request_from_service<W>(
+pub(crate) fn request_from_service<W>(
     service: &ApplicationService<W>,
     action: MenuAction,
 ) -> Result<Request, TrayServiceError>
@@ -79,9 +79,11 @@ where
             RunState::Paused => Request::Resume,
         }),
         MenuAction::ToggleAutostart => match service.request(Request::Status)? {
-            Response::Status { autostart, .. } => {
-                Ok(request_for_action(action, RunState::Active, autostart))
-            }
+            Response::Status { autostart, .. } => Ok(Request::Autostart(if autostart {
+                crate::application::AutostartRequest::Off
+            } else {
+                crate::application::AutostartRequest::On
+            })),
             _ => Err(TrayServiceError::UnexpectedServiceResponse),
         },
         MenuAction::Quit => Ok(Request::Quit),
@@ -96,31 +98,8 @@ pub enum TrayServiceError {
     UnexpectedServiceResponse,
 }
 
-pub fn request_for_action(action: MenuAction, state: RunState, autostart: bool) -> Request {
-    match action {
-        MenuAction::TogglePause => match state {
-            RunState::Active => Request::Pause,
-            RunState::Paused => Request::Resume,
-        },
-        MenuAction::ToggleAutostart => Request::Autostart(if autostart {
-            crate::application::AutostartRequest::Off
-        } else {
-            crate::application::AutostartRequest::On
-        }),
-        MenuAction::Quit => Request::Quit,
-    }
-}
-
-pub fn request_from_menu_command(command: usize) -> Option<MenuAction> {
-    match command {
-        PAUSE_COMMAND => Some(MenuAction::TogglePause),
-        AUTOSTART_COMMAND => Some(MenuAction::ToggleAutostart),
-        QUIT_COMMAND => Some(MenuAction::Quit),
-        _ => None,
-    }
-}
-
-pub fn command_for_action(action: MenuAction) -> usize {
+#[cfg(target_os = "windows")]
+fn command_for_action(action: MenuAction) -> usize {
     match action {
         MenuAction::TogglePause => PAUSE_COMMAND,
         MenuAction::ToggleAutostart => AUTOSTART_COMMAND,
@@ -134,12 +113,7 @@ pub enum ShellEvent {
     IconCallback(u32),
 }
 
-pub fn classify_shell_message(message: u32, registered_taskbar_created: u32) -> Option<ShellEvent> {
-    (registered_taskbar_created != 0 && message == registered_taskbar_created)
-        .then_some(ShellEvent::TaskbarCreated)
-}
-
-pub fn classify_icon_callback(event: u32) -> Option<ShellEvent> {
+fn classify_icon_callback(event: u32) -> Option<ShellEvent> {
     (event == 0x0400
         || event == 0x0401
         || event == 0x0402
@@ -168,24 +142,6 @@ pub fn shell_event(
     }
     // NOTIFYICON_VERSION_4 encodes the shell event in LOWORD(lParam).
     classify_icon_callback(lparam as u32 & 0xffff)
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ShellDecision {
-    OpenMenu,
-    RecreateIcon,
-}
-
-pub fn decide_shell_event(message: u32, registered_taskbar_created: u32) -> Option<ShellDecision> {
-    let event = classify_shell_message(message, registered_taskbar_created)?;
-    match event {
-        ShellEvent::TaskbarCreated => Some(ShellDecision::RecreateIcon),
-        ShellEvent::IconCallback(_) => None,
-    }
-}
-
-pub fn decide_icon_event(event: u32) -> Option<ShellDecision> {
-    classify_icon_callback(event).map(|_| ShellDecision::OpenMenu)
 }
 
 pub trait ShellEffect {
@@ -231,23 +187,12 @@ where
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum StartupOutcome {
-    Ready,
-    Degraded,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct InitializedTray {
-    pub outcome: StartupOutcome,
-    pub taskbar_created: u32,
-}
-
-pub fn initialize_with_effects<E, D>(
+#[cfg(any(target_os = "windows", test))]
+fn initialize_with_effects<E, D>(
     effects: &mut E,
     initial_model: &MenuModel,
     diagnostics: &D,
-) -> InitializedTray
+) -> Option<u32>
 where
     E: ShellEffect,
     D: crate::effects::diagnostics::Diagnostics + ?Sized,
@@ -259,10 +204,7 @@ where
             diagnostics.tray_error(&format!(
                 "failed to load IDI_APPLICATION; continuing without tray: {error}"
             ));
-            return InitializedTray {
-                outcome: StartupOutcome::Degraded,
-                taskbar_created: 0,
-            };
+            return None;
         }
     };
     let taskbar_created = match effects.register_taskbar_created() {
@@ -270,44 +212,29 @@ where
         Ok(_) => {
             diagnostics
                 .tray_error("TaskbarCreated registration returned zero; continuing without tray");
-            return InitializedTray {
-                outcome: StartupOutcome::Degraded,
-                taskbar_created: 0,
-            };
+            return None;
         }
         Err(error) => {
             diagnostics.tray_error(&format!(
                 "failed to register TaskbarCreated; continuing without tray: {error}"
             ));
-            return InitializedTray {
-                outcome: StartupOutcome::Degraded,
-                taskbar_created: 0,
-            };
+            return None;
         }
     };
     if let Err(error) = effects.update_menu(initial_model) {
         diagnostics.tray_error(&format!(
             "failed to build the tray menu; continuing without tray: {error}"
         ));
-        return InitializedTray {
-            outcome: StartupOutcome::Degraded,
-            taskbar_created,
-        };
+        return None;
     }
     if let Err(error) = effects.add_icon(&icon, CALLBACK_MESSAGE) {
         effects.remove_icon();
         diagnostics.tray_error(&format!(
             "failed to add the notification-area icon; continuing without tray: {error}"
         ));
-        return InitializedTray {
-            outcome: StartupOutcome::Degraded,
-            taskbar_created,
-        };
+        return None;
     }
-    InitializedTray {
-        outcome: StartupOutcome::Ready,
-        taskbar_created,
-    }
+    Some(taskbar_created)
 }
 
 #[cfg(target_os = "windows")]
@@ -329,12 +256,7 @@ pub fn initialize(
         diagnostics.tray_error("failed to read the initial service state; continuing without tray");
         return None;
     };
-    let initialized = initialize_with_effects(&mut tray, initial_model, diagnostics);
-    if initialized.outcome == StartupOutcome::Ready {
-        Some((tray, initialized.taskbar_created))
-    } else {
-        None
-    }
+    initialize_with_effects(&mut tray, initial_model, diagnostics).map(|message| (tray, message))
 }
 
 #[cfg(target_os = "windows")]
@@ -447,15 +369,6 @@ impl WindowsTray {
         CALLBACK_MESSAGE
     }
 
-    pub fn rebuild_icon(&mut self) -> std::io::Result<()> {
-        self.remove_icon();
-        self.add_icon()
-    }
-
-    pub fn choose_action(&mut self) -> std::io::Result<Option<MenuAction>> {
-        self.show_menu()
-    }
-
     pub fn sync(&mut self, model: &MenuModel) -> std::io::Result<()> {
         if self.current_menu.as_ref() == Some(model) {
             return Ok(());
@@ -550,7 +463,7 @@ impl WindowsTray {
         Ok(())
     }
 
-    fn show_menu(&self) -> std::io::Result<Option<MenuAction>> {
+    pub fn choose_action(&mut self) -> std::io::Result<Option<MenuAction>> {
         use windows_sys::Win32::Foundation::POINT;
         use windows_sys::Win32::UI::WindowsAndMessaging::{
             GetCursorPos, SetForegroundWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD,
@@ -583,7 +496,12 @@ impl WindowsTray {
         unsafe {
             windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(self.hwnd, WM_NULL, 0, 0);
         }
-        Ok(request_from_menu_command(command))
+        Ok(match command {
+            PAUSE_COMMAND => Some(MenuAction::TogglePause),
+            AUTOSTART_COMMAND => Some(MenuAction::ToggleAutostart),
+            QUIT_COMMAND => Some(MenuAction::Quit),
+            _ => None,
+        })
     }
 }
 
@@ -645,12 +563,13 @@ impl ShellEffect for WindowsTray {
     }
 
     fn update_icon_after_taskbar_created(&mut self) -> std::io::Result<()> {
-        self.rebuild_icon()
+        self.remove_icon();
+        self.add_icon()
     }
 }
 
 #[cfg(target_os = "windows")]
-impl crate::windows::runtime::TraySurface for WindowsTray {
+impl crate::platforms::windows::runtime::TraySurface for WindowsTray {
     fn render(&mut self, model: &MenuModel) -> std::io::Result<()> {
         self.sync(model)
     }
@@ -680,108 +599,10 @@ impl Drop for WindowsTray {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
     use std::rc::Rc;
 
     use crate::effects::diagnostics::Diagnostics;
-
-    #[derive(Default)]
-    struct Capture {
-        menus: Vec<MenuModel>,
-    }
-
-    struct FakeShell {
-        events: Rc<RefCell<Capture>>,
-        icon_error: bool,
-        registration_error: bool,
-        menu_error: bool,
-        icon_error_on_add: bool,
-        recovery_error: bool,
-    }
-
-    impl FakeShell {
-        fn working() -> Self {
-            Self {
-                events: Rc::default(),
-                icon_error: false,
-                registration_error: false,
-                menu_error: false,
-                icon_error_on_add: false,
-                recovery_error: false,
-            }
-        }
-    }
-
-    impl ShellEffect for FakeShell {
-        type Icon = &'static str;
-
-        fn load_fallback_icon(&self) -> std::io::Result<Self::Icon> {
-            if self.icon_error {
-                Err(std::io::Error::other("icon failed"))
-            } else {
-                Ok("IDI_APPLICATION")
-            }
-        }
-
-        fn register_taskbar_created(&self) -> std::io::Result<u32> {
-            if self.registration_error {
-                Err(std::io::Error::other("registration failed"))
-            } else {
-                Ok(0xC123)
-            }
-        }
-
-        fn add_icon(&mut self, icon: &Self::Icon, callback: u32) -> std::io::Result<()> {
-            assert_eq!(*icon, "IDI_APPLICATION");
-            assert_eq!(callback, CALLBACK_MESSAGE);
-            if self.icon_error_on_add {
-                Err(std::io::Error::other("tray unavailable"))
-            } else {
-                Ok(())
-            }
-        }
-
-        fn update_menu(&mut self, menu: &MenuModel) -> std::io::Result<()> {
-            self.events.borrow_mut().menus.push(menu.clone());
-            if self.menu_error {
-                Err(std::io::Error::other("menu failed"))
-            } else {
-                Ok(())
-            }
-        }
-
-        fn remove_icon(&mut self) {}
-
-        fn update_icon_after_taskbar_created(&mut self) -> std::io::Result<()> {
-            if self.recovery_error {
-                Err(std::io::Error::other("shell unavailable"))
-            } else {
-                Ok(())
-            }
-        }
-    }
-
-    #[derive(Default)]
-    struct RecordingDiagnostics {
-        messages: RefCell<Vec<String>>,
-    }
-
-    impl Diagnostics for RecordingDiagnostics {
-        fn started(&self) {}
-        fn stopped(&self) {}
-        fn paused(&self) {}
-        fn resumed(&self) {}
-        fn trigger_registered(&self) {}
-        fn trigger_registration_failed(&self, _error: &str) {}
-        fn trigger_succeeded(&self, _outcome: crate::application::TriggerOutcome) {}
-        fn trigger_skipped(&self, _window: Option<u32>, _reason: &str) {}
-        fn window_system_error(&self, _error: &str) {}
-        fn control_error(&self, _error: &str) {}
-        fn tray_error(&self, error: &str) {
-            self.messages.borrow_mut().push(error.into());
-        }
-        fn autostart_error(&self, _error: &str) {}
-    }
 
     #[test]
     fn menu_contains_exactly_pause_or_resume_autostart_and_quit() {
@@ -806,49 +627,9 @@ mod tests {
     }
 
     #[test]
-    fn menu_actions_map_to_the_shared_requests() {
-        assert_eq!(
-            request_for_action(MenuAction::TogglePause, RunState::Active, false),
-            Request::Pause
-        );
-        assert_eq!(
-            request_for_action(MenuAction::TogglePause, RunState::Paused, true),
-            Request::Resume
-        );
-        assert_eq!(
-            request_for_action(MenuAction::ToggleAutostart, RunState::Active, false),
-            Request::Autostart(crate::application::AutostartRequest::On)
-        );
-        assert_eq!(
-            request_for_action(MenuAction::ToggleAutostart, RunState::Active, true),
-            Request::Autostart(crate::application::AutostartRequest::Off)
-        );
-        assert_eq!(
-            request_for_action(MenuAction::Quit, RunState::Active, false),
-            Request::Quit
-        );
-    }
-
-    #[test]
-    fn initialized_tray_exposes_the_initial_service_menu() {
-        let mut shell = FakeShell::working();
-        let events = Rc::clone(&shell.events);
-        let diagnostics = RecordingDiagnostics::default();
-        let menu = MenuModel::new(RunState::Paused, true);
-
-        let initialized = initialize_with_effects(&mut shell, &menu, &diagnostics);
-
-        assert_eq!(initialized.outcome, StartupOutcome::Ready);
-        assert_ne!(initialized.taskbar_created, 0);
-        let captured = events.borrow();
-        assert_eq!(captured.menus, [menu]);
-        assert!(diagnostics.messages.borrow().is_empty());
-    }
-
-    #[test]
     fn tray_requests_reflect_live_pause_and_autostart_state() {
         use crate::effects::autostart::{Autostart, AutostartError};
-        use crate::windows::test_support::NoopWindowSystem;
+        use crate::platforms::windows::test_support::NoopWindowSystem;
         use std::sync::Mutex;
 
         struct StatefulAutostart(Mutex<bool>);
@@ -893,59 +674,125 @@ mod tests {
         assert!(MenuModel::from_service(&service).expect("status").items[1].checked);
     }
 
-    #[test]
-    fn tray_initialization_failure_logs_and_degrades() {
-        let variants = [
-            |_shell: FakeShell| FakeShell {
-                icon_error: true,
-                ..FakeShell::working()
-            },
-            |mut shell: FakeShell| {
-                shell.registration_error = true;
-                shell
-            },
-            |mut shell: FakeShell| {
-                shell.menu_error = true;
-                shell
-            },
-            |mut shell: FakeShell| {
-                shell.icon_error_on_add = true;
-                shell
-            },
-        ];
-        for make_shell in variants {
-            let mut shell = make_shell(FakeShell::working());
-            let diagnostics = RecordingDiagnostics::default();
-            let initialized = initialize_with_effects(
-                &mut shell,
-                &MenuModel::new(RunState::Active, false),
-                &diagnostics,
-            );
-            assert_eq!(initialized.outcome, StartupOutcome::Degraded);
-            assert_eq!(diagnostics.messages.borrow().len(), 1);
-            assert!(diagnostics.messages.borrow()[0].contains("continuing without tray"));
+    #[derive(Default)]
+    struct TestDiagnostics(RefCell<Vec<String>>);
+
+    impl Diagnostics for TestDiagnostics {
+        fn started(&self) {}
+        fn stopped(&self) {}
+        fn paused(&self) {}
+        fn resumed(&self) {}
+        fn trigger_registered(&self) {}
+        fn trigger_registration_failed(&self, _error: &str) {}
+        fn trigger_succeeded(&self, _outcome: crate::application::TriggerOutcome) {}
+        fn trigger_skipped(&self, _window: Option<u32>, _reason: &str) {}
+        fn window_system_error(&self, _error: &str) {}
+        fn control_error(&self, _error: &str) {}
+        fn tray_error(&self, error: &str) {
+            self.0.borrow_mut().push(error.into());
+        }
+        fn autostart_error(&self, _error: &str) {}
+    }
+
+    struct TestShell {
+        fail: Option<&'static str>,
+        icon_removed: Rc<Cell<bool>>,
+    }
+
+    impl ShellEffect for TestShell {
+        type Icon = ();
+
+        fn load_fallback_icon(&self) -> std::io::Result<Self::Icon> {
+            if self.fail == Some("icon") {
+                Err(std::io::Error::other("icon unavailable"))
+            } else {
+                Ok(())
+            }
+        }
+
+        fn register_taskbar_created(&self) -> std::io::Result<u32> {
+            if self.fail == Some("register") {
+                Err(std::io::Error::other("registration unavailable"))
+            } else {
+                Ok(0xC123)
+            }
+        }
+
+        fn add_icon(&mut self, _icon: &Self::Icon, _callback_message: u32) -> std::io::Result<()> {
+            if self.fail == Some("add") {
+                Err(std::io::Error::other("shell unavailable"))
+            } else {
+                Ok(())
+            }
+        }
+
+        fn update_menu(&mut self, _menu: &MenuModel) -> std::io::Result<()> {
+            if self.fail == Some("menu") {
+                Err(std::io::Error::other("menu unavailable"))
+            } else {
+                Ok(())
+            }
+        }
+
+        fn remove_icon(&mut self) {
+            self.icon_removed.set(true);
+        }
+
+        fn update_icon_after_taskbar_created(&mut self) -> std::io::Result<()> {
+            Ok(())
         }
     }
 
     #[test]
-    fn shell_message_classification_only_accepts_registered_taskbar_created() {
-        assert_eq!(
-            classify_shell_message(0xC123, 0xC123),
-            Some(ShellEvent::TaskbarCreated)
-        );
-        assert_eq!(classify_shell_message(0xC123, 0xC124), None);
-        assert_eq!(classify_shell_message(0, 0), None);
+    fn tray_initialization_is_either_ready_or_degrades_safely() {
+        let model = MenuModel::new(RunState::Active, false);
+        for failure in [
+            None,
+            Some("icon"),
+            Some("register"),
+            Some("menu"),
+            Some("add"),
+        ] {
+            let icon_removed = Rc::new(Cell::new(false));
+            let mut shell = TestShell {
+                fail: failure,
+                icon_removed: Rc::clone(&icon_removed),
+            };
+            let diagnostics = TestDiagnostics::default();
+
+            let result = initialize_with_effects(&mut shell, &model, &diagnostics);
+
+            assert_eq!(result.is_some(), failure.is_none(), "{failure:?}");
+            assert_eq!(
+                icon_removed.get(),
+                matches!(failure, Some("icon" | "add")),
+                "{failure:?}"
+            );
+            assert_eq!(
+                diagnostics.0.borrow().len(),
+                usize::from(failure.is_some()),
+                "{failure:?}"
+            );
+        }
     }
 
     #[test]
-    fn recovery_decisions_recreate_only_an_existing_icon() {
+    fn shell_events_distinguish_taskbar_recovery_from_icon_activation_only() {
         assert_eq!(
-            decide_shell_event(0xC123, 0xC123),
-            Some(ShellDecision::RecreateIcon)
+            shell_event(0xC123, 0xC123, 7, CALLBACK_MESSAGE, 7, 0),
+            Some(ShellEvent::TaskbarCreated)
         );
-        assert_eq!(decide_shell_event(0xC123, 0xC124), None);
-        assert_eq!(decide_icon_event(0x0202), Some(ShellDecision::OpenMenu));
-        assert_eq!(decide_icon_event(0x0205), Some(ShellDecision::OpenMenu));
-        assert_eq!(decide_icon_event(0x9999), None);
+        assert_eq!(
+            shell_event(CALLBACK_MESSAGE, 0xC123, 7, CALLBACK_MESSAGE, 7, 0x0202),
+            Some(ShellEvent::IconCallback(0x0202))
+        );
+        assert_eq!(
+            shell_event(CALLBACK_MESSAGE, 0xC123, 7, CALLBACK_MESSAGE, 7, 1),
+            None
+        );
+        assert_eq!(
+            shell_event(CALLBACK_MESSAGE, 0xC123, 8, CALLBACK_MESSAGE, 7, 2),
+            None
+        );
     }
 }

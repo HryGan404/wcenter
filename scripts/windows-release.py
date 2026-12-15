@@ -18,12 +18,6 @@ class ReleaseGateError(RuntimeError):
 
 
 @dataclass(frozen=True)
-class AcceptanceGate:
-    passed: bool
-    record: str | None
-
-
-@dataclass(frozen=True)
 class Promotion:
     tag_name: str
     tag_commit: str
@@ -137,9 +131,7 @@ def validate_promotion(
     )
 
 
-def append_blocked_notes(path: Path, gate: AcceptanceGate) -> None:
-    if gate.passed:
-        raise ReleaseGateError("blocked release notes require a closed acceptance gate")
+def append_blocked_notes(path: Path) -> None:
     rewrite_section(
         path,
         "Windows 11 x64 is a **Windows build** in this repository. A Windows build "
@@ -604,7 +596,7 @@ def main() -> None:
     arguments = parser.parse_args()
 
     if arguments.command == "blocked-notes":
-        append_blocked_notes(arguments.path, AcceptanceGate(False, None))
+        append_blocked_notes(arguments.path)
     elif arguments.command == "promote-section":
         append_promoted_section(
             arguments.path,
