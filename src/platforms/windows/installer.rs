@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use crate::platforms::windows::control::{
-    ControlClientError, ControlRequest, ControlTransport, InstanceNames, request_with,
+    ControlClientError, ControlRequest, ControlTransport, InstanceNames, request_until,
 };
 
 pub const STOP_TIMEOUT: Duration = Duration::from_secs(10);
@@ -254,6 +254,7 @@ where
     P: ResidentProbe,
     C: Clock,
 {
+    let deadline = clock.now() + STOP_TIMEOUT;
     let mutex_present = probe
         .is_running(names)
         .map_err(|error| InstallerHandshakeError::Probe(error.to_string()))?;
@@ -261,12 +262,17 @@ where
         return Ok(());
     }
 
-    match request_with(transport, names, ControlRequest::Quit) {
+    match request_until(transport, names, ControlRequest::Quit, deadline) {
         Ok(output) if output.is_empty() => {}
         Ok(_) => {
             return Err(InstallerHandshakeError::QuitRequest(
                 "control daemon returned an unexpected Quit response".into(),
             ));
+        }
+        Err(ControlClientError::Transport(io::ErrorKind::TimedOut)) => {
+            return Err(InstallerHandshakeError::ExitTimeout {
+                seconds: STOP_TIMEOUT.as_secs(),
+            });
         }
         Err(ControlClientError::DaemonUnavailable) => {
             return Err(InstallerHandshakeError::QuitRequest(
@@ -278,7 +284,6 @@ where
         }
     }
 
-    let deadline = clock.now() + STOP_TIMEOUT;
     loop {
         let running = probe
             .is_running(names)
@@ -291,7 +296,7 @@ where
                 seconds: STOP_TIMEOUT.as_secs(),
             });
         }
-        clock.sleep(POLL_INTERVAL);
+        clock.sleep(POLL_INTERVAL.min(deadline.saturating_duration_since(clock.now())));
     }
 }
 
@@ -313,7 +318,12 @@ mod tests {
     struct FakeTransport(io::Result<Vec<u8>>);
 
     impl ControlTransport for FakeTransport {
-        fn call(&self, _pipe_name: &str, _request: &[u8]) -> io::Result<Vec<u8>> {
+        fn call(
+            &self,
+            _pipe_name: &str,
+            _request: &[u8],
+            _deadline: std::time::Instant,
+        ) -> io::Result<Vec<u8>> {
             match &self.0 {
                 Ok(response) => Ok(response.clone()),
                 Err(error) => Err(match error.raw_os_error() {
@@ -445,6 +455,26 @@ mod tests {
             Ok(())
         );
         assert_eq!(clock.sleeps.borrow().len(), 1);
+    }
+
+    #[test]
+    fn quit_request_and_exit_polling_share_one_deadline() {
+        struct SlowQuit<'a>(&'a FakeClock);
+        impl ControlTransport for SlowQuit<'_> {
+            fn call(&self, _: &str, _: &[u8], deadline: Instant) -> io::Result<Vec<u8>> {
+                assert_eq!(deadline, *self.0.now.borrow() + STOP_TIMEOUT);
+                *self.0.now.borrow_mut() = deadline - Duration::from_millis(7);
+                Ok(b"OK\n".to_vec())
+            }
+        }
+        let clock = FakeClock::new();
+        let probe = ScriptedProbe::new([Ok(true), Ok(true), Ok(true)]);
+        let result = stop_existing_resident(&SlowQuit(&clock), &probe, &clock, &names());
+        assert!(matches!(
+            result,
+            Err(InstallerHandshakeError::ExitTimeout { .. })
+        ));
+        assert_eq!(*clock.sleeps.borrow(), [Duration::from_millis(7)]);
     }
 
     #[test]

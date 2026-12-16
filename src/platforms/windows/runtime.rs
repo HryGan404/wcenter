@@ -6,27 +6,18 @@ use crate::effects::diagnostics::Diagnostics;
 use std::sync::mpsc;
 
 pub const CONTROL_MESSAGE: u32 = 0x8001;
-pub const CONTROL_ONLY_ENV: &str = "WCENTER_WINDOWS_CONTROL_ONLY";
-pub const CONTROL_STATE_ENV: &str = "WCENTER_WINDOWS_CONTROL_STATE";
 const CONTROL_PAUSE: usize = 1;
 const CONTROL_RESUME: usize = 2;
 const CONTROL_QUIT: usize = 3;
 
 #[cfg(target_os = "windows")]
 pub(crate) fn control_only_suffix() -> Option<String> {
-    let control_only = std::env::var(CONTROL_ONLY_ENV).ok();
-    std::env::var(CONTROL_STATE_ENV).ok().or_else(|| {
-        control_only
-            .as_deref()
-            .map(|token| {
-                if token == "1" {
-                    "public-behavior-test"
-                } else {
-                    token
-                }
-            })
-            .map(str::to_owned)
-    })
+    // Integration binaries must never race the production mutex or pipe.
+    #[cfg(all(feature = "windows-test-runtime", debug_assertions))]
+    if let Ok(instance) = std::env::var("WCENTER_WINDOWS_CONTROL_STATE") {
+        return Some(format!("integration-{instance}"));
+    }
+    None
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -42,7 +33,7 @@ pub enum RuntimeEvent {
     TrayTaskbarCreated,
     ControlBytes {
         bytes: Vec<u8>,
-        reply: mpsc::Sender<crate::platforms::windows::control::DispatchOutcome>,
+        reply: mpsc::SyncSender<crate::platforms::windows::control::DispatchOutcome>,
     },
     IpcWriteComplete,
 }
@@ -184,7 +175,12 @@ where
                     },
                 );
                 self.accepted_quit |= outcome.quit_accepted;
-                let _ = reply.send(outcome);
+                // The IPC worker may have timed out while this event was queued.
+                // In that case nobody can post IpcWriteComplete for this Quit.
+                let quit = outcome.quit_accepted;
+                if reply.send(outcome).is_err() && quit {
+                    return !self.complete_accepted_quit();
+                }
                 // Keep the message window alive until the response is written
                 // and the completion event, when applicable, is processed.
                 true
@@ -352,19 +348,6 @@ pub fn control_request(command: usize) -> Option<Request> {
     }
 }
 
-type CleanupEffect<'a, E> = (&'a str, Box<dyn FnMut() -> Result<(), E>>);
-
-pub fn cleanup_effects<E, F>(steps: &mut [CleanupEffect<'_, E>], mut on_error: F)
-where
-    F: FnMut(&str, &E),
-{
-    for (name, effect) in steps {
-        if let Err(error) = effect() {
-            on_error(name, &error);
-        }
-    }
-}
-
 pub trait CleanupStep {
     fn run(&mut self) -> std::io::Result<()>;
 }
@@ -408,9 +391,13 @@ pub fn run() -> Result<(), RuntimeError> {
     use crate::platforms::windows::hotkey::{MessageWindow, register};
     use crate::platforms::windows::window::{RuntimeNative, WindowsWindowSystem};
 
-    let diagnostics = Arc::new(WindowsDiagnostics::from_environment());
-    let control_only = std::env::var(CONTROL_ONLY_ENV).is_ok();
     let suffix = control_only_suffix();
+    let control_only = suffix.is_some();
+    let diagnostics: Arc<dyn Diagnostics + Send + Sync> = if control_only {
+        Arc::new(crate::effects::diagnostics::NoopDiagnostics)
+    } else {
+        Arc::new(WindowsDiagnostics::from_environment())
+    };
     let suffix = suffix.as_deref().unwrap_or(PRODUCTION_INSTANCE_SUFFIX);
     let names = native_instance_names_with_suffix(Some(suffix)).map_err(|error| {
         diagnostics.control_error(&error.to_string());
@@ -459,10 +446,18 @@ pub fn run() -> Result<(), RuntimeError> {
     };
     let native =
         RuntimeNative::new(control_only).map_err(|error| RuntimeError::Startup(error.0))?;
-    let autostart = Arc::new(WindowsAutostart::<CurrentUserRun>::from_environment());
+    let autostart: Arc<dyn crate::effects::autostart::Autostart + Send + Sync> =
+        Arc::new(WindowsAutostart::<CurrentUserRun>::from_environment());
+    #[cfg(all(feature = "windows-test-runtime", debug_assertions))]
+    let autostart = if control_only {
+        Arc::new(crate::platforms::windows::test_support::DisabledAutostart)
+            as Arc<dyn crate::effects::autostart::Autostart + Send + Sync>
+    } else {
+        autostart
+    };
     let service = ApplicationService::with_effects(
         WindowsWindowSystem::new(native),
-        Arc::clone(&autostart),
+        autostart,
         diagnostics.clone(),
         Arc::default(),
     );
@@ -500,11 +495,15 @@ pub fn run() -> Result<(), RuntimeError> {
             None
         }
     };
-    let mut tray = crate::platforms::windows::tray::initialize(
-        suffix,
-        initial_tray_state.as_ref(),
-        diagnostics.as_ref(),
-    );
+    let mut tray = if control_only {
+        None
+    } else {
+        crate::platforms::windows::tray::initialize(
+            suffix,
+            initial_tray_state.as_ref(),
+            diagnostics.as_ref(),
+        )
+    };
     if let (Some((tray, _)), Some(initial_tray_state)) =
         (tray.as_mut(), initial_tray_state.as_ref())
     {
@@ -673,7 +672,7 @@ mod tests {
         fn trigger_registered(&self) {}
         fn trigger_registration_failed(&self, _error: &str) {}
         fn trigger_succeeded(&self, _outcome: crate::application::TriggerOutcome) {}
-        fn trigger_skipped(&self, _window: Option<u32>, _reason: &str) {}
+        fn trigger_skipped(&self, _window: Option<usize>, _reason: &str) {}
         fn window_system_error(&self, error: &str) {
             self.messages
                 .lock()
@@ -741,7 +740,6 @@ mod tests {
         fn foreground_window(&self) -> Result<Option<NativeForegroundWindow>, NativeError> {
             self.foreground_calls.fetch_add(1, Ordering::SeqCst);
             Ok(Some(NativeForegroundWindow {
-                handle: 7,
                 identity: NativeWindowHandle(7),
                 state: NativeWindowFacts::APPLICATION,
             }))
@@ -904,7 +902,7 @@ mod tests {
         let initial = crate::platforms::windows::tray::MenuModel::from_service(&service)
             .expect("initial menu");
         let mut message_loop = MessageLoop::new(service).with_tray_state(initial);
-        let (reply, response) = mpsc::channel();
+        let (reply, response) = mpsc::sync_channel(1);
 
         assert!(message_loop.dispatch(RuntimeEvent::ControlBytes {
             bytes: b"pause\n".to_vec(),
@@ -929,7 +927,7 @@ mod tests {
             .expect("initial menu");
         assert!(!initial.items[1].checked);
         let mut message_loop = MessageLoop::new(service).with_tray_state(initial);
-        let (reply, response) = mpsc::channel();
+        let (reply, response) = mpsc::sync_channel(1);
 
         assert!(message_loop.dispatch(RuntimeEvent::ControlBytes {
             bytes: b"autostart on\n".to_vec(),
@@ -954,7 +952,7 @@ mod tests {
         );
         let initial = crate::platforms::windows::tray::MenuModel::new(service.state(), false);
         let mut message_loop = MessageLoop::new(service).with_tray_state(initial);
-        let (reply, response) = mpsc::channel();
+        let (reply, response) = mpsc::sync_channel(1);
 
         assert!(message_loop.dispatch(RuntimeEvent::ControlBytes {
             bytes: b"autostart on\n".to_vec(),
@@ -981,7 +979,7 @@ mod tests {
         );
         let initial = crate::platforms::windows::tray::MenuModel::new(service.state(), false);
         let mut message_loop = MessageLoop::new(service).with_tray_state(initial.clone());
-        let (reply, response) = mpsc::channel();
+        let (reply, response) = mpsc::sync_channel(1);
 
         assert!(message_loop.dispatch(RuntimeEvent::ControlBytes {
             bytes: b"status\n".to_vec(),
@@ -1002,7 +1000,7 @@ mod tests {
         );
 
         autostart.fail_status.store(false, Ordering::SeqCst);
-        let (reply, response) = mpsc::channel();
+        let (reply, response) = mpsc::sync_channel(1);
         assert!(message_loop.dispatch(RuntimeEvent::ControlBytes {
             bytes: b"status\n".to_vec(),
             reply,
@@ -1042,7 +1040,7 @@ mod tests {
             ("autostart off", 4),
             ("quit", 4),
         ] {
-            let (reply, _response) = mpsc::channel();
+            let (reply, _response) = mpsc::sync_channel(1);
             runtime.dispatch(RuntimeEvent::ControlBytes {
                 bytes: format!("{command}\n").into_bytes(),
                 reply,
@@ -1344,6 +1342,23 @@ mod tests {
     }
 
     #[test]
+    fn accepted_quit_exits_when_the_ipc_receiver_has_timed_out() {
+        let service = crate::application::ApplicationService::new(
+            WindowsWindowSystem::new(CountingNative::new(Arc::default())),
+            DisabledAutostart,
+        );
+        let mut runtime = MessageLoop::new(service);
+        let (reply, receiver) = std::sync::mpsc::sync_channel(0);
+        drop(receiver);
+        assert!(!runtime.dispatch(RuntimeEvent::ControlBytes {
+            bytes: b"quit\n".to_vec(),
+            reply
+        }));
+        assert!(runtime.message_loop_stopped());
+        assert!(runtime.service().shutdown().requested());
+    }
+
+    #[test]
     fn quit_reply_is_sent_before_the_message_loop_observes_write_completion() {
         use std::sync::mpsc;
 
@@ -1352,7 +1367,7 @@ mod tests {
             DisabledAutostart,
         );
         let mut message_loop = MessageLoop::new(service);
-        let (reply, response) = mpsc::channel();
+        let (reply, response) = mpsc::sync_channel(1);
 
         assert!(message_loop.dispatch(RuntimeEvent::ControlBytes {
             bytes: b"quit\n".to_vec(),
@@ -1374,7 +1389,7 @@ mod tests {
             DisabledAutostart,
         );
         let mut message_loop = MessageLoop::new(service);
-        let (reply, response) = std::sync::mpsc::channel();
+        let (reply, response) = std::sync::mpsc::sync_channel(1);
 
         assert!(message_loop.dispatch(RuntimeEvent::ControlBytes {
             bytes: b"quit\n".to_vec(),
@@ -1386,57 +1401,6 @@ mod tests {
         assert!(message_loop.dispatch(RuntimeEvent::Hotkey));
         assert!(message_loop.accepted_quit());
         assert!(message_loop.service().shutdown().requested());
-    }
-
-    #[test]
-    fn quit_cleanup_is_best_effort_and_releases_every_resource() {
-        use std::io;
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
-        let released = Arc::new(AtomicUsize::new(0));
-        let diagnostics = CapturedDiagnostics::default();
-        let mut steps = [
-            (
-                "release hotkey",
-                Box::new({
-                    let released = Arc::clone(&released);
-                    move || {
-                        released.fetch_add(1, Ordering::SeqCst);
-                        Err::<(), _>(io::Error::other("hotkey release failed"))
-                    }
-                }) as Box<dyn FnMut() -> io::Result<()>>,
-            ),
-            (
-                "stop IPC",
-                Box::new({
-                    let released = Arc::clone(&released);
-                    move || {
-                        released.fetch_add(1, Ordering::SeqCst);
-                        Ok(())
-                    }
-                }),
-            ),
-            (
-                "release singleton",
-                Box::new({
-                    let released = Arc::clone(&released);
-                    move || {
-                        released.fetch_add(1, Ordering::SeqCst);
-                        Ok(())
-                    }
-                }),
-            ),
-        ];
-
-        super::cleanup_effects(&mut steps, |step, error| {
-            diagnostics.control_error(&format!("{step}: {error}"))
-        });
-
-        assert_eq!(released.load(Ordering::SeqCst), 3);
-        assert_eq!(
-            diagnostics.messages(),
-            ["release hotkey: hotkey release failed"]
-        );
     }
 
     #[test]
@@ -1520,7 +1484,6 @@ mod tests {
     impl WindowsNative for RuntimeNative {
         fn foreground_window(&self) -> Result<Option<NativeForegroundWindow>, NativeError> {
             Ok(Some(NativeForegroundWindow {
-                handle: 7,
                 identity: NativeWindowHandle(7),
                 state: NativeWindowFacts::APPLICATION,
             }))
@@ -1595,7 +1558,7 @@ mod tests {
 
             fn move_window_keep_size(
                 &self,
-                _window: u32,
+                _window: usize,
                 _target: MoveTarget,
             ) -> Result<(), SystemError> {
                 unreachable!()

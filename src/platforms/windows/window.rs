@@ -1,6 +1,5 @@
 //! Native Windows window facts translated into the shared window-system port.
 
-use std::collections::HashMap;
 use std::sync::Mutex;
 
 use crate::application::{Point, Rect};
@@ -13,7 +12,7 @@ use crate::system::{
 
 pub struct WindowsWindowSystem<N> {
     native: N,
-    handles: Mutex<HashMap<u32, ObservedWindow>>,
+    observed: Mutex<Option<ObservedWindow>>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -27,13 +26,16 @@ impl<N> WindowsWindowSystem<N> {
     pub fn new(native: N) -> Self {
         Self {
             native,
-            handles: Mutex::new(HashMap::new()),
+            observed: Mutex::new(None),
         }
     }
 }
 
 impl<N: WindowsNative> WindowSystem for WindowsWindowSystem<N> {
     fn snapshot_current_window(&self) -> Result<Option<CurrentWindow>, SystemError> {
+        // Only the current Trigger may use the observed frame offsets.
+        let mut observed = self.observed.lock().expect("window snapshot poisoned");
+        *observed = None;
         let Some(facts) = self
             .native
             .foreground_window()
@@ -44,19 +46,8 @@ impl<N: WindowsNative> WindowSystem for WindowsWindowSystem<N> {
         let eligibility = classify_application(&facts.state);
         let identity = facts.identity;
         if let Eligibility::Ineligible(_) = eligibility {
-            self.handles
-                .lock()
-                .expect("Windows window-handle registry poisoned")
-                .insert(
-                    facts.handle,
-                    ObservedWindow {
-                        handle: identity,
-                        extended_frame_origin: Point { x: 0, y: 0 },
-                        window_rect_origin: Point { x: 0, y: 0 },
-                    },
-                );
             return Ok(Some(CurrentWindow {
-                window: facts.handle,
+                window: identity.0,
                 eligibility,
                 client_geometry: Rect {
                     x: 0,
@@ -81,25 +72,19 @@ impl<N: WindowsNative> WindowSystem for WindowsWindowSystem<N> {
             .native
             .window_rect(identity)
             .map_err(|error| SystemError::WindowSystem(error.0))?;
-        self.handles
-            .lock()
-            .expect("Windows window-handle registry poisoned")
-            .insert(
-                facts.handle,
-                ObservedWindow {
-                    handle: identity,
-                    extended_frame_origin: Point {
-                        x: outer_geometry.x,
-                        y: outer_geometry.y,
-                    },
-                    window_rect_origin: Point {
-                        x: window_rect.x,
-                        y: window_rect.y,
-                    },
-                },
-            );
+        *observed = Some(ObservedWindow {
+            handle: identity,
+            extended_frame_origin: Point {
+                x: outer_geometry.x,
+                y: outer_geometry.y,
+            },
+            window_rect_origin: Point {
+                x: window_rect.x,
+                y: window_rect.y,
+            },
+        });
         Ok(Some(CurrentWindow {
-            window: facts.handle,
+            window: identity.0,
             eligibility,
             client_geometry: Rect {
                 x: outer_geometry.x,
@@ -136,13 +121,13 @@ impl<N: WindowsNative> WindowSystem for WindowsWindowSystem<N> {
         })
     }
 
-    fn move_window_keep_size(&self, window: u32, target: MoveTarget) -> Result<(), SystemError> {
+    fn move_window_keep_size(&self, window: usize, target: MoveTarget) -> Result<(), SystemError> {
         let observed = self
-            .handles
+            .observed
             .lock()
-            .expect("Windows window-handle registry poisoned")
-            .get(&window)
-            .copied()
+            .expect("window snapshot poisoned")
+            .take()
+            .filter(|observed| observed.handle.0 == window)
             .ok_or_else(|| {
                 SystemError::WindowSystem(format!(
                     "window handle {window} was not observed in the current snapshot"
@@ -188,7 +173,6 @@ fn windows_window_rect_target(
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct NativeForegroundWindow {
-    pub handle: u32,
     pub identity: NativeWindowHandle,
     pub state: NativeWindowFacts,
 }
@@ -222,37 +206,8 @@ impl From<windows_sys::Win32::Foundation::HWND> for NativeWindowHandle {
     }
 }
 
-#[derive(Default)]
-pub struct WindowHandleMap {
-    ids: HashMap<usize, u32>,
-    next: u32,
-}
-
-impl WindowHandleMap {
-    pub fn get(&mut self, window: usize) -> u32 {
-        if let Some(id) = self.ids.get(&window) {
-            return *id;
-        }
-        if self.next == 0 {
-            self.next = 1;
-        }
-        while self.ids.values().any(|id| *id == self.next) {
-            self.next = self.next.wrapping_add(1);
-            if self.next == 0 {
-                self.next = 1;
-            }
-        }
-        let id = self.next;
-        self.ids.insert(window, id);
-        self.next = self.next.wrapping_add(1);
-        id
-    }
-}
-
 #[cfg(target_os = "windows")]
-pub struct Win32Native {
-    handles: Mutex<WindowHandleMap>,
-}
+pub struct Win32Native;
 
 #[cfg(target_os = "windows")]
 pub struct ControlOnlyNative;
@@ -369,15 +324,11 @@ impl Win32Native {
                 )
             } != 0;
             if already_aware {
-                return Ok(Self {
-                    handles: Mutex::new(WindowHandleMap::default()),
-                });
+                return Ok(Self);
             }
             return Err(win32_error("enable Per-Monitor V2 DPI awareness"));
         }
-        Ok(Self {
-            handles: Mutex::new(WindowHandleMap::default()),
-        })
+        Ok(Self)
     }
 }
 
@@ -415,13 +366,7 @@ impl WindowsNative for Win32Native {
             let outer_frame = extended_frame_bounds(hwnd).ok();
             let monitor = monitor_rect(hwnd);
             let maximized = windows_sys::Win32::UI::WindowsAndMessaging::IsZoomed(hwnd) != 0;
-            let handle = self
-                .handles
-                .lock()
-                .expect("Win32 window-handle map poisoned")
-                .get(hwnd as usize);
             Ok(Some(NativeForegroundWindow {
-                handle,
                 identity: hwnd.into(),
                 state: NativeWindowFacts {
                     current_process,
@@ -1176,13 +1121,32 @@ mod tests {
     }
 
     #[test]
-    fn pointer_sized_windows_get_stable_u32_diagnostic_ids() {
-        let mut handles = WindowHandleMap::default();
-        let large = usize::MAX;
-        let id = handles.get(large);
-        assert_ne!(id, 0);
-        assert_eq!(handles.get(large), id);
-        assert_ne!(handles.get(7), id);
+    fn snapshot_preserves_native_window_identity_and_discards_stale_offsets() {
+        let rect = Rect {
+            x: 0,
+            y: 0,
+            width: 100,
+            height: 80,
+        };
+        let mut system = WindowsWindowSystem::new(fake_native(rect, rect));
+        system.native.foreground.as_mut().unwrap().identity = NativeWindowHandle(usize::MAX);
+        let snapshot = system.snapshot_current_window().unwrap().unwrap();
+        assert_eq!(snapshot.window, usize::MAX);
+        system.native.foreground = None;
+        assert!(system.snapshot_current_window().unwrap().is_none());
+        let target = MoveTarget {
+            outer_x: 5,
+            outer_y: 10,
+            client_width: 100,
+            client_height: 80,
+            frame_extents: FrameExtents::default(),
+        };
+        assert!(
+            system
+                .move_window_keep_size(snapshot.window, target)
+                .is_err()
+        );
+        assert!(system.native.placements.lock().unwrap().is_empty());
     }
 
     #[test]
@@ -1352,7 +1316,6 @@ mod tests {
     fn fake_native(outer: Rect, work_area: Rect) -> FakeNative {
         FakeNative {
             foreground: Some(NativeForegroundWindow {
-                handle: 42,
                 identity: NativeWindowHandle(42),
                 state: normal_facts(),
             }),
@@ -2182,9 +2145,10 @@ mod tests {
         assert!(
             window_rect_service
                 .window_system()
-                .handles
+                .native
+                .placements
                 .lock()
-                .expect("handles mutex")
+                .unwrap()
                 .is_empty()
         );
 

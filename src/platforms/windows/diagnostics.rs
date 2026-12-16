@@ -215,7 +215,7 @@ impl<F: FileEffect> WindowsDiagnostics<F> {
             {
                 self.files.remove_file(&older)?;
             }
-            remove_extra_archives(&self.files, path, &older)?;
+            remove_extra_archives(&self.files, path)?;
             self.files.append(path, entry)
         })
     }
@@ -291,11 +291,7 @@ impl Drop for WindowsMutexHandle {
     }
 }
 
-fn remove_extra_archives<F: FileEffect>(
-    files: &F,
-    current: &Path,
-    older: &Path,
-) -> std::io::Result<()> {
+fn remove_extra_archives<F: FileEffect>(files: &F, current: &Path) -> std::io::Result<()> {
     let Some(parent) = current.parent() else {
         return Ok(());
     };
@@ -306,18 +302,10 @@ fn remove_extra_archives<F: FileEffect>(
         return Ok(());
     };
     for entry in entries {
-        if entry == older {
-            continue;
-        }
         let Some(name) = entry.file_name().and_then(|name| name.to_str()) else {
             continue;
         };
-        if name.starts_with(file_name)
-            && name
-                .strip_prefix(file_name)
-                .is_some_and(|suffix| suffix.starts_with('.'))
-            && name != format!("{file_name}.lock")
-        {
+        if crate::effects::diagnostics::is_extra_log_archive(file_name, name) {
             files.remove_file(&entry)?;
         }
     }
@@ -424,7 +412,7 @@ impl<F: FileEffect> DiagnosticsEffect for WindowsDiagnostics<F> {
         ));
     }
 
-    fn trigger_skipped(&self, window: Option<u32>, reason: &str) {
+    fn trigger_skipped(&self, window: Option<usize>, reason: &str) {
         match window {
             Some(window) => self.diagnostic(&format!(
                 "trigger skipped window={window}: {}",
@@ -869,6 +857,29 @@ mod tests {
         logger.diagnostic("entry");
 
         assert_eq!(*events.lock().expect("event mutex"), ["acquire", "release"]);
+    }
+
+    #[test]
+    fn ordinary_writes_preserve_user_backups() {
+        let path = std::env::temp_dir().join("wcenter.log");
+        let backup = path.with_extension("log.backup");
+        let files = MemoryFiles::default();
+        files
+            .files
+            .lock()
+            .unwrap()
+            .insert(backup.clone(), b"saved".to_vec());
+        let logger = WindowsDiagnostics::with_effects(
+            Some(path.clone()),
+            files,
+            Arc::new(test_now),
+            Arc::new(|_| "2026-12-14 04:34:56".into()),
+            Arc::new(|_| {}),
+        );
+        logger.diagnostic("entry");
+        let files = logger.files.files.lock().unwrap();
+        assert!(files.contains_key(&path));
+        assert_eq!(files[&backup], b"saved");
     }
 
     #[test]

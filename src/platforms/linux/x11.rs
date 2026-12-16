@@ -395,7 +395,7 @@ impl X11WindowSystem {
         let eligibility = self.eligibility(window)?;
         let (client, frame_extents, outer) = self.window_geometry(window)?;
         Ok(Some(CurrentWindow {
-            window,
+            window: window as usize,
             eligibility,
             client_geometry: client,
             outer_geometry: outer,
@@ -453,7 +453,7 @@ impl WindowSystem for X11WindowSystem {
         };
         if self.owns_window(window) {
             return Ok(Some(CurrentWindow {
-                window,
+                window: window as usize,
                 eligibility: Eligibility::Ineligible(SkipReason::SelfWindow),
                 client_geometry: Rect {
                     x: 0,
@@ -478,7 +478,9 @@ impl WindowSystem for X11WindowSystem {
             .map_err(SystemError::from)
     }
 
-    fn move_window_keep_size(&self, window: Window, target: MoveTarget) -> Result<(), SystemError> {
+    fn move_window_keep_size(&self, window: usize, target: MoveTarget) -> Result<(), SystemError> {
+        let window = Window::try_from(window)
+            .map_err(|_| SystemError::WindowSystem("invalid X11 window ID".into()))?;
         let event = move_resize_event(window, self.atoms.move_resize_window, target);
         self.connection
             .send_event(
@@ -2241,7 +2243,7 @@ mod tests {
                 .expect("first snapshot")
                 .expect("window")
                 .window,
-            first
+            first as usize
         );
 
         set_cardinal(&client, system.root, system.atoms.current_desktop, &[1]);
@@ -2284,7 +2286,7 @@ mod tests {
                 .expect("second snapshot")
                 .expect("window")
                 .window,
-            second
+            second as usize
         );
 
         client
@@ -2361,7 +2363,7 @@ mod tests {
         let target = crate::application::center(work_area.rect, snapshot.outer_geometry);
         system
             .move_window_keep_size(
-                window,
+                window as usize,
                 MoveTarget {
                     outer_x: target.x,
                     outer_y: target.y,
@@ -3056,7 +3058,7 @@ mod tests {
         );
         system
             .move_window_keep_size(
-                window,
+                window as usize,
                 MoveTarget {
                     outer_x: target.x,
                     outer_y: target.y,
@@ -3196,7 +3198,7 @@ mod tests {
                     .expect("ineligible Trigger is a successful skip"),
                 crate::application::Response::Skipped(
                     crate::application::TriggerSkip::IneligibleWindow {
-                        window: normal,
+                        window: normal as usize,
                         reason: expected,
                     }
                 )
@@ -3222,7 +3224,7 @@ mod tests {
                     .expect("special window is a successful skip"),
                 crate::application::Response::Skipped(
                     crate::application::TriggerSkip::IneligibleWindow {
-                        window: normal,
+                        window: normal as usize,
                         reason: expected,
                     }
                 )

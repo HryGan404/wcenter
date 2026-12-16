@@ -386,8 +386,16 @@ impl<R: RegistryEffect> WindowsAutostart<R> {
     /// the uninstall path, so an unrelated same-name value is deliberately
     /// preserved as a successful no-op instead of making MSI removal unsafe.
     pub fn remove_managed_value(&self) -> Result<ManagedCleanup, AutostartError> {
-        let Some(previous) = self.read_registry_value()? else {
-            return Ok(ManagedCleanup::NoManagedValue);
+        let previous = match self.read_registry_value() {
+            Ok(Some(value)) => value,
+            Ok(None) => return Ok(ManagedCleanup::NoManagedValue),
+            // A different registry type or malformed string cannot be our command.
+            Err(AutostartError::Registry { source, .. })
+                if source.kind() == io::ErrorKind::InvalidData =>
+            {
+                return Ok(ManagedCleanup::PreservedUnmanaged);
+            }
+            Err(error) => return Err(error),
         };
         let Some(managed_path) = decode_managed_command(&previous) else {
             return Ok(ManagedCleanup::PreservedUnmanaged);
@@ -395,17 +403,20 @@ impl<R: RegistryEffect> WindowsAutostart<R> {
         if !same_path(&managed_path, &self.current_executable_path()?) {
             return Ok(ManagedCleanup::PreservedOtherManagedPath);
         }
-        let deleted = self
+        match self
             .registry
             .recheck_and_delete(VALUE_NAME, Some(&previous))
-            .map_err(|source| AutostartError::Registry {
+        {
+            Ok(Ok(())) => Ok(ManagedCleanup::Removed),
+            Ok(Err(())) => Ok(ManagedCleanup::PreservedBecauseChanged),
+            Err(source) if source.kind() == io::ErrorKind::InvalidData => {
+                Ok(ManagedCleanup::PreservedBecauseChanged)
+            }
+            Err(source) => Err(AutostartError::Registry {
                 operation: "delete",
                 source,
-            })?;
-        if deleted.is_err() {
-            return Ok(ManagedCleanup::PreservedBecauseChanged);
+            }),
         }
-        Ok(ManagedCleanup::Removed)
     }
 
     fn current_executable_path(&self) -> Result<PathBuf, AutostartError> {
@@ -1060,6 +1071,41 @@ mod tests {
                 .expect("cleanup is idempotent"),
             ManagedCleanup::NoManagedValue
         );
+    }
+
+    #[test]
+    fn uninstall_preserves_other_registry_types_but_reports_access_errors() {
+        struct ForeignValue(u32);
+        impl RegistryEffect for ForeignValue {
+            fn read(&self, _: &str) -> io::Result<Option<Vec<u16>>> {
+                read_registry_value(|_, _, kind| {
+                    *kind = 4; // REG_DWORD
+                    self.0
+                })
+            }
+            fn recheck_and_write(
+                &self,
+                _: &str,
+                _: Option<&[u16]>,
+                _: &[u16],
+            ) -> io::Result<Result<(), ()>> {
+                panic!("must not overwrite an unrelated value")
+            }
+            fn recheck_and_delete(&self, _: &str, _: Option<&[u16]>) -> io::Result<Result<(), ()>> {
+                panic!("must not delete an unrelated value")
+            }
+        }
+        let executable = PathBuf::from(r"C:\Programs\wcenter.exe");
+        let foreign =
+            WindowsAutostart::new(ForeignValue(REGISTRY_ERROR_SUCCESS), executable.clone());
+        assert_eq!(
+            foreign.remove_managed_value().unwrap(),
+            ManagedCleanup::PreservedUnmanaged
+        );
+        assert!(foreign.enable().is_err());
+        assert!(foreign.disable().is_err());
+        let denied = WindowsAutostart::new(ForeignValue(5), executable);
+        assert!(denied.remove_managed_value().is_err());
     }
 
     #[test]

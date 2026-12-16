@@ -11,13 +11,16 @@ pub mod runtime;
 pub mod tray;
 pub mod window;
 
-#[cfg(test)]
+#[cfg(any(test, all(feature = "windows-test-runtime", debug_assertions)))]
 pub(crate) mod test_support {
     use crate::effects::autostart::{Autostart, AutostartError};
+    #[cfg(test)]
     use crate::system::{MoveTarget, SystemError, WindowSystem, WorkAreaSnapshot};
 
+    #[cfg(test)]
     pub(crate) struct NoopWindowSystem;
 
+    #[cfg(test)]
     impl WindowSystem for NoopWindowSystem {
         fn snapshot_current_window(
             &self,
@@ -31,7 +34,7 @@ pub(crate) mod test_support {
 
         fn move_window_keep_size(
             &self,
-            _window: u32,
+            _window: usize,
             _target: MoveTarget,
         ) -> Result<(), SystemError> {
             unreachable!("a no-current-window trigger must not place a window")

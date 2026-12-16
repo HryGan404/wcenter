@@ -46,7 +46,11 @@ impl WindowSystem for NoopWindowSystem {
         })
     }
 
-    fn move_window_keep_size(&self, _window: u32, _target: MoveTarget) -> Result<(), SystemError> {
+    fn move_window_keep_size(
+        &self,
+        _window: usize,
+        _target: MoveTarget,
+    ) -> Result<(), SystemError> {
         Ok(())
     }
 }

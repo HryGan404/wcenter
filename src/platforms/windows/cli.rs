@@ -3,7 +3,7 @@
 
 use crate::application::AutostartRequest;
 use crate::cli::{AutostartCommand, Command};
-use crate::system::{MoveTarget, SystemError, WindowSystem};
+
 #[derive(Debug, thiserror::Error)]
 pub enum WindowsCliError {
     #[error("{0}")]
@@ -12,26 +12,6 @@ pub enum WindowsCliError {
     InstanceIdentity(#[source] std::io::Error),
     #[error(transparent)]
     Control(#[from] crate::platforms::windows::control::ControlClientError),
-}
-
-pub struct UnavailableWindowSystem;
-
-impl WindowSystem for UnavailableWindowSystem {
-    fn snapshot_current_window(&self) -> Result<Option<crate::system::CurrentWindow>, SystemError> {
-        Err(windows_runtime_unavailable())
-    }
-
-    fn work_areas(&self) -> Result<crate::system::WorkAreaSnapshot, SystemError> {
-        Err(windows_runtime_unavailable())
-    }
-
-    fn move_window_keep_size(&self, _window: u32, _target: MoveTarget) -> Result<(), SystemError> {
-        Err(windows_runtime_unavailable())
-    }
-}
-
-fn windows_runtime_unavailable() -> SystemError {
-    SystemError::WindowSystem("Windows resident window runtime is unavailable".into())
 }
 
 pub fn execute(command: Command) -> Result<Option<String>, WindowsCliError> {
@@ -244,7 +224,7 @@ mod tests {
     }
 
     impl crate::platforms::windows::control::ControlTransport for RecordingTransport {
-        fn call(&self, _: &str, _: &[u8]) -> io::Result<Vec<u8>> {
+        fn call(&self, _: &str, _: &[u8], _deadline: std::time::Instant) -> io::Result<Vec<u8>> {
             Ok(self.response.clone())
         }
     }

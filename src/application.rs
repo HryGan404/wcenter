@@ -23,7 +23,7 @@ pub enum RunState {
 /// The service-facing description of one Trigger action.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct TriggerOutcome {
-    pub window: u32,
+    pub window: usize,
     pub original: Rect,
     pub target: Rect,
     pub work_area: WorkAreaSelection,
@@ -133,7 +133,7 @@ pub enum TriggerSkip {
     Paused,
     NoCurrentWindow,
     IneligibleWindow {
-        window: u32,
+        window: usize,
         reason: WindowSkipReason,
     },
 }
@@ -533,7 +533,7 @@ mod tests {
             ));
         }
 
-        fn trigger_skipped(&self, window: Option<u32>, reason: &str) {
+        fn trigger_skipped(&self, window: Option<usize>, reason: &str) {
             self.record(format!("trigger skipped window={window:?}: {reason}"));
         }
 
@@ -589,7 +589,7 @@ mod tests {
             self.0.trigger_succeeded(outcome);
         }
 
-        fn trigger_skipped(&self, window: Option<u32>, reason: &str) {
+        fn trigger_skipped(&self, window: Option<usize>, reason: &str) {
             self.0.trigger_skipped(window, reason);
         }
 
@@ -682,7 +682,7 @@ mod tests {
         work_area_diagnostics: Vec<SystemDiagnostic>,
         work_area_error: bool,
         snapshots: RefCell<u32>,
-        moves: RefCell<Vec<(u32, MoveTarget)>>,
+        moves: RefCell<Vec<(usize, MoveTarget)>>,
     }
 
     impl FakeWindowSystem {
@@ -740,7 +740,7 @@ mod tests {
 
         fn move_window_keep_size(
             &self,
-            window: u32,
+            window: usize,
             target: MoveTarget,
         ) -> Result<(), SystemError> {
             self.moves.borrow_mut().push((window, target));
@@ -1567,7 +1567,7 @@ mod tests {
 
             fn move_window_keep_size(
                 &self,
-                _window: u32,
+                _window: usize,
                 _target: MoveTarget,
             ) -> Result<(), SystemError> {
                 panic!("skipped Trigger must not move a window");

@@ -466,7 +466,7 @@ mod tests {
 
         fn move_window_keep_size(
             &self,
-            _window: u32,
+            _window: usize,
             _target: MoveTarget,
         ) -> Result<(), SystemError> {
             Ok(())
@@ -487,7 +487,7 @@ mod tests {
         fn trigger_registered(&self) {}
         fn trigger_registration_failed(&self, _error: &str) {}
         fn trigger_succeeded(&self, _outcome: crate::application::TriggerOutcome) {}
-        fn trigger_skipped(&self, _window: Option<u32>, _reason: &str) {}
+        fn trigger_skipped(&self, _window: Option<usize>, _reason: &str) {}
         fn window_system_error(&self, _error: &str) {}
         fn control_error(&self, _error: &str) {}
         fn tray_error(&self, error: &str) {

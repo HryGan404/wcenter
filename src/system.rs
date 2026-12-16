@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CurrentWindow {
-    pub window: u32,
+    pub window: usize,
     pub eligibility: Eligibility,
     pub client_geometry: Rect,
     pub outer_geometry: Rect,
@@ -242,7 +242,7 @@ pub enum SystemError {
 pub trait WindowSystem {
     fn snapshot_current_window(&self) -> Result<Option<CurrentWindow>, SystemError>;
     fn work_areas(&self) -> Result<WorkAreaSnapshot, SystemError>;
-    fn move_window_keep_size(&self, window: u32, target: MoveTarget) -> Result<(), SystemError>;
+    fn move_window_keep_size(&self, window: usize, target: MoveTarget) -> Result<(), SystemError>;
 }
 
 impl<T> WindowSystem for Arc<T>
@@ -257,7 +257,7 @@ where
         (**self).work_areas()
     }
 
-    fn move_window_keep_size(&self, window: u32, target: MoveTarget) -> Result<(), SystemError> {
+    fn move_window_keep_size(&self, window: usize, target: MoveTarget) -> Result<(), SystemError> {
         (**self).move_window_keep_size(window, target)
     }
 }

@@ -276,7 +276,7 @@ mod tests {
 
         fn move_window_keep_size(
             &self,
-            _window: u32,
+            _window: usize,
             _target: MoveTarget,
         ) -> Result<(), SystemError> {
             Err(SystemError::WindowSystem("unexpected move".into()))

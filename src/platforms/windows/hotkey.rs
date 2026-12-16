@@ -526,11 +526,14 @@ impl MessageWindowHandle {
     pub fn post_bytes(
         &self,
         bytes: Vec<u8>,
-        reply: std::sync::mpsc::Sender<crate::platforms::windows::control::DispatchOutcome>,
+        reply: std::sync::mpsc::SyncSender<crate::platforms::windows::control::DispatchOutcome>,
     ) -> Result<(), HotkeyStartupError> {
         #[cfg(test)]
         if let Some(hook) = &self.test_hook {
-            let _ = reply.send(hook.reply.clone());
+            let outcome = hook.reply.clone();
+            std::thread::spawn(move || {
+                let _ = reply.send(outcome);
+            });
             return Ok(());
         }
         use crate::platforms::windows::runtime::{CONTROL_MESSAGE, RuntimeEvent};

@@ -5,6 +5,10 @@ edition = "2024"
 rust-version = "1.85"
 description = "Center the current X11 window with a fixed trigger"
 license = "MIT"
+default-run = "wcenter"
+
+[features]
+windows-test-runtime = []
 
 [[bin]]
 name = "wcenter"

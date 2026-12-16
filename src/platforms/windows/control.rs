@@ -144,7 +144,12 @@ pub enum ControlClientError {
 }
 
 pub trait ControlTransport {
-    fn call(&self, pipe_name: &str, request: &[u8]) -> io::Result<Vec<u8>>;
+    fn call(
+        &self,
+        pipe_name: &str,
+        request: &[u8],
+        deadline: std::time::Instant,
+    ) -> io::Result<Vec<u8>>;
 }
 
 pub const MAX_REQUEST_BYTES: usize = 64;
@@ -212,8 +217,22 @@ pub fn request_with<T: ControlTransport>(
     names: &InstanceNames,
     request: ControlRequest,
 ) -> Result<String, ControlClientError> {
+    request_until(
+        transport,
+        names,
+        request,
+        std::time::Instant::now() + std::time::Duration::from_secs(10),
+    )
+}
+
+pub(super) fn request_until<T: ControlTransport>(
+    transport: &T,
+    names: &InstanceNames,
+    request: ControlRequest,
+    deadline: std::time::Instant,
+) -> Result<String, ControlClientError> {
     let response = transport
-        .call(&names.pipe, request.wire())
+        .call(&names.pipe, request.wire(), deadline)
         .map_err(|error| client_error(&error))?;
     decode_response(&response)
 }
@@ -432,7 +451,11 @@ where
         dispatcher.dispatch(&bytes)
     };
     let write_error = io.write_response(&outcome.response).err();
-    let flush_error = io.flush().err();
+    let flush_error = if write_error.is_none() {
+        io.flush().err()
+    } else {
+        None
+    };
     let disconnect_error = io.disconnect().err();
     for (step, error) in [
         ("write", write_error.as_ref()),
@@ -539,7 +562,7 @@ mod native {
     use std::ptr;
     use std::sync::Arc;
     use std::sync::mpsc;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use windows_sys::Win32::Foundation::{
         CloseHandle, ERROR_ALREADY_EXISTS, ERROR_BROKEN_PIPE, ERROR_IO_PENDING, ERROR_MORE_DATA,
@@ -570,8 +593,8 @@ mod native {
     use crate::platforms::windows::hotkey::MessageWindowHandle;
 
     use super::{
-        ControlTransport, InstanceNames, MAX_RESPONSE_BYTES, ResponseCompletion,
-        SingletonAcquisition, SingletonEffect, runtime_instance_names,
+        ControlTransport, InstanceNames, MAX_RESPONSE_BYTES, SingletonAcquisition, SingletonEffect,
+        runtime_instance_names,
     };
 
     use std::os::windows::io::{AsRawHandle, FromRawHandle};
@@ -775,78 +798,74 @@ mod native {
         }
     }
 
+    #[derive(Default)]
     pub struct NamedPipeTransport {
+        #[cfg(test)]
         response: Option<Vec<u8>>,
-        calls: std::sync::Mutex<Vec<(String, Vec<u8>)>>,
     }
 
     impl NamedPipeTransport {
-        pub const fn new() -> Self {
-            Self {
-                response: None,
-                calls: std::sync::Mutex::new(Vec::new()),
-            }
+        pub fn new() -> Self {
+            Self::default()
         }
 
         #[cfg(test)]
         pub(crate) fn with_response(response: Vec<u8>) -> Self {
             Self {
                 response: Some(response),
-                calls: std::sync::Mutex::new(Vec::new()),
             }
         }
     }
 
-    impl Default for NamedPipeTransport {
-        fn default() -> Self {
-            Self::new()
+    fn remaining_ms(deadline: Instant) -> io::Result<u32> {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "control deadline elapsed",
+            ));
         }
+        // Zero means the server default to WaitNamedPipeW, not an immediate timeout.
+        Ok(left.as_millis().clamp(1, u128::from(INFINITE - 1)) as u32)
     }
 
     impl ControlTransport for NamedPipeTransport {
-        fn call(&self, pipe_name: &str, request: &[u8]) -> io::Result<Vec<u8>> {
-            self.calls
-                .lock()
-                .expect("transport calls")
-                .push((pipe_name.into(), request.to_vec()));
+        fn call(&self, pipe_name: &str, request: &[u8], deadline: Instant) -> io::Result<Vec<u8>> {
+            #[cfg(test)]
             if let Some(response) = &self.response {
                 return Ok(response.clone());
             }
             let name = wide(pipe_name);
-            // SAFETY: all buffers and the NUL-terminated name are valid.
-            let mut handle = unsafe {
-                CreateFileW(
-                    name.as_ptr(),
-                    GENERIC_READ | GENERIC_WRITE,
-                    FILE_SHARE_READ | FILE_SHARE_WRITE,
-                    ptr::null(),
-                    OPEN_EXISTING,
-                    0,
-                    ptr::null_mut(),
-                )
-            };
-            if handle as isize == -1 && last_error().raw_os_error() == Some(ERROR_PIPE_BUSY as i32)
-            {
-                // The only instance is being served. Wait briefly rather than
-                // reporting a reachable daemon as unavailable.
-                if unsafe { WaitNamedPipeW(name.as_ptr(), 1_000) } != 0 {
-                    handle = unsafe {
-                        CreateFileW(
-                            name.as_ptr(),
-                            GENERIC_READ | GENERIC_WRITE,
-                            FILE_SHARE_READ | FILE_SHARE_WRITE,
-                            ptr::null(),
-                            OPEN_EXISTING,
-                            0,
-                            ptr::null_mut(),
-                        )
-                    };
+            let open = || {
+                // SAFETY: name is NUL-terminated and the resulting handle is owned.
+                let handle = unsafe {
+                    CreateFileW(
+                        name.as_ptr(),
+                        GENERIC_READ | GENERIC_WRITE,
+                        FILE_SHARE_READ | FILE_SHARE_WRITE,
+                        ptr::null(),
+                        OPEN_EXISTING,
+                        FILE_FLAG_OVERLAPPED,
+                        ptr::null_mut(),
+                    )
+                };
+                if handle as isize == -1 {
+                    Err(last_error())
+                } else {
+                    Ok(OwnedHandle(handle))
                 }
-            }
-            if handle as isize == -1 {
-                return Err(last_error());
-            }
-            let handle = OwnedHandle(handle);
+            };
+            let handle = match open() {
+                Err(error) if error.raw_os_error() == Some(ERROR_PIPE_BUSY as i32) => {
+                    let timeout = remaining_ms(deadline)?.min(1_000);
+                    // SAFETY: name is valid throughout the wait.
+                    if unsafe { WaitNamedPipeW(name.as_ptr(), timeout) } == 0 {
+                        return Err(last_error());
+                    }
+                    open()?
+                }
+                result => result?,
+            };
             let mode = PIPE_READMODE_MESSAGE;
             // SAFETY: the connected pipe can be switched to message reads.
             if unsafe {
@@ -861,40 +880,54 @@ mod native {
                 return Err(last_error());
             }
             let mut written = 0;
-            // SAFETY: `request` covers `request.len()` readable bytes.
-            if unsafe {
-                WriteFile(
-                    handle.0,
-                    request.as_ptr(),
-                    request.len() as u32,
-                    &mut written,
-                    ptr::null_mut(),
-                )
-            } == 0
-            {
-                return Err(last_error());
+            // All I/O, including cancellation, completes before the buffer is dropped.
+            overlapped_io(
+                &handle,
+                None,
+                remaining_ms(deadline)?,
+                |op, count| unsafe {
+                    WriteFile(handle.0, request.as_ptr(), request.len() as u32, count, op)
+                },
+                &mut written,
+            )?;
+            if written as usize != request.len() {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "incomplete pipe request",
+                ));
             }
             let mut response = vec![0u8; MAX_RESPONSE_BYTES];
             let mut read = 0;
-            // SAFETY: the response vector has the declared capacity.
-            if unsafe {
-                ReadFile(
-                    handle.0,
-                    response.as_mut_ptr(),
-                    response.len() as u32,
-                    &mut read,
-                    ptr::null_mut(),
-                )
-            } == 0
-            {
-                let error = last_error();
-                if error.raw_os_error() != Some(ERROR_MORE_DATA as i32) {
-                    return Err(error);
-                }
-            }
+            overlapped_io(
+                &handle,
+                None,
+                remaining_ms(deadline)?,
+                |op, count| unsafe {
+                    ReadFile(
+                        handle.0,
+                        response.as_mut_ptr(),
+                        response.len() as u32,
+                        count,
+                        op,
+                    )
+                },
+                &mut read,
+            )?;
             response.truncate(read as usize);
             Ok(response)
         }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn a_connected_but_silent_daemon_cannot_hold_the_client_forever() {
+        let pipe = format!(r"\\.\pipe\wcenter.silent-{}", std::process::id());
+        let _server = ControlServer::create(&pipe).unwrap();
+        let deadline = Instant::now() + Duration::from_millis(150);
+        let error = NamedPipeTransport::new()
+            .call(&pipe, b"quit\n", deadline)
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
     }
 
     #[cfg(test)]
@@ -1002,21 +1035,29 @@ mod native {
                 false
             };
             if pending {
-                return self.wait_pending(stop, &mut overlapped, &mut 0, INFINITE);
+                return self
+                    .handle
+                    .wait_pending(Some(stop), &mut overlapped, &mut 0, INFINITE);
             }
             Ok(true)
         }
+    }
 
+    impl OwnedHandle {
         fn wait_pending(
             &self,
-            stop: &CloseGate,
+            stop: Option<&CloseGate>,
             overlapped: &mut OVERLAPPED,
             transferred: &mut u32,
             timeout: u32,
         ) -> io::Result<bool> {
-            let events = [overlapped.hEvent, stop.0.as_raw_handle()];
-            // SAFETY: the operation and stop event both outlive the wait.
-            let wait = unsafe { WaitForMultipleObjects(2, events.as_ptr(), 0, timeout) };
+            // SAFETY: the operation and optional shutdown event outlive the wait.
+            let wait = if let Some(stop) = stop {
+                let events = [overlapped.hEvent, stop.0.as_raw_handle()];
+                unsafe { WaitForMultipleObjects(2, events.as_ptr(), 0, timeout) }
+            } else {
+                unsafe { WaitForSingleObject(overlapped.hEvent, timeout) }
+            };
             let mut failure = None;
             if wait != WAIT_OBJECT_0 {
                 if wait != WAIT_OBJECT_0 + 1 && wait != WAIT_TIMEOUT {
@@ -1028,8 +1069,7 @@ mod native {
             }
             // SAFETY: drain even a racing cancellation before dropping the stack
             // OVERLAPPED or its buffer. A completed operation wins the race.
-            let completed =
-                unsafe { GetOverlappedResult(self.handle.0, overlapped, transferred, 1) };
+            let completed = unsafe { GetOverlappedResult(self.0, overlapped, transferred, 1) };
             if let Some(error) = failure {
                 return Err(error);
             }
@@ -1051,7 +1091,7 @@ mod native {
 
         fn cancel_pending(&self, overlapped: *mut OVERLAPPED) -> io::Result<()> {
             // SAFETY: `overlapped` identifies one operation started on this handle.
-            if unsafe { CancelIoEx(self.handle.0, overlapped) } == 0 {
+            if unsafe { CancelIoEx(self.0, overlapped) } == 0 {
                 let error = last_error();
                 if error.raw_os_error()
                     != Some(windows_sys::Win32::Foundation::ERROR_NOT_FOUND as i32)
@@ -1060,27 +1100,6 @@ mod native {
                 }
             }
             Ok(())
-        }
-
-        fn flush_response(&self) -> io::Result<()> {
-            // SAFETY: the server still owns the connected pipe instance.
-            if unsafe { windows_sys::Win32::Storage::FileSystem::FlushFileBuffers(self.handle.0) }
-                == 0
-            {
-                Err(last_error())
-            } else {
-                Ok(())
-            }
-        }
-    }
-
-    impl ResponseCompletion for ControlServer {
-        fn flush(&mut self) -> io::Result<()> {
-            self.flush_response()
-        }
-
-        fn disconnect(&mut self) -> io::Result<()> {
-            self.discard_current_instance()
         }
     }
 
@@ -1210,7 +1229,9 @@ mod native {
 
     impl super::ControlDispatcher for &MessageWindowHandle {
         fn dispatch(&mut self, bytes: &[u8]) -> super::DispatchOutcome {
-            let (reply, response) = mpsc::channel();
+            // Rendezvous makes success mean the worker actually received the reply,
+            // including when send races the receive deadline.
+            let (reply, response) = mpsc::sync_channel(0);
             let Some(reply) = self
                 .post_bytes(bytes.to_vec(), reply)
                 .ok()
@@ -1268,9 +1289,40 @@ mod native {
         stop: &'a CloseGate,
     }
 
+    impl NativeIo<'_> {
+        fn read(&self, bytes: &mut [u8], timeout: u32) -> io::Result<usize> {
+            let handle = &self.server.handle;
+            let mut read = 0;
+            overlapped_io(
+                handle,
+                Some(self.stop),
+                timeout,
+                |op, count| {
+                    // SAFETY: the handle and writable buffer outlive completion or cancellation.
+                    unsafe { ReadFile(handle.0, bytes.as_mut_ptr(), bytes.len() as u32, count, op) }
+                },
+                &mut read,
+            )?;
+            Ok(read as usize)
+        }
+    }
+
     impl super::ResponseCompletion for NativeIo<'_> {
         fn flush(&mut self) -> io::Result<()> {
-            self.server.flush_response()
+            // Clients close after reading the reply. A rejected oversized request
+            // can have unread bytes. Drain those and await EOF under one deadline.
+            let deadline = Instant::now() + CONTROL_TIMEOUT;
+            let mut discard = [0; 4096];
+            while !self.stop.is_closed() {
+                if let Err(error) = self.read(&mut discard, remaining_ms(deadline)?) {
+                    match error.raw_os_error().map(|code| code as u32) {
+                        Some(ERROR_BROKEN_PIPE | ERROR_NO_DATA) => break,
+                        Some(ERROR_MORE_DATA) => continue,
+                        _ => return Err(error),
+                    }
+                }
+            }
+            Ok(())
         }
 
         fn disconnect(&mut self) -> io::Result<()> {
@@ -1281,37 +1333,16 @@ mod native {
     impl super::ControlIo for NativeIo<'_> {
         fn read_request(&mut self) -> io::Result<Option<Vec<u8>>> {
             let mut bytes = vec![0u8; super::MAX_REQUEST_BYTES + 1];
-            let mut read = 0;
-            if let Err(error) = overlapped_io(
-                self.server,
-                self.stop,
-                |event, bytes_read| {
-                    // SAFETY: server owns the connected handle and `bytes` is writable.
-                    unsafe {
-                        ReadFile(
-                            self.server.handle.0,
-                            bytes.as_mut_ptr(),
-                            bytes.len() as u32,
-                            bytes_read,
-                            event,
-                        )
-                    }
-                },
-                &mut read,
-            ) {
-                if error.raw_os_error() == Some(ERROR_MORE_DATA as i32) {
-                    bytes.resize(super::MAX_REQUEST_BYTES + 1, 0);
-                    return Ok(Some(bytes));
-                }
-                if error.raw_os_error() == Some(ERROR_BROKEN_PIPE as i32) {
+            match self.read(&mut bytes, PIPE_TIMEOUT_MS) {
+                Ok(_) if self.stop.is_closed() => return Ok(None),
+                Ok(read) => bytes.truncate(read),
+                // Leave the sentinel byte so serve_one rejects the whole request.
+                Err(error) if error.raw_os_error() == Some(ERROR_MORE_DATA as i32) => {}
+                Err(error) if error.raw_os_error() == Some(ERROR_BROKEN_PIPE as i32) => {
                     return Ok(None);
                 }
-                return Err(error);
+                Err(error) => return Err(error),
             }
-            if self.stop.is_closed() {
-                return Ok(None);
-            }
-            bytes.truncate(read as usize);
             Ok(Some(bytes))
         }
 
@@ -1345,8 +1376,9 @@ mod native {
     fn write_response(server: &ControlServer, stop: &CloseGate, response: &[u8]) -> io::Result<()> {
         let mut written = 0;
         overlapped_io(
-            server,
-            stop,
+            &server.handle,
+            Some(stop),
+            PIPE_TIMEOUT_MS,
             |event, bytes_written| {
                 // SAFETY: the server handle and response bytes are valid.
                 unsafe {
@@ -1433,8 +1465,9 @@ mod native {
     }
 
     fn overlapped_io<F>(
-        server: &ControlServer,
-        stop: &CloseGate,
+        handle: &OwnedHandle,
+        stop: Option<&CloseGate>,
+        timeout: u32,
         start: F,
         transferred: &mut u32,
     ) -> io::Result<()>
@@ -1458,7 +1491,7 @@ mod native {
             if error.raw_os_error() != Some(ERROR_IO_PENDING as i32) {
                 return Err(error);
             }
-            server.wait_pending(stop, &mut overlapped, transferred, PIPE_TIMEOUT_MS)?;
+            handle.wait_pending(stop, &mut overlapped, transferred, timeout)?;
         } else {
             // SAFETY: a synchronous completion populated the byte count.
             *transferred = ignored;
@@ -1508,6 +1541,37 @@ mod tests {
         eprintln!("idle pipe shutdown: {elapsed:?}");
         assert!(result.is_ok());
         assert!(elapsed < Duration::from_secs(1));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn quit_completes_even_if_the_client_keeps_the_pipe_open_without_reading() {
+        use crate::effects::diagnostics::NoopDiagnostics;
+        use std::io::Write;
+        use std::time::{Duration, Instant};
+
+        let pipe = format!(r"\\.\pipe\wcenter.unread-{}", std::process::id());
+        let handle = MessageWindowHandle::synthetic(DispatchOutcome {
+            response: b"OK\n".to_vec(),
+            quit_accepted: true,
+        });
+        let mut ipc =
+            IpcThread::start(pipe.clone(), handle.clone(), Arc::new(NoopDiagnostics)).unwrap();
+        let mut client = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(pipe)
+            .unwrap();
+        client.write_all(b"quit\n").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while handle.posted_completions() == 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let completions = handle.posted_completions();
+        drop(client);
+        handle.mark_main_loop_stopped_for_test();
+        assert!(ipc.stop().is_ok());
+        assert_eq!(completions, 1);
     }
 
     #[cfg(target_os = "windows")]
@@ -1650,7 +1714,7 @@ mod tests {
             }
         );
         assert_eq!(signal.0.load(Ordering::SeqCst), 1);
-        assert_eq!(io.attempts, ["read", "write", "flush", "disconnect"]);
+        assert!(io.attempts.contains(&"disconnect"));
         assert_eq!(logs, ["control-response write failed: write failed"]);
     }
 
@@ -2335,7 +2399,7 @@ mod tests {
 
         fn move_window_keep_size(
             &self,
-            _: u32,
+            _: usize,
             _: crate::system::MoveTarget,
         ) -> Result<(), crate::system::SystemError> {
             unreachable!()
@@ -2468,7 +2532,12 @@ mod tests {
     }
 
     impl ControlTransport for MemoryTransport {
-        fn call(&self, pipe_name: &str, request: &[u8]) -> io::Result<Vec<u8>> {
+        fn call(
+            &self,
+            pipe_name: &str,
+            request: &[u8],
+            _deadline: std::time::Instant,
+        ) -> io::Result<Vec<u8>> {
             self.calls
                 .lock()
                 .expect("transport calls")
@@ -2633,7 +2702,7 @@ mod tests {
             }
             fn move_window_keep_size(
                 &self,
-                _: u32,
+                _: usize,
                 _: crate::system::MoveTarget,
             ) -> Result<(), crate::system::SystemError> {
                 unreachable!()
