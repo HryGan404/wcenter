@@ -10,14 +10,11 @@ esac
 target=${WCENTER_WINDOWS_TARGET:-$default_target}
 wix_version=$(tr -d '[:space:]' <"$repo_root/packaging/windows/WIX_VERSION")
 version=$(sed -n 's/^version = "\(.*\)"$/\1/p' "$repo_root/Cargo.toml" | head -n 1)
-product_code=${WCENTER_PRODUCT_CODE:-}
-case $product_code in
-    "") product_code="*" ;;
-    "*") ;;
-    \{*\}) ;;
-    *) echo "WCENTER_PRODUCT_CODE must be * or a brace-delimited GUID" >&2; exit 2 ;;
+case ${1:-} in
+    "") dist="$repo_root/dist" ;;
+    --upgrade-fixture) dist="$repo_root/target/windows-msi-integration/first" ;;
+    *) echo "usage: package-windows.sh [--upgrade-fixture]" >&2; exit 2 ;;
 esac
-dist="$repo_root/dist"
 build_dir="$repo_root/target/windows-packaging"
 exe_name="wcenter-${version}-windows-x64.exe"
 msi_name="wcenter-${version}-windows-x64.msi"
@@ -42,7 +39,6 @@ source_dist=$(cygpath -m "$dist")
 source_build=$(cygpath -m "$build_dir")
 sed \
     -e "s|@WCENTER_VERSION@|$version|g" \
-    -e "s|@WCENTER_PRODUCT_CODE@|$product_code|g" \
     -e "s|@WCENTER_EXE@|$source_dist/$exe_name|g" \
     -e "s|@WCENTER_INSTALLER_HELPER@|$source_build/$helper_name|g" \
     "$repo_root/packaging/windows/wcenter.wxs.in" >"$build_dir/wcenter.wxs"
@@ -66,6 +62,3 @@ python3 "$repo_root/scripts/check-windows-artifacts.py" \
     --version "$version" \
     --check-cli \
     --write-manifest
-if test "$product_code" != "*" && test -n "${GITHUB_ENV:-}"; then
-    printf 'WCENTER_PRODUCT_CODE=%s\n' "$product_code" >>"$GITHUB_ENV"
-fi

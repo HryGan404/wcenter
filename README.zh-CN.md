@@ -264,8 +264,8 @@ src/
 
 ## 开发
 
-开发环境使用 Ubuntu 22.04 x86_64、Rust 1.85.0、`rustfmt`、`clippy` 和仓库中的
-`Cargo.lock`。安装系统依赖：
+Ubuntu 和 Windows 开发机使用同一套[开发验证流程](docs/verification.md)。
+安装 Rust 1.85.0、rustfmt、Clippy 和 Python 3.10 以上版本。Ubuntu 还需要以下依赖。
 
 ```bash
 sudo apt update
@@ -273,16 +273,18 @@ sudo apt install build-essential pkg-config libx11-dev libgtk-3-dev \
   libayatana-appindicator3-dev desktop-file-utils dbus-x11 xvfb x11-utils xdotool
 ```
 
-常用检查：
+在已激活的 Python 虚拟环境中运行以下命令。Windows 请使用原生 PowerShell 和
+MSVC 工具链。日常检查不会安装软件包或操作正在运行的 wcenter 实例。
 
-```bash
-cargo +1.85.0 fmt --check
-cargo +1.85.0 clippy --all-targets --locked -- -D warnings
-cargo +1.85.0 test --locked
-cargo +1.85.0 build --release --locked
+```text
+python -m pip install PyYAML==6.0.2
+python scripts/verify.py
 ```
 
-构建和检查 deb：
+Ubuntu 可额外执行 `python scripts/verify.py --cross-windows`。Windows 原生测试和
+物理桌面验收的范围见[验收清单](docs/windows-11-physical-acceptance.md)。
+
+在 Ubuntu 上构建和检查 deb：
 
 ```bash
 ./scripts/package-deb.sh

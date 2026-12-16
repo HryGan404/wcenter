@@ -25,6 +25,10 @@ jobs:
         with:
           ref: ${{ github.ref }}
           fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install PyYAML==6.0.2
       - name: Resolve release tag and record
         id: release
         env:
@@ -101,7 +105,6 @@ jobs:
             exit 1
           }
       - name: Download internal Windows artifact from tag release run
-        id: artifact
         env:
           GH_TOKEN: ${{ github.token }}
           TAG_NAME: ${{ inputs.tag_name }}
@@ -146,9 +149,7 @@ jobs:
           version=${TAG_NAME#v}
           python3 ./scripts/check-windows-artifacts.py \
             --dist dist \
-            --version "$version" \
-            --check-cli
-          printf 'version=%s\n' "$version" >> "$GITHUB_OUTPUT"
+            --version "$version"
       - name: Validate acceptance and artifact hashes
         env:
           RECORD_PATH: ${{ steps.release.outputs.record_path }}
@@ -180,39 +181,26 @@ jobs:
         run: |
           gh release view "$TAG_NAME" >/dev/null
           gh release view "$TAG_NAME" --json assets \
-            --jq '.assets[].name' >/tmp/windows-release-assets.txt
-          state=$(python3 ./scripts/windows-release.py verify-release-assets \
-            --kind windows \
-            --local-dir dist \
-            --remote-names /tmp/windows-release-assets.txt \
-            --release-tag "$TAG_NAME" \
-            --release-commit "${{ steps.release.outputs.tag_commit }}")
-          if [[ "$state" == "windows-assets-absent" ]]; then
+            --jq '.assets[].name' >"$RUNNER_TEMP/windows-release-assets.txt"
+          # Existing assets are verified against downloaded bytes in the next
+          # step. Never repair a partial set by overwriting individual files.
+          if ! grep -Fxq windows-x64-build.json "$RUNNER_TEMP/windows-release-assets.txt"; then
+            state=$(python3 ./scripts/windows-release.py verify-release-assets \
+              --kind windows \
+              --local-dir dist \
+              --remote-names "$RUNNER_TEMP/windows-release-assets.txt")
+            test "$state" = "windows-assets-absent"
             gh release upload "$TAG_NAME" \
               dist/wcenter-*-windows-x64.exe \
               dist/wcenter-*-windows-x64.msi \
               dist/windows-x64-SHA256SUMS \
               dist/windows-x64-build.json
-          elif [[ "$state" == "windows-assets-verified" ]]; then
-            echo "Existing Windows Release assets already match the verified build"
-          else
-            echo "unexpected Windows release asset state: $state" >&2
-            exit 1
+            gh release view "$TAG_NAME" --json assets \
+              --jq '.assets[].name' >"$RUNNER_TEMP/windows-release-assets.txt"
           fi
-          gh release view "$TAG_NAME" --json assets \
-            --jq '.assets[].name' >/tmp/windows-release-assets.txt
-          (
-            cd dist
-            for asset in wcenter-*-windows-x64.exe \
-              wcenter-*-windows-x64.msi \
-              windows-x64-SHA256SUMS \
-              windows-x64-build.json
-            do
-              grep -Fxq "$asset" /tmp/windows-release-assets.txt
-            done
-          )
       - name: Verify uploaded asset hashes
         env:
+          TAG_COMMIT: ${{ steps.release.outputs.tag_commit }}
           GH_TOKEN: ${{ github.token }}
           TAG_NAME: ${{ inputs.tag_name }}
         run: |
@@ -227,13 +215,14 @@ jobs:
             cd "$verify_dir"
             sha256sum -c windows-x64-SHA256SUMS
           )
-          python3 ./scripts/windows-release.py verify-release-assets \
+          state=$(python3 ./scripts/windows-release.py verify-release-assets \
             --kind windows \
             --local-dir dist \
             --remote-dir "$verify_dir" \
-            --remote-names /tmp/windows-release-assets.txt \
+            --remote-names "$RUNNER_TEMP/windows-release-assets.txt" \
             --release-tag "$TAG_NAME" \
-            --release-commit "${{ steps.release.outputs.tag_commit }}"
+            --release-commit "$TAG_COMMIT")
+          test "$state" = "windows-assets-verified"
       - name: Append Windows promotion notes idempotently
         env:
           GH_TOKEN: ${{ github.token }}

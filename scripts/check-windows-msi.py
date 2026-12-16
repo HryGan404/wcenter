@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import argparse
 import re
 import subprocess
 import sys
@@ -20,6 +21,9 @@ def fail(message: str) -> None:
 
 
 def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--source-only", action="store_true", help="validate sources without WiX")
+    args = parser.parse_args()
     repo = Path(__file__).resolve().parent.parent
     wix_source = repo / "packaging/windows/wcenter.wxs.in"
     pin = repo / "packaging/windows/WIX_VERSION"
@@ -37,7 +41,7 @@ def main() -> None:
 
     source_text = wix_source.read_text(encoding="utf-8")
     helper_type = ""
-    if sys.platform == "win32":
+    if sys.platform == "win32" and not args.source_only:
         tools = repo / "target/windows-packaging"
         tools.mkdir(parents=True, exist_ok=True)
         # Use a real PE for the structural build, before Cargo builds the product.
@@ -46,7 +50,6 @@ def main() -> None:
             "@WCENTER_INSTALLER_HELPER@", str(stub)
         )
         source_text = source_text.replace("@WCENTER_VERSION@", "0.1.0")
-        source_text = source_text.replace("@WCENTER_PRODUCT_CODE@", "*")
         source_text = source_text.replace(
             "@WCENTER_EXE@",
             str(stub),
@@ -83,7 +86,6 @@ def main() -> None:
             "@WCENTER_INSTALLER_HELPER@", "wcenter-installer.exe"
         )
         source_text = source_text.replace("@WCENTER_VERSION@", "0.1.0")
-        source_text = source_text.replace("@WCENTER_PRODUCT_CODE@", "*")
     try:
         root = ET.fromstring(source_text)
     except ET.ParseError as error:
@@ -111,6 +113,8 @@ def main() -> None:
     ):
         if root.find(path, NS) is None:
             fail(f"missing {path}")
+    if root.find("wix:Product", NS).get("Id") != "*":
+        fail("WiX must generate a fresh ProductCode per build")
     if root.find("wix:Product/wix:MajorUpgrade", NS).get("AllowSameVersionUpgrades") != "yes":
         fail("same-version upgrades must be testable with distinct ProductCodes")
 
@@ -224,22 +228,14 @@ def main() -> None:
     workflow = (repo / ".github/workflows/windows-control.yml").read_text(encoding="utf-8")
     if "windows-msi-integration.ps1" not in workflow:
         fail("Windows CI must run the real MSI lifecycle test")
-    if workflow.count("shell: bash") < 7:
-        fail("Windows CI scripts that depend on bash must declare shell: bash explicitly")
     for action in ("actions/checkout@v4", "dtolnay/rust-toolchain@1.85.0"):
         if action not in workflow:
             fail(f"Windows CI is missing {action}")
     if workflow.count("runs-on: windows-latest") != 1:
         fail("Windows CI must run on the native windows-latest runner")
     for step in (
-        "Format",
-        "Clippy",
-        "Shared and Platform-conditional tests",
         "Build Windows executable and MSI",
         "Windows artifacts, GUI subsystem, and hashes",
-        "Windows source and dependency policy",
-        "Windows script tests",
-        "Release checks",
     ):
         marker = f"- name: {step}"
         start = workflow.find(marker)
@@ -309,6 +305,12 @@ def main() -> None:
     ):
         if expected not in promotion:
             fail(f"Windows promotion workflow is missing {expected}")
+    if "--check-cli" in promotion:
+        fail("Ubuntu promotion cannot run a Windows executable")
+    for job in (workflow, release_workflow.split("  build:", 1)[0]):
+        for check in ("python scripts/verify.py", "--check-cli", "windows-msi-integration.ps1"):
+            if check not in job:
+                fail(f"Native Windows job is missing {check}")
     if "gh run list" in promotion or "displayTitle" in promotion:
         fail("Windows promotion must use the stable Actions API fields")
     if "--clobber" in promotion:

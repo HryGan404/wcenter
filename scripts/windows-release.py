@@ -322,46 +322,41 @@ def normalized_sentences(markdown: str) -> list[str]:
     ]
 
 
-def has_explicit_windows_support(markdown: str, *, chinese: bool) -> bool:
+def support_statements(markdown: str, *, chinese: bool) -> tuple[int, bool]:
     affirmative = CHINESE_WINDOWS_SUPPORT if chinese else ENGLISH_WINDOWS_SUPPORT
     negation = CHINESE_NEGATION if chinese else ENGLISH_NEGATION
     sentences = normalized_sentences(markdown)
-    matches = [sentence for sentence in sentences if affirmative.fullmatch(sentence)]
-    ambiguous_negations = [
-        sentence
+    claims = sum(bool(affirmative.fullmatch(sentence)) for sentence in sentences)
+    # "does not center windows" describes application windows, not OS support.
+    denied = any(
+        re.search(r"(?i)(?<![a-z0-9])windows(?![a-z0-9])", sentence)
+        and (chinese or re.search(r"(?i)\b(?:un)?support(?:ed)?\b", sentence))
+        and negation.search(sentence)
         for sentence in sentences
-        if (
-            re.search(r"(?i)\bwindows\b", sentence) is not None
-            and negation.search(sentence) is not None
-        )
-    ]
-    return len(matches) == 1 and not ambiguous_negations
+    )
+    return claims, denied
 
 
 def validate_support_wording(root: Path, *, promoted: bool) -> None:
     english = (root / "README.md").read_text(encoding="utf-8")
     chinese = (root / "README.zh-CN.md").read_text(encoding="utf-8")
-    english_supported = has_explicit_windows_support(english, chinese=False)
-    chinese_supported = has_explicit_windows_support(chinese, chinese=True)
+    en_claims, en_denied = support_statements(english, chinese=False)
+    zh_claims, zh_denied = support_statements(chinese, chinese=True)
     if promoted:
-        if not english_supported or not chinese_supported:
+        if (en_claims, zh_claims) != (1, 1) or en_denied or zh_denied:
             raise ReleaseGateError(
                 "physical promotion requires both READMEs to claim Windows 11 x64 support"
             )
         return
-    has_english_disclaimer = (
-        re.search(r"(?i)\bWindows\b[^.\n]{0,100}\bnot supported\b", english)
-        is not None
-    )
-    if (english_supported and not has_english_disclaimer) or chinese_supported:
+    if en_claims or zh_claims:
         raise ReleaseGateError(
             "README support wording claims Windows support before physical acceptance"
         )
-    if not has_english_disclaimer:
+    if not en_denied:
         raise ReleaseGateError(
             "English README must retain Windows as unsupported before physical acceptance"
         )
-    if "Windows" not in chinese or "不在支持范围内" not in chinese:
+    if not zh_denied:
         raise ReleaseGateError(
             "Chinese README must retain Windows as unsupported before physical acceptance"
         )

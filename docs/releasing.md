@@ -87,6 +87,15 @@ wcenter --version
 The hosted `ubuntu-22.04` runner is deprecated by GitHub. It is currently usable
 but must be replaced before GitHub's 2027-04-17 retirement date.
 
+## Windows packaging checks
+
+Run [host verification](verification.md) before packaging. Native Windows CI
+builds the candidate in `dist/` and runs the CLI checks on that executable.
+WiX generates a new ProductCode for every build. The lifecycle test installs
+a separate fixture from `target/windows-msi-integration/first/`, upgrades to the
+candidate, and uninstalls it. It requires a clean, disposable Windows profile.
+The fixture build must leave the candidate hash unchanged.
+
 ## Windows promotion
 
 The same tag workflow also creates an internal Windows build from
@@ -106,6 +115,9 @@ selects the latest successful tag-triggered Release run for the dereferenced tag
 commit, downloads its internal Windows artifact, checks the completed record,
 the checksum manifest, and internal build manifest, and only then uploads the
 exe, MSI, checksum manifest, and build manifest to the existing GitHub Release.
+
+The Ubuntu promotion job validates PE and MSI structure and artifact hashes
+offline. Only the native Windows build job executes the candidate.
 
 This second phase is authorized through the protected `release` environment.
 The workflow verifies the tag run's Windows job conclusion and unexpired

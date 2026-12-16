@@ -27,20 +27,12 @@ jobs:
       - name: Install pinned WiX 3.14.1
         shell: pwsh
         run: ./scripts/install-wix.ps1
-      - name: Format
-        shell: bash
-        run: cargo fmt --all -- --check
-      - name: Clippy
-        shell: bash
-        run: cargo clippy --all-targets --locked -- -D warnings
-      - name: Shared and Platform-conditional tests
-        shell: bash
-        run: cargo test --all-targets --locked
-      - name: Windows process and control tests
-        shell: bash
-        run: |
-          cargo test --test windows_cli --locked -- --test-threads=1
-          cargo test --test windows_installer --locked -- --test-threads=1
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install PyYAML==6.0.2
+      - name: Verify on Windows
+        run: python scripts/verify.py
       - name: Build Windows executable and MSI
         shell: bash
         run: ./scripts/package-windows.sh
@@ -59,20 +51,6 @@ jobs:
       - name: Windows MSI lifecycle
         shell: pwsh
         run: ./scripts/windows-msi-integration.ps1
-      - name: Windows source and dependency policy
-        shell: bash
-        run: python3 ./scripts/check-windows-policy.py --target x86_64-pc-windows-msvc
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-      - name: Install acceptance record test dependency
-        run: python -m pip install PyYAML==6.0.2
-      - name: Windows script tests
-        shell: bash
-        run: PYTHONDONTWRITEBYTECODE=1 python -m unittest discover -s scripts/tests -p 'test_*.py' -v
-      - name: Release checks
-        shell: bash
-        run: PYTHONDONTWRITEBYTECODE=1 python3 ./scripts/check-windows-msi.py
       - uses: actions/upload-artifact@v4
         with:
           name: windows-build-internal

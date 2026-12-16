@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import importlib.util
+import re
 import sys
 import tempfile
 import unittest
@@ -51,6 +52,34 @@ class WindowsReleaseGateTest(unittest.TestCase):
             (root / "README.zh-CN.md").write_text("Wayland 暂不支持。\n", encoding="utf-8")
             with self.assertRaisesRegex(module.ReleaseGateError, "Chinese README"):
                 module.validate_support_wording(root, promoted=False)
+
+    def test_real_readmes_distinguish_windows_support_from_window_behavior(self) -> None:
+        module = load_module()
+        english = (ROOT / "README.md").read_text(encoding="utf-8")
+        chinese = (ROOT / "README.zh-CN.md").read_text(encoding="utf-8")
+        # Replace the compatibility paragraph so this regression continues
+        # to exercise the rest of both real READMEs after future promotion.
+        english = re.sub(r"(?ms)^## Support\n.*?(?=^## )", "", english)
+        chinese = re.sub(r"(?ms)^## 支持范围\n.*?(?=^## )", "", chinese)
+        disclaimer = "\nWindows is not supported.\n"
+        zh_disclaimer = "\nWindows 不在支持范围内。\n"
+        claim = "\nWindows 11 x64 is supported.\n"
+        zh_claim = "\n已支持 Windows 11 x64。\n"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            en = root / "README.md"
+            zh = root / "README.zh-CN.md"
+            for en_text, zh_text in [
+                (english + disclaimer + claim, chinese + zh_disclaimer),
+                (english + disclaimer, chinese + zh_disclaimer + zh_claim),
+            ]:
+                en.write_text(en_text, encoding="utf-8")
+                zh.write_text(zh_text, encoding="utf-8")
+                with self.assertRaisesRegex(module.ReleaseGateError, "before physical"):
+                    module.validate_support_wording(root, promoted=False)
+            en.write_text(english + claim, encoding="utf-8")
+            zh.write_text(chinese + zh_claim, encoding="utf-8")
+            module.validate_support_wording(root, promoted=True)
 
     def test_physical_promotion_requires_both_readme_support_claims(self) -> None:
         module = load_module()

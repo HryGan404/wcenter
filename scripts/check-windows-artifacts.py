@@ -516,6 +516,8 @@ def main() -> None:
     parser.add_argument("--evidence-root", type=Path)
     parser.add_argument("--check-cli", action="store_true")
     arguments = parser.parse_args()
+    if arguments.check_cli and sys.platform != "win32":
+        parser.error("--check-cli requires native Windows; omit it for offline artifact checks")
     if arguments.physical_acceptance_record is not None:
         raise ArtifactError(
             "Supported labeling requires --acceptance-record with release tag/commit"

@@ -6,29 +6,14 @@ $dist = Join-Path $repo "dist"
 $logs = Join-Path $repo "target/windows-msi-integration"
 $runKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
 $valueName = "wcenter"
-$productCodes = @(
-    "{11111111-1111-4111-8111-111111111111}",
-    "{22222222-2222-4222-8222-222222222222}"
-)
-
-New-Item -ItemType Directory -Force $dist | Out-Null
 New-Item -ItemType Directory -Force $logs | Out-Null
 
-function Build-Msi([string]$productCode, [string]$name) {
-    $env:WCENTER_PRODUCT_CODE = $productCode
-    bash ./scripts/package-windows.sh | Out-Host
-    if ($LASTEXITCODE -ne 0) {
-        throw "package script failed with exit code $LASTEXITCODE"
+function Find-Msi([string]$directory) {
+    $packages = @(Get-ChildItem $directory -Filter "wcenter-*-windows-x64.msi")
+    if ($packages.Count -ne 1) {
+        throw "Expected one MSI in $directory, found $($packages.Count)"
     }
-    $msi = Get-ChildItem $dist -Filter "wcenter-*-windows-x64.msi" |
-        Sort-Object LastWriteTime |
-        Select-Object -Last 1
-    if ($null -eq $msi) {
-        throw "package script did not produce an MSI"
-    }
-    $destination = Join-Path $dist "$name.msi"
-    Copy-Item -Force $msi.FullName $destination
-    return $destination
+    return $packages[0].FullName
 }
 
 function Run-Msix([string]$msi, [string[]]$arguments, [string]$phase) {
@@ -80,8 +65,18 @@ if ((Test-Path (Installed-Exe)) -or (Get-Process wcenter -ErrorAction SilentlyCo
 
 try {
     $resident = $null
-    $first = Build-Msi $productCodes[0] "ticket19-first"
-    $second = Build-Msi $productCodes[1] "ticket19-second"
+    # Upgrade to the exact candidate that CI will upload. Only the earlier
+    # installation is a fixture, with its own WiX-generated ProductCode.
+    $second = Find-Msi $dist
+    $candidateHash = (Get-FileHash $second -Algorithm SHA256).Hash
+    bash ./scripts/package-windows.sh --upgrade-fixture | Out-Host
+    if ($LASTEXITCODE -ne 0) {
+        throw "fixture packaging failed with exit code $LASTEXITCODE"
+    }
+    $first = Find-Msi (Join-Path $logs "first")
+    if ((Get-FileHash $second -Algorithm SHA256).Hash -ne $candidateHash) {
+        throw "fixture build changed the Windows release candidate"
+    }
     $installed = Installed-Exe
     function Test-InstalledResident {
         $status = Start-Process $installed -ArgumentList @("status") -Wait -PassThru

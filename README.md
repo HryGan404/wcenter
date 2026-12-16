@@ -298,8 +298,9 @@ during runtime is logged, and the process continues.
 
 ## Development
 
-The development environment uses Ubuntu 22.04 x86_64, Rust 1.85.0, `rustfmt`,
-`clippy`, and the committed `Cargo.lock`. Install the system dependencies:
+Use the same [verification entry point](docs/verification.md) on Ubuntu and
+Windows. Install Rust 1.85.0 with rustfmt and Clippy, plus Python 3.10 or newer.
+Ubuntu also needs these dependencies.
 
 ```bash
 sudo apt update
@@ -307,16 +308,20 @@ sudo apt install build-essential pkg-config libx11-dev libgtk-3-dev \
   libayatana-appindicator3-dev desktop-file-utils dbus-x11 xvfb x11-utils xdotool
 ```
 
-Common checks:
+Run the following in an activated Python virtual environment. On Windows, use
+native PowerShell and the MSVC toolchain. The checks leave installed packages
+and existing wcenter instances alone.
 
-```bash
-cargo +1.85.0 fmt --check
-cargo +1.85.0 clippy --all-targets --locked -- -D warnings
-cargo +1.85.0 test --locked
-cargo +1.85.0 build --release --locked
+```text
+python -m pip install PyYAML==6.0.2
+python scripts/verify.py
 ```
 
-Build and check the deb:
+Ubuntu developers can add `--cross-windows` for an MSVC compile check.
+Native Windows CI and [physical desktop acceptance](docs/windows-11-physical-acceptance.md)
+cover the remaining platform behavior.
+
+Build and check the deb on Ubuntu:
 
 ```bash
 ./scripts/package-deb.sh

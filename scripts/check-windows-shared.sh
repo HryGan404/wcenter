@@ -3,14 +3,6 @@ set -eu
 
 repo_root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 
-if rustup target list --installed | rg --quiet '^x86_64-pc-windows-gnu$'; then
-    cargo check \
-        --manifest-path "$repo_root/Cargo.toml" \
-        --target x86_64-pc-windows-gnu \
-        --all-targets \
-        --locked
-fi
-
 probe_dir=$(mktemp -d "${TMPDIR:-/tmp}/wcenter-windows-shared.XXXXXX")
 trap 'rm -rf "$probe_dir"' EXIT HUP INT TERM
 
@@ -71,7 +63,7 @@ for shared_source in \
     platform.rs \
     system.rs
 do
-    if rg --quiet 'std::os::unix|std::os::fd|libc::|\bdbus\b|\bgtk\b|appindicator|x11rb' \
+    if grep -Eq 'std::os::unix|std::os::fd|libc::|\bdbus\b|\bgtk\b|appindicator|x11rb' \
         "$repo_root/src/$shared_source"
     then
         echo "Unix-only reference found in shared module: src/$shared_source" >&2
