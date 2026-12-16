@@ -28,7 +28,8 @@ class VerificationTest(unittest.TestCase):
     def test_ubuntu_only_cross_compiles_foreign_targets(self):
         commands = runpy.run_path(str(ROOT / "scripts/verify.py"))["commands"]
         native = list(commands("linux", False))
-        self.assertTrue(any(cmd[0] == "xvfb-run" for cmd in native))
+        xvfb = next(cmd for cmd in native if cmd[0] == "xvfb-run")
+        self.assertIn("-noreset", xvfb[xvfb.index("-s") + 1].split())
         extra = [cmd for cmd in commands("linux", True) if cmd not in native]
         self.assertTrue(extra)
         for cmd in extra:

@@ -38,7 +38,9 @@ def commands(host: str, cross_windows: bool):
     else:
         # The ignored X11 checks modify root properties and must share only a
         # disposable display. Mutter tests require a separate desktop session.
-        yield ["xvfb-run", "-a", "sh", "-c",
+        # Each test closes its X connection. A server reset between tests
+        # can drop the next connection while Xvfb reinitializes.
+        yield ["xvfb-run", "-a", "-s", "-screen 0 1280x1024x24 -noreset", "sh", "-c",
                'export WCENTER_TEST_DISPLAY="$DISPLAY"; exec cargo test --locked '
                '--lib -- --ignored isolated_x11_ real_second_grab_ --test-threads=1']
 
