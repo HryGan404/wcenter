@@ -5,12 +5,10 @@ use std::process::ExitCode;
 #[cfg(target_os = "linux")]
 use wcenter::application::AutostartRequest;
 use wcenter::cli::{self, Command, ParseError};
-#[cfg(target_os = "windows")]
-use wcenter::platform;
 #[cfg(target_os = "linux")]
-use wcenter::platforms::linux::control;
+use wcenter::platforms::native::control;
 #[cfg(target_os = "linux")]
-use wcenter::platforms::linux::daemon::{self, Startup};
+use wcenter::platforms::native::daemon::{self, Startup};
 
 fn main() -> ExitCode {
     #[cfg(target_os = "windows")]
@@ -86,7 +84,7 @@ enum ExitCodeValue {
 
 #[cfg(target_os = "linux")]
 fn report_diagnostic(message: &str) {
-    wcenter::platforms::linux::logging::diagnostic(message);
+    wcenter::platforms::native::logging::diagnostic(message);
 }
 
 #[cfg(target_os = "windows")]
@@ -108,7 +106,6 @@ fn run() -> Result<(), ExitCodeValue> {
 
 #[cfg(target_os = "windows")]
 fn run() -> Result<(), ExitCodeValue> {
-    debug_assert_eq!(platform::native_platform(), platform::Platform::Windows);
     run_windows(parse_command()?)
 }
 
@@ -149,7 +146,7 @@ fn run_linux(command: Command) -> Result<(), ExitCodeValue> {
 
 #[cfg(target_os = "windows")]
 fn run_windows(command: Command) -> Result<(), ExitCodeValue> {
-    match wcenter::platforms::windows::cli::execute(command) {
+    match wcenter::platforms::native::cli::execute(command) {
         Ok(Some(output)) => {
             print!("{output}");
             Ok(())

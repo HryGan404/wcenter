@@ -103,6 +103,7 @@
 
     <UI>
       <UIRef Id="WixUI_Minimal" />
+      <Error Id="1722">Setup stopped during [2]. If wcenter is running, choose Quit from its tray menu or run "wcenter quit". Wait for wcenter to exit, then retry setup. If the problem continues, check the installer log.</Error>
     </UI>
   </Product>
 </Wix>

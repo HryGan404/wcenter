@@ -256,7 +256,13 @@ src/
 ├── cli.rs               # command-line parsing and output
 ├── application.rs       # run state, centering rules, and request interface
 ├── system.rs            # WindowSystem trait and window-system data
-├── platform.rs          # Platform runtime composition
+├── lib.rs               # shared library entry point
+├── bin/
+│   └── wcenter-installer.rs  # Windows MSI helper
+├── effects.rs           # shared effect interfaces
+├── effects/
+│   ├── autostart.rs     # managed startup configuration
+│   └── diagnostics.rs   # runtime diagnostics
 ├── platforms.rs         # Platform module selection
 └── platforms/
     ├── windows.rs       # Windows entry point

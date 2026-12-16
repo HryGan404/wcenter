@@ -1,36 +1,28 @@
-use wcenter::platform::{
-    AutostartRuntime, ControlRuntime, DiagnosticsRuntime, Platform, PlatformComposition,
-    ProcessRuntime, TrayRuntime, WindowSystemRuntime, choose_platform,
-};
+use wcenter::platforms::native;
 
+#[cfg(target_os = "windows")]
 #[test]
-fn linux_composition_selects_the_x11_and_session_dbus_runtime() {
+fn native_entry_dispatches_to_the_windows_cli() {
+    use wcenter::cli::Command;
+    use wcenter::platforms::windows::cli::WindowsCliError;
+
+    let output: Result<_, WindowsCliError> = native::cli::execute(Command::Version);
     assert_eq!(
-        choose_platform(Platform::Linux),
-        PlatformComposition {
-            platform: Platform::Linux,
-            window_system: WindowSystemRuntime::X11,
-            process: ProcessRuntime::Unix,
-            control: ControlRuntime::SessionDbus,
-            tray: TrayRuntime::StatusNotifier,
-            diagnostics: DiagnosticsRuntime::UnixFile,
-            autostart: AutostartRuntime::Xdg,
-        }
+        output.unwrap(),
+        Some(format!("wcenter {}\n", env!("CARGO_PKG_VERSION")))
     );
 }
 
+#[cfg(target_os = "linux")]
 #[test]
-fn windows_composition_selects_native_adapters() {
+fn native_entry_uses_the_linux_daemon_and_session_bus() {
+    use wcenter::application::AutostartRequest;
+    use wcenter::platforms::linux::daemon;
+
+    let _: fn() -> Result<daemon::Startup, daemon::StartupFailure> = native::daemon::start;
+    let _: fn(daemon::Resident) -> Result<(), daemon::RuntimeFailure> = native::daemon::run;
     assert_eq!(
-        choose_platform(Platform::Windows),
-        PlatformComposition {
-            platform: Platform::Windows,
-            window_system: WindowSystemRuntime::Win32,
-            process: ProcessRuntime::NamedMutex,
-            control: ControlRuntime::NamedPipes,
-            tray: TrayRuntime::NativeNotificationArea,
-            diagnostics: DiagnosticsRuntime::WindowsFile,
-            autostart: AutostartRuntime::WindowsRegistry,
-        }
+        native::control::autostart_member(AutostartRequest::Status),
+        "AutostartStatus"
     );
 }

@@ -223,7 +223,13 @@ src/
 ├── cli.rs               # 命令行解析与输出格式
 ├── application.rs       # 运行状态、居中规则和统一请求接口
 ├── system.rs            # WindowSystem trait 和窗口系统数据
-├── platform.rs          # Platform 运行时组合
+├── lib.rs               # 共享库入口
+├── bin/
+│   └── wcenter-installer.rs  # Windows MSI 安装辅助程序
+├── effects.rs           # 共享副作用接口
+├── effects/
+│   ├── autostart.rs     # 托管的自启动配置
+│   └── diagnostics.rs   # 运行时诊断
 ├── platforms.rs         # Platform 模块选择
 └── platforms/
     ├── windows.rs       # Windows 入口

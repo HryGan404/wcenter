@@ -35,8 +35,6 @@ pub mod effects {
     #[path = "diagnostics.rs"]
     pub mod diagnostics;
 }
-#[path = "platform.rs"]
-pub mod platform;
 #[path = "system.rs"]
 pub mod system;
 EOF
@@ -45,7 +43,6 @@ ln -s "$repo_root/src/application.rs" "$probe_dir/src/application.rs"
 ln -s "$repo_root/src/cli.rs" "$probe_dir/src/cli.rs"
 ln -s "$repo_root/src/effects" "$probe_dir/src/effects"
 ln -s "$repo_root/src/effects.rs" "$probe_dir/src/effects.rs"
-ln -s "$repo_root/src/platform.rs" "$probe_dir/src/platform.rs"
 ln -s "$repo_root/src/system.rs" "$probe_dir/src/system.rs"
 
 cargo check \
@@ -60,7 +57,7 @@ for shared_source in \
     effects.rs \
     effects/autostart.rs \
     effects/diagnostics.rs \
-    platform.rs \
+    platforms.rs \
     system.rs
 do
     if grep -Eq 'std::os::unix|std::os::fd|libc::|\bdbus\b|\bgtk\b|appindicator|x11rb' \

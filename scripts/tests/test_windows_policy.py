@@ -64,7 +64,7 @@ class WindowsPolicyTest(unittest.TestCase):
                 "src/effects.rs",
                 "src/effects/autostart.rs",
                 "src/effects/diagnostics.rs",
-                "src/platform.rs",
+                "src/platforms.rs",
                 "src/system.rs",
             ):
                 path = root / relative

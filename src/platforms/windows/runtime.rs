@@ -1,6 +1,6 @@
 //! Windows resident composition for the first usable Trigger path.
 
-use crate::application::{ApplicationService, Request, Response, RunState, ServiceError};
+use crate::application::{ApplicationService, Request, Response, ServiceError};
 #[cfg(target_os = "windows")]
 use crate::effects::diagnostics::Diagnostics;
 use std::sync::mpsc;
@@ -28,7 +28,7 @@ pub enum RuntimeError {
 
 #[derive(Debug)]
 pub enum RuntimeEvent {
-    Hotkey,
+    Trigger,
     Control(Request),
     TrayTaskbarCreated,
     ControlBytes {
@@ -41,7 +41,7 @@ pub enum RuntimeEvent {
 /// Runs runtime events on the thread that owns the ApplicationService.
 ///
 /// The caller returns `false` to end the message loop. Runtime control events
-/// never maintain a second Active/Paused state or touch hotkey registration.
+/// never maintain a second Active/Paused state or touch Trigger registration.
 pub struct MessageLoop<W> {
     service: ApplicationService<W>,
     accepted_quit: bool,
@@ -126,16 +126,14 @@ where
 
     pub fn dispatch(&mut self, event: RuntimeEvent) -> bool {
         match event {
-            RuntimeEvent::Hotkey => {
+            RuntimeEvent::Trigger => {
                 if self.accepted_quit {
                     return true;
                 }
                 if self.service.shutdown().requested() {
                     return true;
                 }
-                if self.service.state() == RunState::Active {
-                    dispatch_trigger(&self.service);
-                }
+                dispatch_trigger(&self.service);
                 true
             }
             RuntimeEvent::Control(request) => {
@@ -482,19 +480,16 @@ pub fn run() -> Result<(), RuntimeError> {
         }
     };
     service.started();
-    let initial_tray_status = service.request(Request::Status);
-    let initial_tray_state = match initial_tray_status {
-        Ok(Response::Status { state, autostart }) => Some(
-            crate::platforms::windows::tray::MenuModel::new(state, autostart),
-        ),
-        Ok(_) => None,
-        Err(error) => {
-            diagnostics.tray_error(&format!(
-                "failed to read the initial tray state; continuing without tray: {error}"
-            ));
-            None
-        }
-    };
+    let initial_tray_state =
+        match crate::platforms::windows::tray::MenuModel::from_service(&service) {
+            Ok(model) => Some(model),
+            Err(error) => {
+                diagnostics.tray_error(&format!(
+                    "failed to read the initial tray state; continuing without tray: {error}"
+                ));
+                None
+            }
+        };
     let mut tray = if control_only {
         None
     } else {
@@ -604,7 +599,7 @@ mod tests {
 
     impl Autostart for FailingAutostart {
         fn status(&self) -> Result<bool, AutostartError> {
-            Ok(false)
+            Err(AutostartError::UnmanagedValue("test".into()))
         }
 
         fn enable(&self) -> Result<(), AutostartError> {
@@ -612,7 +607,7 @@ mod tests {
         }
 
         fn disable(&self) -> Result<(), AutostartError> {
-            Ok(())
+            Err(AutostartError::UnmanagedValue("test".into()))
         }
     }
 
@@ -672,7 +667,12 @@ mod tests {
         fn trigger_registered(&self) {}
         fn trigger_registration_failed(&self, _error: &str) {}
         fn trigger_succeeded(&self, _outcome: crate::application::TriggerOutcome) {}
-        fn trigger_skipped(&self, _window: Option<usize>, _reason: &str) {}
+        fn trigger_skipped(&self, _window: Option<usize>, reason: &str) {
+            self.messages
+                .lock()
+                .unwrap()
+                .push(format!("skip: {reason}"));
+        }
         fn window_system_error(&self, error: &str) {
             self.messages
                 .lock()
@@ -691,7 +691,12 @@ mod tests {
                 .expect("diagnostic mutex")
                 .push(format!("tray error: {error}"));
         }
-        fn autostart_error(&self, _error: &str) {}
+        fn autostart_error(&self, error: &str) {
+            self.messages
+                .lock()
+                .unwrap()
+                .push(format!("autostart: {error}"));
+        }
     }
 
     struct FailingNative;
@@ -790,14 +795,16 @@ mod tests {
     }
 
     #[test]
-    fn pause_and_resume_control_the_same_service_without_releasing_the_hotkey() {
+    fn pause_and_resume_control_the_same_service_without_releasing_the_trigger() {
         let foreground_calls = Arc::new(AtomicUsize::new(0));
         let native = CountingNative::new(Arc::clone(&foreground_calls));
-        let service = crate::application::ApplicationService::new(
+        let diagnostics = CapturedDiagnostics::default();
+        let service = crate::application::ApplicationService::with_diagnostics(
             WindowsWindowSystem::new(native),
             DisabledAutostart,
+            diagnostics.clone(),
         );
-        let registration = crate::platforms::windows::hotkey::HotkeyRegistration::synthetic(true);
+        let registration = crate::platforms::windows::hotkey::TriggerRegistration::synthetic(true);
         let mut message_loop = MessageLoop::new(service);
 
         assert_eq!(message_loop.service().state(), RunState::Active);
@@ -806,15 +813,21 @@ mod tests {
         assert_eq!(message_loop.service().state(), RunState::Paused);
         assert!(registration.is_registered());
 
-        assert!(message_loop.dispatch(RuntimeEvent::Hotkey));
+        assert!(message_loop.dispatch(RuntimeEvent::Trigger));
         assert_eq!(foreground_calls.load(Ordering::SeqCst), 0);
+        assert!(
+            diagnostics
+                .messages()
+                .iter()
+                .any(|line| line.starts_with("skip: ") && line.contains("paused"))
+        );
         assert!(registration.is_registered());
 
         assert!(message_loop.dispatch(RuntimeEvent::Control(Request::Resume)));
         assert_eq!(message_loop.service().state(), RunState::Active);
         assert!(registration.is_registered());
 
-        assert!(message_loop.dispatch(RuntimeEvent::Hotkey));
+        assert!(message_loop.dispatch(RuntimeEvent::Trigger));
         assert_eq!(foreground_calls.load(Ordering::SeqCst), 1);
         assert!(registration.is_registered());
     }
@@ -829,17 +842,17 @@ mod tests {
             DisabledAutostart,
         );
         let mut message_loop = MessageLoop::new(service);
-        let registration = crate::platforms::windows::hotkey::HotkeyRegistration::synthetic(true);
+        let registration = crate::platforms::windows::hotkey::TriggerRegistration::synthetic(true);
 
         assert!(message_loop.dispatch(RuntimeEvent::Control(Request::Pause)));
         assert!(registration.is_registered());
 
-        assert!(message_loop.dispatch(RuntimeEvent::Hotkey));
+        assert!(message_loop.dispatch(RuntimeEvent::Trigger));
         assert!(placed_positions.lock().expect("placement mutex").is_empty());
         assert!(registration.is_registered());
 
         assert!(message_loop.dispatch(RuntimeEvent::Control(Request::Resume)));
-        assert!(message_loop.dispatch(RuntimeEvent::Hotkey));
+        assert!(message_loop.dispatch(RuntimeEvent::Trigger));
         let positions = placed_positions.lock().expect("placement mutex");
         assert_eq!(positions.len(), 1);
         assert_eq!((positions[0].x, positions[0].y), (442, 319));
@@ -966,6 +979,48 @@ mod tests {
     }
 
     #[test]
+    fn unmanaged_autostart_keeps_status_and_tray_available_but_rejects_writes() {
+        use std::sync::mpsc;
+
+        let diagnostics = CapturedDiagnostics::default();
+        let service = crate::application::ApplicationService::with_diagnostics(
+            WindowsWindowSystem::new(CountingNative::new(Arc::default())),
+            FailingAutostart,
+            diagnostics.clone(),
+        );
+        let initial = crate::platforms::windows::tray::MenuModel::from_service(&service).unwrap();
+        assert!(!initial.items[1].checked);
+        assert!(
+            diagnostics
+                .messages()
+                .iter()
+                .any(|line| line.contains("not managed"))
+        );
+        let mut message_loop = MessageLoop::new(service).with_tray_state(initial);
+        for (command, expected) in [
+            (
+                "status",
+                "OK\nrunning (active)\ntrigger: Ctrl+Alt+C\nautostart: off\n",
+            ),
+            ("autostart status", "OK\nautostart: off\n"),
+            ("autostart on", "ERR\n"),
+            ("autostart off", "ERR\n"),
+        ] {
+            let (reply, response) = mpsc::sync_channel(1);
+            assert!(message_loop.dispatch(RuntimeEvent::ControlBytes {
+                bytes: format!("{command}\n").into_bytes(),
+                reply,
+            }));
+            assert_eq!(
+                response.recv().unwrap().response,
+                expected.as_bytes(),
+                "{command}"
+            );
+        }
+        assert!(!message_loop.tray_state().expect("tray state").items[1].checked);
+    }
+
+    #[test]
     fn failed_tray_refresh_is_logged_and_later_cli_refresh_recovers() {
         use std::sync::mpsc;
 
@@ -1070,7 +1125,7 @@ mod tests {
         assert!(message_loop.dispatch(RuntimeEvent::Control(Request::Resume)));
         assert_eq!(message_loop.service().state(), RunState::Active);
         assert_eq!(message_loop.tray_state().unwrap().state, RunState::Active);
-        assert!(message_loop.dispatch(RuntimeEvent::Hotkey));
+        assert!(message_loop.dispatch(RuntimeEvent::Trigger));
         assert!(message_loop.dispatch(RuntimeEvent::Control(Request::Quit)));
         assert_eq!(autostart.reads.load(Ordering::SeqCst), 0);
     }
@@ -1116,7 +1171,7 @@ mod tests {
 
         assert!(
             RuntimeDriver::dispatch(&mut message_loop, RuntimeEvent::Control(Request::Quit)),
-            "tray uses the same direct control event as the hotkey/control message path"
+            "tray uses the same direct control event as the Trigger/control message path"
         );
         assert_eq!(handle.posted_completions(), 1);
         assert!(message_loop.accepted_quit());
@@ -1238,7 +1293,7 @@ mod tests {
             menus: Rc::clone(&menus),
         };
 
-        let registration = crate::platforms::windows::hotkey::HotkeyRegistration::synthetic(true);
+        let registration = crate::platforms::windows::hotkey::TriggerRegistration::synthetic(true);
         assert!(
             super::dispatch_taskbar_created_with(&mut tray, &mut message_loop),
             "TaskbarCreated icon failure must not request core-loop exit"
@@ -1250,7 +1305,7 @@ mod tests {
         assert!(menus.borrow().is_empty());
         assert!(message_loop.dispatch(RuntimeEvent::Control(Request::Pause)));
         assert!(message_loop.dispatch(RuntimeEvent::Control(Request::Resume)));
-        assert!(message_loop.dispatch(RuntimeEvent::Hotkey));
+        assert!(message_loop.dispatch(RuntimeEvent::Trigger));
     }
 
     #[test]
@@ -1263,10 +1318,10 @@ mod tests {
         );
         let mut message_loop = MessageLoop::new(service);
 
-        assert!(message_loop.dispatch(RuntimeEvent::Hotkey));
+        assert!(message_loop.dispatch(RuntimeEvent::Trigger));
         assert_eq!(message_loop.service().state(), RunState::Active);
         assert_eq!(diagnostics.messages().len(), 1);
-        assert!(message_loop.dispatch(RuntimeEvent::Hotkey));
+        assert!(message_loop.dispatch(RuntimeEvent::Trigger));
         assert_eq!(message_loop.service().state(), RunState::Active);
         assert_eq!(diagnostics.messages().len(), 2);
     }
@@ -1398,7 +1453,7 @@ mod tests {
         let accepted = response.recv().expect("accepted quit response");
         assert!(accepted.quit_accepted);
 
-        assert!(message_loop.dispatch(RuntimeEvent::Hotkey));
+        assert!(message_loop.dispatch(RuntimeEvent::Trigger));
         assert!(message_loop.accepted_quit());
         assert!(message_loop.service().shutdown().requested());
     }

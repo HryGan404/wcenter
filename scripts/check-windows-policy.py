@@ -78,7 +78,7 @@ def windows_source_files(repo: Path) -> list[Path]:
         "src/effects.rs",
         "src/effects/autostart.rs",
         "src/effects/diagnostics.rs",
-        "src/platform.rs",
+        "src/platforms.rs",
         "src/system.rs",
     ):
         files.append(repo / relative)

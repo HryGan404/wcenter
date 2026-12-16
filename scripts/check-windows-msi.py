@@ -166,6 +166,10 @@ def main() -> None:
         if token not in condition:
             fail(f"uninstall cleanup condition must include {token}")
 
+    failure_message = root.findtext("wix:Product/wix:UI/wix:Error[@Id='1722']", "", NS)
+    if not all(token in failure_message for token in ("[2]", "wcenter quit", "retry")):
+        fail("MSI helper failure must identify the action and explain how to quit and retry")
+
     stop_action = root.find(
         "wix:Product/wix:CustomAction[@Id='StopResidentBeforeInstall']", NS
     )

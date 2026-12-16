@@ -270,9 +270,13 @@ where
                 .autostart
                 .disable()
                 .map_err(|error| self.autostart_failure(error))?,
-            AutostartRequest::Status => {}
+            AutostartRequest::Status => return self.autostart_status().map(Response::Autostart),
         }
-        Ok(Response::Autostart(self.autostart_status()?))
+        // A conflict during post-write verification must still fail the command.
+        self.autostart
+            .status()
+            .map(Response::Autostart)
+            .map_err(|error| self.autostart_failure(error))
     }
 
     /// Handles exactly one Trigger event. The current-window snapshot is taken
@@ -351,9 +355,15 @@ where
     }
 
     fn autostart_status(&self) -> Result<bool, ServiceError> {
-        self.autostart
-            .status()
-            .map_err(|error| self.autostart_failure(error))
+        match self.autostart.status() {
+            // An unrelated entry cannot enable managed Autostart. Keep the
+            // conflict visible in diagnostics and reject writes as before.
+            Err(error @ AutostartError::UnmanagedValue(_)) => {
+                self.diagnostics.autostart_error(&error.to_string());
+                Ok(false)
+            }
+            result => result.map_err(|error| self.autostart_failure(error)),
+        }
     }
 
     fn autostart_failure(&self, error: AutostartError) -> ServiceError {

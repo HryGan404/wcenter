@@ -561,18 +561,22 @@ fn is_dwm_cloaked(hwnd: windows_sys::Win32::Foundation::HWND) -> bool {
 fn is_shell_window(hwnd: windows_sys::Win32::Foundation::HWND, class: &str) -> bool {
     use windows_sys::Win32::UI::WindowsAndMessaging::GetShellWindow;
 
-    hwnd == unsafe { GetShellWindow() }
-        || [
-            "Progman",
-            "WorkerW",
-            "Shell_TrayWnd",
-            "Shell_SecondaryTrayWnd",
-            "NotifyIconOverflowWindow",
-            "Windows.UI.Core.CoreWindow",
-            "Windows.UI.Composition.DesktopWindowContentBridge",
-        ]
-        .iter()
-        .any(|candidate| class.eq_ignore_ascii_case(candidate))
+    hwnd == unsafe { GetShellWindow() } || is_shell_class(class)
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn is_shell_class(class: &str) -> bool {
+    [
+        "Progman",
+        "WorkerW",
+        "Shell_TrayWnd",
+        "Shell_SecondaryTrayWnd",
+        "NotifyIconOverflowWindow",
+        "Windows.UI.Core.CoreWindow",
+        "Windows.UI.Composition.DesktopWindowContentBridge",
+    ]
+    .iter()
+    .any(|candidate| class.eq_ignore_ascii_case(candidate))
 }
 
 #[cfg(target_os = "windows")]
@@ -582,7 +586,7 @@ fn query_window_rect(hwnd: windows_sys::Win32::Foundation::HWND) -> Result<Rect,
 
     let mut bounds = RECT::default();
     // SAFETY: bounds points to a RECT and the HWND comes from the current
-    // foreground snapshot or the observed window registry.
+    // foreground snapshot.
     let result = unsafe { GetWindowRect(hwnd, &mut bounds) };
     if result == 0 {
         return Err(win32_error("query the Win32 window rectangle"));
@@ -1147,6 +1151,59 @@ mod tests {
                 .is_err()
         );
         assert!(system.native.placements.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn application_frames_and_explorer_are_distinct_from_shell_surfaces() {
+        for class in [
+            "CabinetWClass",
+            "ApplicationFrameWindow",
+            "WinUIDesktopWin32WindowClass",
+        ] {
+            let facts = NativeWindowFacts {
+                shell_surface: is_shell_class(class),
+                ..normal_facts()
+            };
+            assert_eq!(
+                classify_application(&facts),
+                Eligibility::Eligible,
+                "{class}"
+            );
+        }
+        assert!(is_shell_class("Shell_TrayWnd"));
+        assert!(is_shell_class("Windows.UI.Core.CoreWindow"));
+    }
+
+    #[test]
+    fn frameless_window_with_coincident_outer_and_window_rects_can_move() {
+        let rect = Rect {
+            x: 10,
+            y: 20,
+            width: 200,
+            height: 100,
+        };
+        let native = fake_native(
+            rect,
+            Rect {
+                x: 0,
+                y: 0,
+                width: 1000,
+                height: 800,
+            },
+        );
+        let placements = native.placements.clone();
+        let service = ApplicationService::new(
+            WindowsWindowSystem::new(native),
+            crate::platforms::windows::test_support::DisabledAutostart,
+        );
+        service.trigger().unwrap();
+        assert_eq!(
+            placements.lock().unwrap().as_slice(),
+            &[(
+                NativeWindowHandle(42),
+                NativeWindowPosition { x: 400, y: 350 }
+            )]
+        );
     }
 
     #[test]
@@ -2150,6 +2207,14 @@ mod tests {
                 .lock()
                 .unwrap()
                 .is_empty()
+        );
+        assert!(
+            window_rect_service
+                .window_system()
+                .observed
+                .lock()
+                .unwrap()
+                .is_none()
         );
 
         let mut work_area_failure = fake_native(
