@@ -1173,7 +1173,7 @@ mod tests {
         impl ShellEffect for FailingTrayShell {
             type Icon = ();
 
-            fn load_fallback_icon(&self) -> std::io::Result<Self::Icon> {
+            fn load_tray_icon(&self) -> std::io::Result<Self::Icon> {
                 Ok(())
             }
 

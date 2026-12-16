@@ -145,7 +145,7 @@ pub fn shell_event(
 pub trait ShellEffect {
     type Icon;
 
-    fn load_fallback_icon(&self) -> std::io::Result<Self::Icon>;
+    fn load_tray_icon(&self) -> std::io::Result<Self::Icon>;
     fn register_taskbar_created(&self) -> std::io::Result<u32>;
     fn add_icon(&mut self, icon: &Self::Icon, callback_message: u32) -> std::io::Result<()>;
     fn update_menu(&mut self, menu: &MenuModel) -> std::io::Result<()>;
@@ -160,8 +160,8 @@ where
 {
     type Icon = T::Icon;
 
-    fn load_fallback_icon(&self) -> std::io::Result<Self::Icon> {
-        (**self).load_fallback_icon()
+    fn load_tray_icon(&self) -> std::io::Result<Self::Icon> {
+        (**self).load_tray_icon()
     }
 
     fn register_taskbar_created(&self) -> std::io::Result<u32> {
@@ -195,12 +195,12 @@ where
     E: ShellEffect,
     D: crate::effects::diagnostics::Diagnostics + ?Sized,
 {
-    let icon = match effects.load_fallback_icon() {
+    let icon = match effects.load_tray_icon() {
         Ok(icon) => icon,
         Err(error) => {
             effects.remove_icon();
             diagnostics.tray_error(&format!(
-                "failed to load IDI_APPLICATION; continuing without tray: {error}"
+                "failed to load wcenter icon; continuing without tray: {error}"
             ));
             return None;
         }
@@ -258,11 +258,58 @@ pub fn initialize(
 }
 
 #[cfg(target_os = "windows")]
-pub fn load_fallback_icon() -> std::io::Result<windows_sys::Win32::UI::WindowsAndMessaging::HICON> {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{IDI_APPLICATION, LoadIconW};
+fn tray_resource() -> usize {
+    use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
+    use windows_sys::core::w;
 
-    // SAFETY: IDI_APPLICATION is a shared system icon, not an owned handle.
-    let icon = unsafe { LoadIconW(std::ptr::null_mut(), IDI_APPLICATION) };
+    // The taskbar follows SystemUsesLightTheme independently of app windows.
+    let mut light = 0u32;
+    let mut size = std::mem::size_of_val(&light) as u32;
+    // SAFETY: both strings are NUL-terminated and the output holds one DWORD.
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"),
+            w!("SystemUsesLightTheme"),
+            RRF_RT_REG_DWORD,
+            std::ptr::null_mut(),
+            (&mut light as *mut u32).cast(),
+            &mut size,
+        )
+    };
+    match (status, light) {
+        (0, 0) => 3, // white
+        (0, 1) => 2, // graphite
+        _ => 1,      // neutral application icon
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn load_tray_icon() -> std::io::Result<windows_sys::Win32::UI::WindowsAndMessaging::HICON> {
+    load_icon_resource(tray_resource())
+}
+
+#[cfg(target_os = "windows")]
+fn load_icon_resource(
+    resource: usize,
+) -> std::io::Result<windows_sys::Win32::UI::WindowsAndMessaging::HICON> {
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetSystemMetrics, IMAGE_ICON, LR_SHARED, LoadImageW, SM_CXSMICON, SM_CYSMICON,
+    };
+
+    // SAFETY: MAKEINTRESOURCE identifies an embedded group in this executable.
+    // LR_SHARED keeps ownership with user32 across theme changes.
+    let icon = unsafe {
+        LoadImageW(
+            GetModuleHandleW(std::ptr::null()),
+            resource as *const u16,
+            IMAGE_ICON,
+            GetSystemMetrics(SM_CXSMICON),
+            GetSystemMetrics(SM_CYSMICON),
+            LR_SHARED,
+        )
+    };
     if icon.is_null() {
         Err(std::io::Error::last_os_error())
     } else {
@@ -273,7 +320,6 @@ pub fn load_fallback_icon() -> std::io::Result<windows_sys::Win32::UI::WindowsAn
 #[cfg(target_os = "windows")]
 pub struct WindowsTray {
     hwnd: windows_sys::Win32::Foundation::HWND,
-    icon: windows_sys::Win32::UI::WindowsAndMessaging::HICON,
     menu: windows_sys::Win32::UI::WindowsAndMessaging::HMENU,
     current_menu: Option<MenuModel>,
     tooltip_state: Option<RunState>,
@@ -298,6 +344,30 @@ impl WindowsTray {
             use windows_sys::Win32::UI::WindowsAndMessaging::{
                 GWLP_USERDATA, GetWindowLongPtrW, PostMessageW, SetWindowLongPtrW,
             };
+            if matches!(
+                message,
+                windows_sys::Win32::UI::WindowsAndMessaging::WM_SETTINGCHANGE
+                    | windows_sys::Win32::UI::WindowsAndMessaging::WM_THEMECHANGED
+            ) {
+                use windows_sys::Win32::UI::Shell::{
+                    NIF_ICON, NIM_MODIFY, NOTIFYICONDATAW, Shell_NotifyIconW,
+                };
+
+                if let Ok(icon) = load_tray_icon() {
+                    let data = NOTIFYICONDATAW {
+                        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+                        hWnd: hwnd,
+                        uID: ICON_ID,
+                        uFlags: NIF_ICON,
+                        hIcon: icon,
+                        ..Default::default()
+                    };
+                    // SAFETY: only the shared icon of this window's item changes.
+                    unsafe {
+                        Shell_NotifyIconW(NIM_MODIFY, &data);
+                    }
+                }
+            }
             if message == CALLBACK_MESSAGE {
                 // Sent callbacks bypass GetMessageW. Queue the menu outside the
                 // window procedure so we never block Explorer in TrackPopupMenu.
@@ -372,7 +442,6 @@ impl WindowsTray {
         }
         Ok(Self {
             hwnd,
-            icon: std::ptr::null_mut(),
             menu: ptr::null_mut(),
             current_menu: None,
             tooltip_state: None,
@@ -433,7 +502,10 @@ impl WindowsTray {
         data
     }
 
-    fn add_icon(&mut self) -> std::io::Result<()> {
+    fn add_icon(
+        &mut self,
+        icon: windows_sys::Win32::UI::WindowsAndMessaging::HICON,
+    ) -> std::io::Result<()> {
         use windows_sys::Win32::UI::Shell::{
             NIF_ICON, NIF_MESSAGE, NIM_ADD, NIM_SETVERSION, NOTIFYICON_VERSION_4, Shell_NotifyIconW,
         };
@@ -446,7 +518,7 @@ impl WindowsTray {
         let mut data = Self::tooltip_data(self.hwnd, state);
         data.uFlags |= NIF_MESSAGE | NIF_ICON;
         data.uCallbackMessage = CALLBACK_MESSAGE;
-        data.hIcon = self.icon;
+        data.hIcon = icon;
         // SAFETY: NOTIFYICONDATAW is initialized and NUL-terminated in szTip.
         if unsafe { Shell_NotifyIconW(NIM_ADD, &data) } == 0 {
             return Err(std::io::Error::last_os_error());
@@ -571,8 +643,8 @@ impl WindowsTray {
 impl ShellEffect for WindowsTray {
     type Icon = windows_sys::Win32::UI::WindowsAndMessaging::HICON;
 
-    fn load_fallback_icon(&self) -> std::io::Result<Self::Icon> {
-        load_fallback_icon()
+    fn load_tray_icon(&self) -> std::io::Result<Self::Icon> {
+        load_tray_icon()
     }
 
     fn register_taskbar_created(&self) -> std::io::Result<u32> {
@@ -607,8 +679,7 @@ impl ShellEffect for WindowsTray {
                 "unexpected tray callback message",
             ));
         }
-        self.icon = *icon;
-        self.add_icon()
+        self.add_icon(*icon)
     }
 
     fn update_menu(&mut self, menu: &MenuModel) -> std::io::Result<()> {
@@ -621,7 +692,7 @@ impl ShellEffect for WindowsTray {
 
     fn update_icon_after_taskbar_created(&mut self) -> std::io::Result<()> {
         self.remove_icon();
-        self.add_icon()
+        self.add_icon(load_tray_icon()?)
     }
 }
 
@@ -663,12 +734,20 @@ mod tests {
 
     #[cfg(target_os = "windows")]
     #[test]
+    fn executable_includes_application_and_both_tray_icons() {
+        for resource in 1..=3 {
+            load_icon_resource(resource).expect("load embedded Aperture icon");
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
     #[ignore = "requires an interactive Explorer notification area"]
     fn shell_accepts_tooltip_updates_across_pause_recreation_and_resume() {
         let mut tray = WindowsTray::create("tooltip-test").unwrap();
         let active = MenuModel::new(RunState::Active, false);
         tray.update_menu(&active).unwrap();
-        let icon = tray.load_fallback_icon().unwrap();
+        let icon = tray.load_tray_icon().unwrap();
         ShellEffect::add_icon(&mut tray, &icon, CALLBACK_MESSAGE).unwrap();
         assert_eq!(tray.tooltip_state, Some(RunState::Active));
         tray.sync(&MenuModel::new(RunState::Paused, false)).unwrap();
@@ -795,7 +874,7 @@ mod tests {
     impl ShellEffect for TestShell {
         type Icon = ();
 
-        fn load_fallback_icon(&self) -> std::io::Result<Self::Icon> {
+        fn load_tray_icon(&self) -> std::io::Result<Self::Icon> {
             if self.fail == Some("icon") {
                 Err(std::io::Error::other("icon unavailable"))
             } else {

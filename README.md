@@ -164,6 +164,11 @@ Exit codes:
 
 ### Tray
 
+The launcher and tray share the monochrome Aperture icon. Desktops with
+symbolic icon support can recolor it. The tray also selects graphite or white
+based on the GTK theme. Contrast may vary on panels that use an independent
+theme and do not recolor symbolic icons.
+
 The tray menu is always in English and contains only `Pause`/`Resume`,
 `Autostart`, and `Quit`. The StatusNotifier menu does not provide a centering
 action. If the tray host temporarily disappears after the icon has been

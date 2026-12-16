@@ -1,6 +1,7 @@
 [Desktop Entry]
 Type=Application
 Name=wcenter
+Icon=wcenter-symbolic
 Comment=Center the current X11 window
 Exec=wcenter
 Terminal=false

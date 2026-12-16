@@ -278,7 +278,10 @@ Record application, observed result, and evidence for every item.
   Quit/resource release, and per-user isolation pass.
 - Portable and MSI Autostart, unmanaged-value refusal, stale-path status/repair,
   login startup, and MSI uninstall cleanup pass.
-- The tray menu and Fallback icon, missing-shell/tray degradation, log
+- Check the monochrome Aperture icon in Explorer and Start. Switch Windows
+  system mode while wcenter is running and confirm the tray changes from
+  graphite on a light taskbar to white on a dark one and back.
+- The tray menu, missing-shell/tray degradation, log
   path/rotation/privacy, portable/MSI launch from Explorer and terminal, installer
   handling of a running daemon, and the SmartScreen warning are observed.
 - The existing Linux X11 acceptance still passes.

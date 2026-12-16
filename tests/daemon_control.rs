@@ -151,6 +151,7 @@ impl TestSession {
             .env("GDK_BACKEND", "x11")
             .env("XDG_STATE_HOME", &self.state_home)
             .env("XDG_CONFIG_HOME", &self.config_home)
+            .env("XDG_CACHE_HOME", self.config_home.join("cache"))
             .env("HOME", self.config_home.join("home"))
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -956,6 +957,34 @@ fn missing_tray_host_warns_and_leaves_control_available() {
 
     let mut resident = resident;
     assert!(resident.wait().success());
+}
+
+#[test]
+fn tray_advertises_aperture_for_both_gtk_themes() {
+    let _serial = SERIAL.get_or_init(Default::default).lock().unwrap();
+    for (theme, expected) in [
+        ("Adwaita", "wcenter-graphite-symbolic"),
+        ("Adwaita:dark", "wcenter-white-symbolic"),
+    ] {
+        let session = TestSession::start().with_status_notifier_host();
+        let mut resident =
+            ChildGuard::new(session.command().env("GTK_THEME", theme).spawn().unwrap());
+        session.wait_for_control();
+        let (owner, path) = session.wait_for_tray_registration();
+        let connection = Connection::new_address(&session.bus_address).unwrap();
+        let proxy = connection.with_proxy(owner, path, Duration::from_secs(2));
+        use dbus::blocking::stdintf::org_freedesktop_dbus::Properties;
+        let icon: String = proxy.get("org.kde.StatusNotifierItem", "IconName").unwrap();
+        assert_eq!(icon, expected, "GTK theme {theme}");
+        let dir: String = proxy
+            .get("org.kde.StatusNotifierItem", "IconThemePath")
+            .unwrap();
+        if !dir.is_empty() {
+            assert!(Path::new(&dir).join(format!("{icon}.svg")).is_file());
+        }
+        assert_success(&session.run(&["quit"]));
+        assert!(resident.wait().success());
+    }
 }
 
 #[test]
