@@ -141,7 +141,7 @@ try {
     }
     $product = Get-ChildItem "HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall", "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall" -ErrorAction SilentlyContinue |
         ForEach-Object { Get-ItemProperty $_.PSPath } |
-        Where-Object { $_.DisplayName -eq "wcenter" } |
+        Where-Object { $_.DisplayName -ceq "Wcenter" } |
         Select-Object -First 1
     if ($null -eq $product) {
         throw "uninstall could not find the installed wcenter product code"

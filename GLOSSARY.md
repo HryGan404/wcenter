@@ -1,12 +1,15 @@
-# wcenter
+# Wcenter
+
+Use **Wcenter** in the user interface and prose. Keep `wcenter` lowercase in
+commands, package names, file paths, and system identifiers.
 
 ## Window selection and placement
 
-- **Trigger** — A press of the fixed `Ctrl+Alt+C` shortcut while wcenter runs.
+- **Trigger** — A press of the fixed `Ctrl+Alt+C` shortcut while Wcenter runs.
 - **Foreground window** — The top-level window that has keyboard focus.
 - **Current window** — The foreground window at the instant of the Trigger.
-  If it is ineligible, wcenter skips the action without selecting another window.
-- **Application window** — A user-facing application window, excluding wcenter
+  If it is ineligible, Wcenter skips the action without selecting another window.
+- **Application window** — A user-facing application window, excluding Wcenter
   itself, dialogs, tooltips and desktop shell surfaces.
 - **Eligible window** — A normal, visible, movable application window that
   meets the platform's placement rules. Maximized, minimized and fullscreen
@@ -23,12 +26,12 @@
 
 - **Pause** — The running process keeps the shortcut registered and ignores
   Triggers until resumed.
-- **Autostart** — Launching wcenter when the user signs in to a desktop session.
+- **Autostart** — Launching Wcenter when the user signs in to a desktop session.
 
 ## Platforms and releases
 
 - **Platform** — An operating system and window system served by a distinct
-  set of native wcenter adapters, such as Linux X11 or Windows.
+  set of native Wcenter adapters, such as Linux X11 or Windows.
 - **Compatibility level** — The assurance offered for a platform. Best-effort
   means compatibility is possible but unverified.
 - **Supported platform** — A platform with published installable artifacts

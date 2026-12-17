@@ -69,6 +69,7 @@ desktop=$(mktemp --suffix=.desktop)
 trap 'rm -f -- "$desktop"' EXIT
 dpkg-deb --fsys-tarfile "$deb" | tar -xOf - ./usr/share/applications/wcenter.desktop >"$desktop"
 desktop-file-validate "$desktop"
+grep -Fxq 'Name=Wcenter' "$desktop"
 grep -Fxq 'Icon=wcenter-symbolic' "$desktop"
 
 extract=$(mktemp -d)

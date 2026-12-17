@@ -104,6 +104,8 @@ def main() -> None:
             fail(f"Package {name} must be {expected}")
 
     for path in (
+        "wix:Product[@Name='Wcenter']",
+        "wix:Product//wix:Directory[@Id='WcenterMenuFolder'][@Name='Wcenter']",
         "wix:Product/wix:MajorUpgrade",
         "wix:Product/wix:MediaTemplate",
         "wix:Product/wix:Property[@Id='WIXUI_INSTALLDIR'][@Value='INSTALLFOLDER']",
@@ -134,6 +136,9 @@ def main() -> None:
     shortcut = start_components[0].find("wix:Shortcut", NS)
     if shortcut is None or shortcut.get("Target") != "[INSTALLFOLDER]wcenter.exe":
         fail("Start menu shortcut must target the installed wcenter.exe")
+
+    if shortcut.get("Name") != "Wcenter":
+        fail("Start menu shortcut must be named Wcenter")
 
     sequence = root.find("wix:Product/wix:InstallExecuteSequence", NS)
     if sequence is None:

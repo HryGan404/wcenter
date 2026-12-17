@@ -217,6 +217,7 @@ fn autostart_cli_controls_actual_managed_file_state() {
     assert!(enable.status.success());
     assert_eq!(String::from_utf8_lossy(&enable.stdout), "autostart: on\n");
     let contents = std::fs::read_to_string(context.entry()).expect("read enabled entry");
+    assert!(contents.lines().any(|line| line == "Name=Wcenter"));
     assert!(contents.contains("X-Wcenter-Managed=true"));
     assert_eq!(
         decode_desktop_exec(&contents).as_deref(),

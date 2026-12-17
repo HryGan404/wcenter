@@ -3,10 +3,10 @@
      xmlns:util="http://schemas.microsoft.com/wix/UtilExtension">
   <Product
       Id="*"
-      Name="wcenter"
+      Name="Wcenter"
       Language="1033"
       Version="@WCENTER_VERSION@"
-      Manufacturer="wcenter"
+      Manufacturer="Wcenter"
       UpgradeCode="{B9A48328-A055-4D67-B47A-A49471D9FA0E}">
     <Package
         Id="*"
@@ -15,10 +15,10 @@
         InstallScope="perUser"
         InstallPrivileges="limited"
         Platform="x64"
-        Description="wcenter #{WindowsBuild}" />
+        Description="Wcenter #{WindowsBuild}" />
 
     <MajorUpgrade
-        DowngradeErrorMessage="A newer wcenter version is already installed."
+        DowngradeErrorMessage="A newer Wcenter version is already installed."
         AllowSameVersionUpgrades="yes" />
     <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
 
@@ -38,7 +38,7 @@
         </Directory>
       </Directory>
       <Directory Id="ProgramMenuFolder">
-        <Directory Id="WcenterMenuFolder" Name="wcenter" />
+        <Directory Id="WcenterMenuFolder" Name="Wcenter" />
       </Directory>
     </Directory>
     <DirectoryRef Id="INSTALLFOLDER">
@@ -59,7 +59,7 @@
       <Component Id="WcenterStartMenu" Guid="*" Win64="yes">
         <Shortcut
             Id="WcenterStartShortcut"
-            Name="wcenter"
+            Name="Wcenter"
             Description="Center the current window"
             Target="[INSTALLFOLDER]wcenter.exe"
             WorkingDirectory="INSTALLFOLDER" />
@@ -74,7 +74,7 @@
       </Component>
     </DirectoryRef>
 
-    <Feature Id="ProductFeature" Title="wcenter" Level="1" Display="expand">
+    <Feature Id="ProductFeature" Title="Wcenter" Level="1" Display="expand">
       <ComponentRef Id="WcenterExecutable" />
       <ComponentRef Id="WcenterStartMenu" />
     </Feature>
@@ -103,7 +103,7 @@
 
     <UI>
       <UIRef Id="WixUI_Minimal" />
-      <Error Id="1722">Setup stopped during [2]. If wcenter is running, choose Quit from its tray menu or run "wcenter quit". Wait for wcenter to exit, then retry setup. If the problem continues, check the installer log.</Error>
+      <Error Id="1722">Setup stopped during [2]. If Wcenter is running, choose Quit from its tray menu or run "wcenter quit". Wait for Wcenter to exit, then retry setup. If the problem continues, check the installer log.</Error>
     </UI>
   </Product>
 </Wix>

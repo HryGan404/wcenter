@@ -209,7 +209,7 @@ fn desktop_entry(executable: &Path) -> Result<String, AutostartError> {
     Ok(format!(
         "[Desktop Entry]\n\
          Type=Application\n\
-         Name=wcenter\n\
+         Name=Wcenter\n\
          Icon=wcenter-symbolic\n\
          Exec={}\n\
          Terminal=false\n\

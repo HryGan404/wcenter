@@ -484,7 +484,7 @@ impl WindowsTray {
             RunState::Paused => "Paused",
         };
         let text = format!(
-            "wcenter v{}\r\n{status} ({})",
+            "Wcenter v{}\r\n{status} ({})",
             env!("CARGO_PKG_VERSION"),
             crate::application::TRIGGER_LABEL
         );
@@ -771,7 +771,7 @@ mod tests {
             assert_eq!(data.uFlags, NIF_TIP | NIF_SHOWTIP);
             let end = data.szTip.iter().position(|&ch| ch == 0).unwrap();
             let text = String::from_utf16(&data.szTip[..end]).unwrap();
-            let title = concat!("wcenter v", env!("CARGO_PKG_VERSION"));
+            let title = concat!("Wcenter v", env!("CARGO_PKG_VERSION"));
             assert_eq!(text.lines().collect::<Vec<_>>(), [title, expected]);
         }
     }

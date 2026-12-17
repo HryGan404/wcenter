@@ -204,7 +204,7 @@ where
 
         let icon = tray_icon(&self.menu);
         if self.indicator.icon().as_deref() != Some(icon) {
-            self.indicator.set_icon_full(icon, "wcenter");
+            self.indicator.set_icon_full(icon, "Wcenter");
         }
         let callback_effects = TrayCallbackEffects::for_diagnostics(Arc::clone(&self.diagnostics));
         refresh_with_effects(self, &callback_effects);
@@ -409,7 +409,7 @@ where
         Ok(None) => {}
         Err(error) => callback_effects.error(format!("cannot cache tray icons: {error}")),
     }
-    indicator.set_title(Some("wcenter"));
+    indicator.set_title(Some("Wcenter"));
     indicator.set_menu(Some(&menu));
     indicator.set_status(appindicator3::IndicatorStatus::Active);
     indicator_app_ready();

@@ -60,7 +60,7 @@ Section: utils
 Priority: optional
 Homepage: https://github.com/HryGan404/wcenter
 Description: Center the current X11 window with a fixed shortcut
- wcenter centers the current X11 window in its usable Work area without
+ Wcenter centers the current X11 window in its usable Work area without
  resizing it. It provides a fixed Ctrl+Alt+C Trigger, Pause/Resume,
  desktop-session Autostart, and a StatusNotifier tray when available.
 EOF
