@@ -26,22 +26,26 @@ Wcenter 在后台运行。按下快捷键，当前窗口就会移到工作区中
 
 ### 依赖
 
-- **Windows 11 x64** — 安装 Visual Studio C++ 生成工具、Windows SDK 和
-  [rustup](https://rustup.rs/)，选择 x64 MSVC 工具链。
+- **Windows 11 x64** — 可直接运行便携版或为当前用户安装 MSI。
 - **Ubuntu 22.04 x86_64** — 登录时选择「Ubuntu on Xorg」，运行
   `echo "$XDG_SESSION_TYPE"` 确认输出为 `x11`。运行 Wcenter 需要兼容 EWMH
   的窗口管理器和会话 D-Bus。GNOME 上的托盘图标还需要 `gnome-shell-extension-appindicator`。
 
 ### Windows 11
 
-下载并解压当前版本的源码，或使用本地已有的仓库。在仓库根目录打开 PowerShell，编译可执行文件。
+从 [GitHub Releases](https://github.com/HryGan404/wcenter/releases) 下载同一版本的
+`windows-x64-SHA256SUMS` 和以下任一文件。
+
+- `wcenter-0.2.0-windows-x64.msi` 安装到当前用户目录，安装后从开始菜单启动。
+- `wcenter-0.2.0-windows-x64.exe` 是便携版，放在固定位置后双击运行。
+
+两个文件均未签名，Microsoft Defender SmartScreen 可能会提示警告。
+在下载目录打开 PowerShell，确认下载文件的 SHA-256 与清单中对应文件名的值一致后再打开。
 
 ```powershell
-rustup toolchain install 1.85.0 --profile minimal
-cargo +1.85.0 build --locked --release --bin wcenter
+Get-FileHash .\wcenter-0.2.0-windows-x64.* -Algorithm SHA256 | Format-List Path, Hash
+Get-Content .\windows-x64-SHA256SUMS
 ```
-
-在资源管理器中双击 `target\release\wcenter.exe` 启动。启动后可在任务栏通知区域找到 Wcenter 图标。
 
 ### Ubuntu X11
 
@@ -66,11 +70,12 @@ Wcenter 只处理可见且允许移动的普通应用窗口。最大化、全屏
 
 ### 命令行
 
-启动 Wcenter 后，另开一个终端即可查看状态、开启登录自启。在 Windows 上，请在仓库根目录执行以下命令。
+启动 Wcenter 后，另开一个终端即可查看状态、开启登录自启。下面使用 MSI 默认安装路径。便携版请将 `$exe` 改为下载文件的完整路径。
 
 ```powershell
-.\target\release\wcenter.exe status
-.\target\release\wcenter.exe autostart on
+$exe = "$env:LOCALAPPDATA\Programs\wcenter\wcenter.exe"
+& $exe status
+& $exe autostart on
 ```
 
 在 Ubuntu 上，直接使用安装好的命令。
@@ -95,8 +100,7 @@ wcenter autostart on
 
 ## 支持范围
 
-当前稳定版暂不支持 Windows 11 x64，请使用 [Windows 源码构建](#windows-11)。
-[deb 包](#ubuntu-x11)适用于 Ubuntu 22.04 x86_64 的 X11 会话。暂不支持 Wayland 和 macOS。
+正式支持 Windows 11 x64 和 Ubuntu 22.04 x86_64 的 X11 会话。暂不支持 Wayland 和 macOS。
 
 ## 故障排查
 

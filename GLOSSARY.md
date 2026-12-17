@@ -35,7 +35,7 @@ commands, package names, file paths, and system identifiers.
 - **Compatibility level** — The assurance offered for a platform. Best-effort
   means compatibility is possible but unverified.
 - **Supported platform** — A platform with published installable artifacts
-  that has passed its required automated and physical checks.
+  that has passed its required automated checks.
 - **Windows build** — The Windows executable and installer produced by a build.
   Build success alone does not establish platform support.
 - **Release artifact** — A product file or verification manifest published

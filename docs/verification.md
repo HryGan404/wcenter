@@ -37,9 +37,16 @@ python -m pip install PyYAML==6.0.2
 | Stage | Ubuntu | Windows |
 | --- | --- | --- |
 | Both hosts | Rustfmt, Clippy, Rust service tests, Python release tests, MSI source and Windows dependency checks | Same checks with the Windows Rust target |
-| Native checks | Shared-core dependency isolation, release build, D-Bus, X11 and serial checks on an isolated Xvfb display | Native adapter tests, named pipes, CLI processes, installer helper |
-| PR CI | Also compile-check MSVC, build and test the deb on Ubuntu 22.04 | Build the GUI executable and MSI, check CLI and hashes, install, upgrade and uninstall on a clean runner |
-| Physical acceptance | GNOME/Mutter, real tray, sign-in and multi-display regression | Windows 11 hardware, hotkeys, Explorer, mixed DPI, permissions and sign-in |
+| Native window checks | X11 placement, eligibility and grabs on an isolated Xvfb display | Win32 monitor enumeration and placement of a private hidden window, adapter eligibility and geometry tests |
+| Process control | D-Bus, single instance and Autostart tests | Named pipes, single instance and installer helper tests |
+| Package and CLI | Extract the deb, install, reinstall, check and remove it | Check portable EXE, install a fixture, upgrade to the candidate MSI, check and uninstall it |
+| Optional desktop regression | GNOME/Mutter, real tray, sign-in and multi-display | Hotkeys, Explorer, mixed DPI, permissions and sign-in |
+
+Both builds run the [same CLI checks](../scripts/check-cli.py) on the packaged
+and installed executables. They verify help, version, invalid arguments,
+stdout, stderr and exit codes. The Win32 test uses a system window owned by
+the test thread. It exercises placement without taking focus. Desktop
+regression testing remains useful for interactions with other applications.
 
 The two PR jobs run for changes from either host. Check both results before
 merging. A Linux cross-check cannot run Windows binaries. WSL exercises the
@@ -63,5 +70,6 @@ cargo +1.85.0 test --locked --features windows-test-runtime --test windows_cli -
 ```
 
 Keep installation tests on a disposable runner. The [release workflow](releasing.md)
-uses the actual candidate for the upgrade and checks its hash. Public Windows
-promotion still requires the [physical acceptance record](windows-11-physical-acceptance.md).
+uses the actual candidate for the upgrade and checks its hash. See the
+[Windows desktop checklist](windows-11-physical-acceptance.md) for optional
+regression checks. Neither platform requires a manual acceptance record.

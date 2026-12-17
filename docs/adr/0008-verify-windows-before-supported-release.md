@@ -1,5 +1,7 @@
 # Verify Windows before a supported release
 
+> Superseded by [ADR-0010](0010-publish-both-platforms-together.md).
+
 Windows 11 x64 becomes a Supported platform only after native Windows CI and a
 human acceptance run on a physical Windows 11 x64 desktop. Until both pass,
 Windows may produce internal CI artifacts but not a public Supported **Release

@@ -2,7 +2,7 @@
 set -euo pipefail
 
 repo_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
-version=${1:-$(sed -n 's/^version = "\(.*\)"$/\1/p' "$repo_root/Cargo.toml" | head -n 1)}
+version=${1:-$(sed -n 's/\r$//;s/^version = "\(.*\)"$/\1/p' "$repo_root/Cargo.toml" | head -n 1)}
 deb=$repo_root/dist/wcenter_${version}_amd64.deb
 
 test -f "$deb"
@@ -81,7 +81,7 @@ for icon in wcenter-symbolic wcenter-graphite-symbolic wcenter-white-symbolic; d
 done
 
 binary=$extract/usr/bin/wcenter
-test "$("$binary" --version)" = "wcenter $version"
+python3 "$repo_root/scripts/check-cli.py" "$binary" "$version"
 
 while read -r library; do
     case $library in

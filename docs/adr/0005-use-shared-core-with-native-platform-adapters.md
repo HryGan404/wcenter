@@ -1,5 +1,7 @@
 # Use a shared core with native platform adapters
 
+> The physical release requirement is superseded by [ADR-0010](0010-publish-both-platforms-together.md).
+
 Wcenter will support Windows 11 as the same product as its existing Linux X11
 implementation, while preserving the Current window, Centering, Work area, run
 state, and control semantics in a shared core. Each Platform supplies native

@@ -1,0 +1,58 @@
+name: Build Windows packages
+description: Run native checks and upload tested packages
+runs:
+  using: composite
+  steps:
+    - uses: dtolnay/rust-toolchain@1.85.0
+      with:
+        components: rustfmt, clippy
+    - name: Install pinned WiX 3.14.1
+      shell: pwsh
+      run: ./scripts/install-wix.ps1
+    - uses: actions/setup-python@v5
+      with:
+        python-version: '3.12'
+    - shell: bash
+      run: python -m pip install PyYAML==6.0.2
+    - name: Verify Windows, Win32 placement and process control
+      shell: bash
+      run: python scripts/verify.py
+    - name: Build Windows executable and MSI and verify CLI
+      shell: bash
+      run: ./scripts/package-windows.sh
+    - name: Windows MSI structure
+      shell: bash
+      run: ./scripts/check-windows-msi.sh
+    - name: Windows artifacts, GUI subsystem, and hashes
+      shell: bash
+      run: |
+        version=$(sed -n 's/\r$//;s/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
+        dist="$PWD/dist"
+        python3 ./scripts/check-windows-artifacts.py \
+          --dist "$dist" \
+          --version "$version"
+    - name: Windows MSI lifecycle and installed CLI
+      shell: pwsh
+      run: ./scripts/windows-msi-integration.ps1
+    - name: Check for tracked Python bytecode
+      shell: bash
+      run: |
+        if git ls-files | grep -E '(^|/)(__pycache__|.*\.pyc)$'; then
+          echo "generated Python files are tracked" >&2
+          exit 1
+        fi
+    - uses: actions/upload-artifact@v4
+      with:
+        name: wcenter-windows
+        path: |
+          dist/wcenter-*-windows-x64.exe
+          dist/wcenter-*-windows-x64.msi
+          dist/windows-x64-SHA256SUMS
+          dist/windows-x64-build.json
+        if-no-files-found: error
+    - uses: actions/upload-artifact@v4
+      if: always()
+      with:
+        name: msi-logs
+        path: target/windows-msi-integration/*.log
+        if-no-files-found: ignore

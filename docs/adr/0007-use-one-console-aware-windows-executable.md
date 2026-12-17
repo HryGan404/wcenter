@@ -1,5 +1,7 @@
 # Use one console-aware Windows executable
 
+> The physical release requirement is superseded by [ADR-0010](0010-publish-both-platforms-together.md).
+
 Windows will ship one `wcenter.exe` using the GUI subsystem. A normal launch has
 no console window; when invoked from a terminal, the same executable attaches to
 the parent console so CLI commands retain their shared output and exit-code

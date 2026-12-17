@@ -8,9 +8,11 @@ All notable changes to Wcenter are recorded in this file.
 
 ### Added
 
-- Build Wcenter from source on Windows 11 x64 to center the active window
+- Use Wcenter on Windows 11 x64 to center the active window
   with `Ctrl+Alt+C`, pause or resume from the tray, and enable launch at sign-in.
-  Windows binaries are pending physical acceptance and separate publication.
+  Choose the portable EXE or the per-user MSI. Both are unsigned and may
+  trigger Microsoft Defender SmartScreen. Verify the download against
+  `windows-x64-SHA256SUMS` before opening it.
 
 ### Changed
 

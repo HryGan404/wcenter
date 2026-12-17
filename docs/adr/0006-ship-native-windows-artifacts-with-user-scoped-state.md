@@ -1,5 +1,7 @@
 # Ship native Windows artifacts with user-scoped state
 
+> The physical release requirement is superseded by [ADR-0010](0010-publish-both-platforms-together.md).
+
 Windows 11 x64 support will ship as an unsigned portable
 `wcenter-<version>-windows-x64.exe` and an unsigned per-user
 `wcenter-<version>-windows-x64.msi`. The MSI is built with a pinned WiX 3.x

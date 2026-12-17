@@ -118,6 +118,12 @@ try {
         throw "upgrade removed the managed Autostart value"
     }
 
+    $version = [IO.Path]::GetFileName($second) -replace '^wcenter-(.+)-windows-x64\.msi$', '$1'
+    python "$PSScriptRoot/check-cli.py" $installed $version
+    if ($LASTEXITCODE -ne 0) {
+        throw "Installed Windows CLI contract failed"
+    }
+
     $resident = Start-Process $installed -ArgumentList @("--wcenter-managed-autostart") -PassThru
     $ready = $false
     for ($attempt = 0; $attempt -lt 100; $attempt++) {

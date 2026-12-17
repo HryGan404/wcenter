@@ -9,7 +9,7 @@ case $host_target in
 esac
 target=${WCENTER_WINDOWS_TARGET:-$default_target}
 wix_version=$(tr -d '[:space:]' <"$repo_root/packaging/windows/WIX_VERSION")
-version=$(sed -n 's/^version = "\(.*\)"$/\1/p' "$repo_root/Cargo.toml" | head -n 1)
+version=$(sed -n 's/\r$//;s/^version = "\(.*\)"$/\1/p' "$repo_root/Cargo.toml" | head -n 1)
 case ${1:-} in
     "") dist="$repo_root/dist" ;;
     --upgrade-fixture) dist="$repo_root/target/windows-msi-integration/first" ;;
@@ -60,5 +60,5 @@ light.exe \
 python3 "$repo_root/scripts/check-windows-artifacts.py" \
     --dist "$dist" \
     --version "$version" \
-    --check-cli \
     --write-manifest
+python3 "$repo_root/scripts/check-cli.py" "$dist/$exe_name" "$version"

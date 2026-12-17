@@ -27,8 +27,7 @@ displays, Wcenter chooses the work area that contains more of the window.
 
 ### Dependencies
 
-- **Windows 11 x64** — Install Visual Studio C++ Build Tools, the Windows SDK,
-  and [rustup](https://rustup.rs/) with the x64 MSVC toolchain.
+- **Windows 11 x64** — Run the portable EXE or install the per-user MSI.
 - **Ubuntu 22.04 x86_64** — Choose **Ubuntu on Xorg** at sign-in.
   Run `echo "$XDG_SESSION_TYPE"` to confirm it prints `x11`. Wcenter needs an
   EWMH-compatible window manager and a D-Bus session bus. On GNOME, the tray
@@ -36,16 +35,20 @@ displays, Wcenter chooses the work area that contains more of the window.
 
 ### Windows 11
 
-Download and extract the source for this revision, or use your local checkout.
-Open PowerShell in the repository root and build the executable.
+Download `windows-x64-SHA256SUMS` and one of these files from the same
+[GitHub release](https://github.com/HryGan404/wcenter/releases).
+
+- Install `wcenter-0.2.0-windows-x64.msi` for your account and launch it from Start.
+- Save the portable `wcenter-0.2.0-windows-x64.exe` in a permanent location and double-click it.
+
+Both files are unsigned and may trigger Microsoft Defender SmartScreen.
+In PowerShell in the download directory, compare the SHA-256 hash to the entry
+for that filename before opening the file.
 
 ```powershell
-rustup toolchain install 1.85.0 --profile minimal
-cargo +1.85.0 build --locked --release --bin wcenter
+Get-FileHash .\wcenter-0.2.0-windows-x64.* -Algorithm SHA256 | Format-List Path, Hash
+Get-Content .\windows-x64-SHA256SUMS
 ```
-
-Double-click `target\release\wcenter.exe` in File Explorer to start Wcenter.
-Its icon appears in the taskbar notification area.
 
 ### Ubuntu X11
 
@@ -76,11 +79,13 @@ Wcenter resumes centering.
 ### CLI
 
 With Wcenter running, open another terminal to check its status and enable
-autostart. On Windows, run these commands from the repository root.
+autostart. The example uses the default MSI path. For the portable version, set
+`$exe` to the full path of the downloaded file.
 
 ```powershell
-.\target\release\wcenter.exe status
-.\target\release\wcenter.exe autostart on
+$exe = "$env:LOCALAPPDATA\Programs\wcenter\wcenter.exe"
+& $exe status
+& $exe autostart on
 ```
 
 On Ubuntu, use the installed command.
@@ -106,9 +111,8 @@ move, start Wcenter from its new location and enable autostart again.
 
 ## Support
 
-The current stable release does not support Windows 11 x64. Use the
-[Windows source build](#windows-11). The [deb](#ubuntu-x11) targets
-Ubuntu 22.04 x86_64 with X11. Wayland and macOS are unsupported.
+Wcenter supports Windows 11 x64 and Ubuntu 22.04 x86_64 on X11.
+Wayland and macOS are unsupported.
 
 ## Troubleshooting
 

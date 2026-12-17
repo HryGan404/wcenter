@@ -748,6 +748,57 @@ mod tests {
         NativeWindowFacts::APPLICATION
     }
 
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn win32_centers_a_private_window_without_resizing() {
+        use std::ptr::{null, null_mut};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, WS_POPUP,
+        };
+
+        let native = Win32Native;
+        let area = native
+            .work_areas()
+            .unwrap()
+            .into_iter()
+            .find(|a| a.primary)
+            .unwrap();
+        // SAFETY: use the system STATIC class on this thread. The popup stays
+        // hidden and never needs focus, a global hotkey or another app's HWND.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                0,
+                windows_sys::w!("STATIC"),
+                null(),
+                WS_POPUP,
+                0,
+                0,
+                121,
+                83,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                null(),
+            )
+        };
+        assert!(!hwnd.is_null());
+        let handle = NativeWindowHandle::from(hwnd);
+        let before = native.window_rect(handle).unwrap();
+        let target = crate::application::center(area.rect, before);
+        let moved = native.place_window(
+            handle,
+            NativeWindowPosition {
+                x: target.x,
+                y: target.y,
+            },
+        );
+        let after = native.window_rect(handle);
+        // SAFETY: this thread created the window and no longer uses it.
+        unsafe { DestroyWindow(hwnd) };
+        moved.unwrap();
+        assert_eq!(after.unwrap(), target);
+    }
+
     #[test]
     fn windows_eligibility_matrix_distinguishes_every_skip_state() {
         struct Case {
