@@ -3,7 +3,7 @@ name = "wcenter"
 version = "0.1.1"
 edition = "2024"
 rust-version = "1.85"
-description = "Center the current X11 window with a fixed trigger"
+description = "Center the current window on Windows 11 and Ubuntu X11 with Ctrl+Alt+C, without resizing it."
 license = "MIT"
 default-run = "wcenter"
 

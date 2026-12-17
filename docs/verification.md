@@ -15,7 +15,14 @@ rustup toolchain install 1.85.0 --profile minimal --component rustfmt --componen
 python -m pip install PyYAML==6.0.2
 ```
 
-- On Ubuntu 22.04 x86_64, install the [native dependencies](../README.md#development).
+- On Ubuntu 22.04 x86_64, install the native dependencies below.
+
+  ```bash
+  sudo apt update
+  sudo apt install build-essential pkg-config libx11-dev libgtk-3-dev \
+    libayatana-appindicator3-dev desktop-file-utils dbus-x11 xvfb x11-utils xdotool
+  ```
+
   Use `python3 -m venv .venv` and `source .venv/bin/activate` to create and
   activate a virtual environment. Keep Cargo's default target directory so
   the X11 tests can find `target/release/wcenter`.
