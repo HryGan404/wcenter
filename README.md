@@ -52,10 +52,10 @@ Its icon appears in the taskbar notification area.
 Download the `.deb` and `SHA256SUMS` from the same
 [GitHub release](https://github.com/HryGan404/wcenter/releases).
 In the download directory, verify the checksum and install the package.
-This example uses version 0.1.1.
+This example uses version 0.2.0.
 
 ```bash
-sha256sum -c SHA256SUMS && sudo apt install ./wcenter_0.1.1_amd64.deb
+sha256sum -c SHA256SUMS && sudo apt install ./wcenter_0.2.0_amd64.deb
 ```
 
 Start Wcenter from the applications menu or run `wcenter` in a terminal.

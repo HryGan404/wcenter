@@ -1,8 +1,22 @@
 # Changelog
 
-All notable changes to wcenter are recorded in this file.
+All notable changes to Wcenter are recorded in this file.
 
 ## [Unreleased]
+
+## [0.2.0] - 2026-12-17
+
+### Added
+
+- Build Wcenter from source on Windows 11 x64 to center the active window
+  with `Ctrl+Alt+C`, pause or resume from the tray, and enable launch at sign-in.
+  Windows binaries are pending physical acceptance and separate publication.
+
+### Changed
+
+- Use a monochrome application icon and adapt the tray icon to the desktop theme.
+- Display the product name as Wcenter. The `wcenter` command, package name,
+  and installation paths stay the same.
 
 ## [0.1.1] - 2026-12-15
 

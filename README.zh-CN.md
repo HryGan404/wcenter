@@ -46,10 +46,10 @@ cargo +1.85.0 build --locked --release --bin wcenter
 ### Ubuntu X11
 
 从 [GitHub Releases](https://github.com/HryGan404/wcenter/releases) 下载同一版本的
-`.deb` 和 `SHA256SUMS`。在下载目录中校验文件并安装软件包。下面以 0.1.1 为例。
+`.deb` 和 `SHA256SUMS`。在下载目录中校验文件并安装软件包。下面以 0.2.0 为例。
 
 ```bash
-sha256sum -c SHA256SUMS && sudo apt install ./wcenter_0.1.1_amd64.deb
+sha256sum -c SHA256SUMS && sudo apt install ./wcenter_0.2.0_amd64.deb
 ```
 
 从应用菜单启动 Wcenter，或在终端运行 `wcenter`。
