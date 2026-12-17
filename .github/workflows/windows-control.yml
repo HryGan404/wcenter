@@ -1,0 +1,64 @@
+name: Windows control
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows-build:
+    name: Native Windows 11 x64 build and tests
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.85.0
+        with:
+          components: rustfmt, clippy
+      - name: Install pinned WiX 3.14.1
+        shell: pwsh
+        run: ./scripts/install-wix.ps1
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install PyYAML==6.0.2
+      - name: Verify on Windows
+        run: python scripts/verify.py
+      - name: Build Windows executable and MSI
+        shell: bash
+        run: ./scripts/package-windows.sh
+      - name: Windows MSI structure
+        shell: bash
+        run: ./scripts/check-windows-msi.sh
+      - name: Windows artifacts, GUI subsystem, and hashes
+        shell: bash
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
+          dist="$PWD/dist"
+          python3 ./scripts/check-windows-artifacts.py \
+            --dist "$dist" \
+            --version "$version" \
+            --check-cli
+      - name: Windows MSI lifecycle
+        shell: pwsh
+        run: ./scripts/windows-msi-integration.ps1
+      - name: Tracked files contain no Unix artifacts or generated files
+        shell: bash
+        run: |
+          if git ls-files | grep -E '(^|/)(__pycache__|.*\.pyc)$'; then
+            echo "generated Python files are tracked" >&2
+            exit 1
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-build-internal
+          path: |
+            dist/wcenter-*-windows-x64.exe
+            dist/wcenter-*-windows-x64.msi
+            dist/windows-x64-SHA256SUMS
+            dist/windows-x64-build.json
+            target/windows-msi-integration/*.log
+          if-no-files-found: error

@@ -3,8 +3,12 @@ name = "wcenter"
 version = "0.1.1"
 edition = "2024"
 rust-version = "1.85"
-description = "Center the current X11 window with a fixed trigger"
+description = "Center the current window on Windows 11 and Ubuntu X11 with Ctrl+Alt+C, without resizing it."
 license = "MIT"
+default-run = "wcenter"
+
+[features]
+windows-test-runtime = []
 
 [[bin]]
 name = "wcenter"
@@ -14,12 +18,42 @@ path = "src/main.rs"
 name = "wcenter"
 path = "src/lib.rs"
 
+[build-dependencies]
+embed-manifest = "1.5"
+
 [dependencies]
-dbus = "0.9"
-libc = "0.2"
 thiserror = "2"
-x11rb = { version = "0.13", features = ["randr"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 appindicator3 = "0.3"
+dbus = "0.9"
 gtk = "0.18"
+libc = "0.2"
+x11rb = { version = "0.13", features = ["randr"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+    "Win32_System_IO",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Pipes",
+    "Win32_System_Registry",
+    "Win32_System_RemoteDesktop",
+    "Win32_System_SystemServices",
+    "Win32_System_Threading",
+    "Win32_System_Time",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[[bin]]
+name = "wcenter-installer"
+path = "src/bin/wcenter-installer.rs"

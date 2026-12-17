@@ -62,7 +62,7 @@ pub enum X11Error {
 
 impl From<X11Error> for SystemError {
     fn from(value: X11Error) -> Self {
-        SystemError::X11(value.to_string())
+        SystemError::WindowSystem(value.to_string())
     }
 }
 
@@ -395,7 +395,7 @@ impl X11WindowSystem {
         let eligibility = self.eligibility(window)?;
         let (client, frame_extents, outer) = self.window_geometry(window)?;
         Ok(Some(CurrentWindow {
-            window,
+            window: window as usize,
             eligibility,
             client_geometry: client,
             outer_geometry: outer,
@@ -453,7 +453,7 @@ impl WindowSystem for X11WindowSystem {
         };
         if self.owns_window(window) {
             return Ok(Some(CurrentWindow {
-                window,
+                window: window as usize,
                 eligibility: Eligibility::Ineligible(SkipReason::SelfWindow),
                 client_geometry: Rect {
                     x: 0,
@@ -478,7 +478,9 @@ impl WindowSystem for X11WindowSystem {
             .map_err(SystemError::from)
     }
 
-    fn move_window_keep_size(&self, window: Window, target: MoveTarget) -> Result<(), SystemError> {
+    fn move_window_keep_size(&self, window: usize, target: MoveTarget) -> Result<(), SystemError> {
+        let window = Window::try_from(window)
+            .map_err(|_| SystemError::WindowSystem("invalid X11 window ID".into()))?;
         let event = move_resize_event(window, self.atoms.move_resize_window, target);
         self.connection
             .send_event(
@@ -1682,6 +1684,14 @@ mod tests {
 
         set_cardinal(&connection, root, atoms.current_desktop, &[1]);
         set_cardinal(&connection, root, atoms.number_of_desktops, &[2]);
+        connection
+            .delete_property(
+                root,
+                intern(&connection, "_GTK_WORKAREAS_D1").expect("intern GTK desktop 1"),
+            )
+            .expect("delete GTK desktop work area")
+            .check()
+            .expect("GTK desktop work area deleted");
         let system = X11WindowSystem {
             connection,
             root,
@@ -2017,6 +2027,26 @@ mod tests {
         LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
+    fn subscribe_to_root_move_messages(
+        connection: &RustConnection,
+        root: Window,
+        window_manager_owns_redirect: bool,
+    ) {
+        let mask = if window_manager_owns_redirect {
+            EventMask::SUBSTRUCTURE_NOTIFY
+        } else {
+            EventMask::SUBSTRUCTURE_REDIRECT
+        };
+        connection
+            .change_window_attributes(
+                root,
+                &x11rb::protocol::xproto::ChangeWindowAttributesAux::new().event_mask(mask),
+            )
+            .expect("subscribe to root move messages")
+            .check()
+            .expect("root event subscription accepted");
+    }
+
     fn set_minimal_ewmh_root(connection: &RustConnection, root: Window, atoms: &Atoms) {
         let supported = intern(connection, "_NET_SUPPORTED").expect("intern supported");
         set_property32(
@@ -2213,7 +2243,7 @@ mod tests {
                 .expect("first snapshot")
                 .expect("window")
                 .window,
-            first
+            first as usize
         );
 
         set_cardinal(&client, system.root, system.atoms.current_desktop, &[1]);
@@ -2256,7 +2286,7 @@ mod tests {
                 .expect("second snapshot")
                 .expect("window")
                 .window,
-            second
+            second as usize
         );
 
         client
@@ -2333,7 +2363,7 @@ mod tests {
         let target = crate::application::center(work_area.rect, snapshot.outer_geometry);
         system
             .move_window_keep_size(
-                window,
+                window as usize,
                 MoveTarget {
                     outer_x: target.x,
                     outer_y: target.y,
@@ -2385,15 +2415,7 @@ mod tests {
         let atoms = Atoms::intern(&client).expect("intern EWMH atoms");
         set_minimal_ewmh_root(&client, root, &atoms);
         let window = make_managed_normal_window(&client, root, &atoms, 20, 30, 700, 1_200);
-        client
-            .change_window_attributes(
-                root,
-                &x11rb::protocol::xproto::ChangeWindowAttributesAux::new()
-                    .event_mask(EventMask::SUBSTRUCTURE_REDIRECT),
-            )
-            .expect("subscribe to root move messages")
-            .check()
-            .expect("root event subscription accepted");
+        subscribe_to_root_move_messages(&client, root, true);
         set_property32(
             &client,
             root,
@@ -2423,7 +2445,7 @@ mod tests {
         };
         let service = crate::application::ApplicationService::new(
             system,
-            crate::autostart::XdgAutostart::from_parts(
+            crate::platforms::linux::autostart::XdgAutostart::from_parts(
                 std::env::temp_dir().join("wcenter-x11-test-autostart.desktop"),
                 std::env::current_exe().expect("current test executable"),
             ),
@@ -2517,15 +2539,7 @@ mod tests {
             intern(&client, "_GTK_WORKAREAS_D0").expect("intern GTK desktop 0"),
             &[70, 27, 1_210, 997],
         );
-        client
-            .change_window_attributes(
-                root,
-                &x11rb::protocol::xproto::ChangeWindowAttributesAux::new()
-                    .event_mask(EventMask::SUBSTRUCTURE_REDIRECT),
-            )
-            .expect("subscribe to root move messages")
-            .check()
-            .expect("root event subscription accepted");
+        subscribe_to_root_move_messages(&client, root, true);
         client.sync().expect("publish Weixin fixture");
         let system = X11WindowSystem {
             connection,
@@ -2536,7 +2550,7 @@ mod tests {
         };
         let service = crate::application::ApplicationService::new(
             system,
-            crate::autostart::XdgAutostart::from_parts(
+            crate::platforms::linux::autostart::XdgAutostart::from_parts(
                 std::env::temp_dir().join("wcenter-x11-weixin-autostart.desktop"),
                 std::env::current_exe().expect("current test executable"),
             ),
@@ -2996,15 +3010,7 @@ mod tests {
         let atoms = Atoms::intern(&connection).expect("intern EWMH atoms");
         set_minimal_ewmh_root(&client, root, &atoms);
         let window = make_managed_normal_window(&client, root, &atoms, 50, 60, 500, 300);
-        client
-            .change_window_attributes(
-                root,
-                &x11rb::protocol::xproto::ChangeWindowAttributesAux::new()
-                    .event_mask(EventMask::SUBSTRUCTURE_REDIRECT),
-            )
-            .expect("subscribe to root move messages")
-            .check()
-            .expect("root event subscription accepted");
+        subscribe_to_root_move_messages(&client, root, true);
         set_property32(
             &client,
             root,
@@ -3052,7 +3058,7 @@ mod tests {
         );
         system
             .move_window_keep_size(
-                window,
+                window as usize,
                 MoveTarget {
                     outer_x: target.x,
                     outer_y: target.y,
@@ -3086,15 +3092,7 @@ mod tests {
         let atoms = Atoms::intern(&client).expect("intern EWMH atoms");
         set_minimal_ewmh_root(&client, root, &atoms);
 
-        client
-            .change_window_attributes(
-                root,
-                &x11rb::protocol::xproto::ChangeWindowAttributesAux::new()
-                    .event_mask(EventMask::SUBSTRUCTURE_REDIRECT),
-            )
-            .expect("subscribe to root move messages")
-            .check()
-            .expect("root event subscription accepted");
+        subscribe_to_root_move_messages(&client, root, true);
 
         let normal = make_managed_normal_window(&client, root, &atoms, 100, 120, 400, 300);
         set_property32(
@@ -3129,7 +3127,7 @@ mod tests {
         };
         let service = crate::application::ApplicationService::new(
             system,
-            crate::autostart::XdgAutostart::from_parts(
+            crate::platforms::linux::autostart::XdgAutostart::from_parts(
                 std::env::temp_dir().join("wcenter-x11-acceptance-autostart.desktop"),
                 std::env::current_exe().expect("current test executable"),
             ),
@@ -3200,7 +3198,7 @@ mod tests {
                     .expect("ineligible Trigger is a successful skip"),
                 crate::application::Response::Skipped(
                     crate::application::TriggerSkip::IneligibleWindow {
-                        window: normal,
+                        window: normal as usize,
                         reason: expected,
                     }
                 )
@@ -3226,7 +3224,7 @@ mod tests {
                     .expect("special window is a successful skip"),
                 crate::application::Response::Skipped(
                     crate::application::TriggerSkip::IneligibleWindow {
-                        window: normal,
+                        window: normal as usize,
                         reason: expected,
                     }
                 )

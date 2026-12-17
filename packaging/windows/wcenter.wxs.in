@@ -1,0 +1,109 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi"
+     xmlns:util="http://schemas.microsoft.com/wix/UtilExtension">
+  <Product
+      Id="*"
+      Name="Wcenter"
+      Language="1033"
+      Version="@WCENTER_VERSION@"
+      Manufacturer="Wcenter"
+      UpgradeCode="{B9A48328-A055-4D67-B47A-A49471D9FA0E}">
+    <Package
+        Id="*"
+        InstallerVersion="500"
+        Compressed="yes"
+        InstallScope="perUser"
+        InstallPrivileges="limited"
+        Platform="x64"
+        Description="Wcenter #{WindowsBuild}" />
+
+    <MajorUpgrade
+        DowngradeErrorMessage="A newer Wcenter version is already installed."
+        AllowSameVersionUpgrades="yes" />
+    <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
+
+    <Property Id="ARPPRODUCTICON" Value="WcenterIcon" />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/HryGan404/wcenter" />
+    <Property Id="WIXUI_INSTALLDIR" Value="INSTALLFOLDER" />
+    <Property Id="WIX_UPGRADE_DETECTED" Secure="yes" />
+    <Property Id="UPGRADINGPRODUCTCODE" Secure="yes" />
+
+    <Icon Id="WcenterIcon" SourceFile="@WCENTER_EXE@" />
+    <Binary Id="WcenterInstallerExe" SourceFile="@WCENTER_INSTALLER_HELPER@" />
+
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="LocalAppDataFolder">
+        <Directory Id="ProgramsFolder" Name="Programs">
+          <Directory Id="INSTALLFOLDER" Name="wcenter" />
+        </Directory>
+      </Directory>
+      <Directory Id="ProgramMenuFolder">
+        <Directory Id="WcenterMenuFolder" Name="Wcenter" />
+      </Directory>
+    </Directory>
+    <DirectoryRef Id="INSTALLFOLDER">
+      <Component Id="WcenterExecutable" Guid="{60C1B607-CF40-4A05-B314-668C02AF0132}" Win64="yes">
+        <File
+            Id="WcenterExe"
+            Source="@WCENTER_EXE@"
+            Vital="yes"
+            Name="wcenter.exe" />
+        <RegistryValue Root="HKCU" Key="Software\wcenter" Name="install-dir"
+            Type="string" Value="[INSTALLFOLDER]" KeyPath="yes" />
+        <RemoveFolder Id="RemoveInstallFolder" On="uninstall" />
+        <RemoveFolder Id="RemoveProgramsFolder" Directory="ProgramsFolder" On="uninstall" />
+      </Component>
+    </DirectoryRef>
+
+    <DirectoryRef Id="WcenterMenuFolder">
+      <Component Id="WcenterStartMenu" Guid="*" Win64="yes">
+        <Shortcut
+            Id="WcenterStartShortcut"
+            Name="Wcenter"
+            Description="Center the current window"
+            Target="[INSTALLFOLDER]wcenter.exe"
+            WorkingDirectory="INSTALLFOLDER" />
+        <RemoveFolder Id="RemoveWcenterStartMenuFolder" On="uninstall" />
+        <RegistryValue
+            Root="HKCU"
+            Key="Software\wcenter"
+            Name="start-menu"
+            Type="integer"
+            Value="1"
+            KeyPath="yes" />
+      </Component>
+    </DirectoryRef>
+
+    <Feature Id="ProductFeature" Title="Wcenter" Level="1" Display="expand">
+      <ComponentRef Id="WcenterExecutable" />
+      <ComponentRef Id="WcenterStartMenu" />
+    </Feature>
+
+    <CustomAction
+        Id="StopResidentBeforeInstall"
+        BinaryKey="WcenterInstallerExe"
+        ExeCommand="--action stop-daemon --install-dir &quot;[INSTALLFOLDER].&quot;"
+        Execute="immediate"
+        Return="check" />
+    <CustomAction
+        Id="CleanManagedAutostart"
+        BinaryKey="WcenterInstallerExe"
+        ExeCommand="--action clean-autostart --install-dir &quot;[INSTALLFOLDER].&quot;"
+        Execute="immediate"
+        Return="check" />
+
+    <InstallExecuteSequence>
+      <Custom Action="StopResidentBeforeInstall" Before="InstallValidate">
+        <![CDATA[REMOVE = "" OR REMOVE = "ALL" OR UPGRADINGPRODUCTCODE OR WIX_UPGRADE_DETECTED]]>
+      </Custom>
+      <Custom Action="CleanManagedAutostart" Before="RemoveFiles">
+        <![CDATA[REMOVE = "ALL" AND NOT UPGRADINGPRODUCTCODE]]>
+      </Custom>
+    </InstallExecuteSequence>
+
+    <UI>
+      <UIRef Id="WixUI_Minimal" />
+      <Error Id="1722">Setup stopped during [2]. If Wcenter is running, choose Quit from its tray menu or run "wcenter quit". Wait for Wcenter to exit, then retry setup. If the problem continues, check the installer log.</Error>
+    </UI>
+  </Product>
+</Wix>

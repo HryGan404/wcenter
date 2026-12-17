@@ -101,7 +101,7 @@ pub fn control_call<W: WindowSystem>(
         .to_string();
     let request = request_from_member(&member)?;
     let response = service.request(request).inspect_err(|error| {
-        service.diagnostics().dbus_error(&error.to_string());
+        service.diagnostics().control_error(&error.to_string());
     })?;
     Ok(render_response(message, response))
 }
@@ -223,7 +223,7 @@ where
 mod tests {
     use super::*;
     use crate::application::Rect;
-    use crate::autostart::{Autostart, AutostartError};
+    use crate::platforms::linux::autostart::{Autostart, AutostartError};
     use crate::system::{
         CurrentWindow, MoveTarget, SystemError, WorkAreaCandidate, WorkAreaSnapshot, WorkAreaSource,
     };
@@ -253,7 +253,7 @@ mod tests {
 
     impl WindowSystem for NoopWindowSystem {
         fn snapshot_current_window(&self) -> Result<Option<CurrentWindow>, SystemError> {
-            Err(SystemError::X11("unexpected Trigger".into()))
+            Err(SystemError::WindowSystem("unexpected Trigger".into()))
         }
 
         fn work_areas(&self) -> Result<WorkAreaSnapshot, SystemError> {
@@ -276,10 +276,10 @@ mod tests {
 
         fn move_window_keep_size(
             &self,
-            _window: u32,
+            _window: usize,
             _target: MoveTarget,
         ) -> Result<(), SystemError> {
-            Err(SystemError::X11("unexpected move".into()))
+            Err(SystemError::WindowSystem("unexpected move".into()))
         }
     }
 

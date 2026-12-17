@@ -7,8 +7,62 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
+  windows-build:
+    name: Windows build (internal)
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+      - uses: dtolnay/rust-toolchain@1.85.0
+        with:
+          components: rustfmt, clippy
+      - name: Install pinned WiX 3.14.1
+        shell: pwsh
+        run: ./scripts/install-wix.ps1
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install PyYAML==6.0.2
+      - name: Verify on Windows
+        run: python scripts/verify.py
+      - name: Build Windows executable and MSI
+        shell: bash
+        run: ./scripts/package-windows.sh
+      - name: Windows MSI structure
+        shell: bash
+        run: ./scripts/check-windows-msi.sh
+      - name: Windows artifacts, GUI subsystem, and hashes
+        shell: bash
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
+          dist="$PWD/dist"
+          python3 ./scripts/check-windows-artifacts.py \
+            --dist "$dist" \
+            --version "$version" \
+            --check-cli
+      - name: Windows MSI lifecycle
+        shell: pwsh
+        run: ./scripts/windows-msi-integration.ps1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-build-internal
+          path: |
+            dist/wcenter-*-windows-x64.exe
+            dist/wcenter-*-windows-x64.msi
+            dist/windows-x64-SHA256SUMS
+            dist/windows-x64-build.json
+          if-no-files-found: error
+
   build:
+    name: Linux Supported release
     runs-on: ubuntu-22.04
     environment: release
     permissions:
@@ -22,6 +76,13 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y dbus-x11 desktop-file-utils libayatana-appindicator3-dev libgtk-3-dev libx11-dev x11-utils xdotool xvfb
       - name: Validate release version and notes
         run: ./scripts/check-release-version.sh
+      - name: Resolve Windows physical acceptance gate
+        id: windows-acceptance
+        run: |
+          python3 ./scripts/windows-release.py blocked-notes dist/release-notes.md
+          python3 ./scripts/windows-release.py validate-support-wording --promoted internal
+          platform_notes=dist/release-notes.md
+          printf 'platform_notes=%s\n' "$platform_notes" >> "$GITHUB_OUTPUT"
       - run: cargo fmt --check
       - run: cargo clippy --all-targets --locked -- -D warnings
       - name: Build release binary
@@ -57,7 +118,7 @@ jobs:
           path: |
             dist/wcenter_*_amd64.deb
             dist/SHA256SUMS
-            dist/release-notes.md
+            ${{ steps.windows-acceptance.outputs.platform_notes }}
           include-hidden-files: true
           if-no-files-found: error
 
@@ -72,13 +133,36 @@ jobs:
         with:
           name: wcenter-release
           path: dist
-      - name: Create GitHub Release
+      - name: Publish or verify immutable Linux Release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "${GITHUB_REF_NAME}" \
-            dist/wcenter_*_amd64.deb \
-            dist/SHA256SUMS \
-            --verify-tag \
-            --title "wcenter ${GITHUB_REF_NAME#v}" \
-            --notes-file dist/release-notes.md
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
+          deb="dist/wcenter_${version}_amd64.deb"
+          test -f "$deb"
+          test -f dist/SHA256SUMS
+          if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
+            existing_dir=$(mktemp -d)
+            gh release download "${GITHUB_REF_NAME}" \
+              --pattern "wcenter_*_amd64.deb" \
+              --pattern "SHA256SUMS" \
+              --dir "$existing_dir"
+            gh release view "${GITHUB_REF_NAME}" --json assets \
+              --jq '.assets[].name' >/tmp/linux-release-assets.txt
+            python3 ./scripts/windows-release.py verify-release-assets \
+              --kind linux \
+              --local-dir dist \
+              --remote-dir "$existing_dir" \
+              --remote-names /tmp/linux-release-assets.txt
+            existing_notes=$(mktemp)
+            gh release view "${GITHUB_REF_NAME}" --json body --jq .body > "$existing_notes"
+            python3 ./scripts/windows-release.py blocked-notes "$existing_notes"
+            gh release edit "${GITHUB_REF_NAME}" --notes-file "$existing_notes"
+          else
+            gh release create "${GITHUB_REF_NAME}" \
+              "$deb" \
+              dist/SHA256SUMS \
+              --verify-tag \
+              --title "wcenter ${GITHUB_REF_NAME#v}" \
+              --notes-file dist/release-notes.md
+          fi

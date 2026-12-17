@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CurrentWindow {
-    pub window: u32,
+    pub window: usize,
     pub eligibility: Eligibility,
     pub client_geometry: Rect,
     pub outer_geometry: Rect,
@@ -27,14 +27,135 @@ pub enum Eligibility {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct NativeWindowFacts {
+    pub current_process: bool,
+    pub visible: bool,
+    pub cloaked: bool,
+    pub top_level: bool,
+    pub nonzero_size: bool,
+    pub minimized: bool,
+    pub maximized: bool,
+    pub outer_frame: Option<Rect>,
+    pub monitor: Option<Rect>,
+    pub owned: bool,
+    pub tool_window: bool,
+    pub no_activate: bool,
+    pub dialog: bool,
+    pub shell_surface: bool,
+    pub same_session: bool,
+    pub integrity: IntegrityRelation,
+}
+
+impl NativeWindowFacts {
+    pub const APPLICATION: Self = Self {
+        current_process: false,
+        visible: true,
+        cloaked: false,
+        top_level: true,
+        nonzero_size: true,
+        minimized: false,
+        maximized: false,
+        outer_frame: None,
+        monitor: None,
+        owned: false,
+        tool_window: false,
+        no_activate: false,
+        dialog: false,
+        shell_surface: false,
+        same_session: true,
+        integrity: IntegrityRelation::Equal,
+    };
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum IntegrityRelation {
+    #[default]
+    Equal,
+    TargetHigher,
+    TargetLower,
+    Unknown,
+}
+
+pub fn classify_application(facts: &NativeWindowFacts) -> Eligibility {
+    if facts.current_process {
+        Eligibility::Ineligible(SkipReason::SelfWindow)
+    } else if !facts.visible {
+        Eligibility::Ineligible(SkipReason::Hidden)
+    } else if facts.cloaked {
+        Eligibility::Ineligible(SkipReason::Cloaked)
+    } else if !facts.top_level {
+        Eligibility::Ineligible(SkipReason::NonNormalType)
+    } else if !facts.nonzero_size {
+        Eligibility::Ineligible(SkipReason::EmptyGeometry)
+    } else if facts.minimized {
+        Eligibility::Ineligible(SkipReason::Minimized)
+    } else if facts.maximized {
+        Eligibility::Ineligible(SkipReason::Maximized)
+    } else if fullscreen_frame(facts.outer_frame, facts.monitor) {
+        Eligibility::Ineligible(SkipReason::Fullscreen)
+    } else if facts.shell_surface {
+        Eligibility::Ineligible(SkipReason::ShellSurface)
+    } else if facts.owned {
+        Eligibility::Ineligible(SkipReason::Owned)
+    } else if facts.dialog {
+        Eligibility::Ineligible(SkipReason::Dialog)
+    } else if facts.tool_window {
+        Eligibility::Ineligible(SkipReason::Utility)
+    } else if facts.no_activate {
+        Eligibility::Ineligible(SkipReason::NoActivate)
+    } else if !facts.same_session {
+        Eligibility::Ineligible(SkipReason::DifferentSession)
+    } else if matches!(
+        facts.integrity,
+        IntegrityRelation::TargetHigher | IntegrityRelation::Unknown
+    ) {
+        Eligibility::Ineligible(SkipReason::PermissionRestricted)
+    } else {
+        Eligibility::Eligible
+    }
+}
+
+const FULLSCREEN_TOLERANCE: i64 = 1;
+
+/// A window is fullscreen only when all four DWM visible-frame edges are
+/// within one pixel of one Display's `rcMonitor`.
+///
+/// This deliberately does not consult `rcWork` or the window style: an
+/// auto-hidden taskbar must not hide a real fullscreen window. A window larger
+/// than or spanning a Display exceeds the near-exact tolerance and is therefore
+/// not classified as fullscreen.
+fn fullscreen_frame(window: Option<Rect>, monitor: Option<Rect>) -> bool {
+    let (Some(window), Some(monitor)) = (window, monitor) else {
+        return false;
+    };
+    let left = i64::from(window.x) - i64::from(monitor.x);
+    let top = i64::from(window.y) - i64::from(monitor.y);
+    let right = (i64::from(window.x) + i64::from(window.width))
+        - (i64::from(monitor.x) + i64::from(monitor.width));
+    let bottom = (i64::from(window.y) + i64::from(window.height))
+        - (i64::from(monitor.y) + i64::from(monitor.height));
+    [left, top, right, bottom]
+        .into_iter()
+        .all(|offset| offset.abs() <= FULLSCREEN_TOLERANCE)
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SkipReason {
     SelfWindow,
     NotInClientList,
     NotMapped,
     Hidden,
+    Minimized,
     Maximized,
+    Cloaked,
+    EmptyGeometry,
     Fullscreen,
     Dialog,
+    Owned,
+    NoActivate,
+    ShellSurface,
+    DifferentSession,
+    PermissionRestricted,
     Desktop,
     Dock,
     Toolbar,
@@ -61,6 +182,7 @@ pub struct WorkAreaCandidate {
 pub enum WorkAreaSource {
     GtkPerDesktop,
     NetCurrentDesktop,
+    WindowsMonitor,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -112,7 +234,7 @@ pub struct MoveTarget {
 #[derive(Debug, thiserror::Error)]
 pub enum SystemError {
     #[error("{0}")]
-    X11(String),
+    WindowSystem(String),
 }
 
 /// The effects needed by the application service. Implementations must not
@@ -120,7 +242,7 @@ pub enum SystemError {
 pub trait WindowSystem {
     fn snapshot_current_window(&self) -> Result<Option<CurrentWindow>, SystemError>;
     fn work_areas(&self) -> Result<WorkAreaSnapshot, SystemError>;
-    fn move_window_keep_size(&self, window: u32, target: MoveTarget) -> Result<(), SystemError>;
+    fn move_window_keep_size(&self, window: usize, target: MoveTarget) -> Result<(), SystemError>;
 }
 
 impl<T> WindowSystem for Arc<T>
@@ -135,7 +257,7 @@ where
         (**self).work_areas()
     }
 
-    fn move_window_keep_size(&self, window: u32, target: MoveTarget) -> Result<(), SystemError> {
+    fn move_window_keep_size(&self, window: usize, target: MoveTarget) -> Result<(), SystemError> {
         (**self).move_window_keep_size(window, target)
     }
 }

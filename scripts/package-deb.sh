@@ -42,6 +42,7 @@ find "$staging" -type d -exec chmod 0755 {} +
 
 install -Dm755 "$repo_root/target/release/wcenter" "$staging/usr/bin/wcenter"
 install -Dm644 "$repo_root/packaging/wcenter.desktop" "$staging/usr/share/applications/wcenter.desktop"
+install -Dm644 -t "$staging/usr/share/icons/hicolor/scalable/apps" "$repo_root"/packaging/icons/wcenter*-symbolic.svg
 install -Dm644 "$repo_root/README.md" "$staging/usr/share/doc/wcenter/README.md"
 install -Dm644 "$repo_root/README.zh-CN.md" "$staging/usr/share/doc/wcenter/README.zh-CN.md"
 install -Dm644 "$repo_root/LICENSE" "$staging/usr/share/doc/wcenter/LICENSE"
@@ -59,7 +60,7 @@ Section: utils
 Priority: optional
 Homepage: https://github.com/HryGan404/wcenter
 Description: Center the current X11 window with a fixed shortcut
- wcenter centers the current X11 window in its usable Work area without
+ Wcenter centers the current X11 window in its usable Work area without
  resizing it. It provides a fixed Ctrl+Alt+C Trigger, Pause/Resume,
  desktop-session Autostart, and a StatusNotifier tray when available.
 EOF

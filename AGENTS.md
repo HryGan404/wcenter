@@ -1,13 +1,22 @@
-## Agent skills
+# wcenter
 
-### Issue tracker
+## Development
 
-Issues and specs for this repo live as GitHub issues. See `docs/agents/issue-tracker.md`.
+- Use the relevant GitHub issue for requirements and acceptance criteria.
+  Treat completed issues as history. Flag differences between requested and observed behavior.
+- Run `scripts/verify.py` for local checks. See `docs/verification.md` for host setup
+  and the relevant workflow in `.github/workflows/` for CI failures.
+- For packaging or publication, follow `docs/releasing.md`.
 
-### Triage labels
+## Documentation
 
-Use the five canonical labels: `needs-triage`, `needs-info`, `ready-for-agent`, `ready-for-human`, and `wontfix`. See `docs/agents/triage-labels.md`.
+- Use `GLOSSARY.md` for product terminology. Add only lasting domain distinctions.
+- For architecture changes, read the relevant decisions in `docs/adr/`.
+  Cite conflicting decisions and explain the trade-off. Link replacements in both directions.
+- Update affected guidance only. Keep both READMEs aligned when user instructions change.
+  Link to scripts for verification steps. Keep feature specs and progress in issues.
 
-### Domain docs
+## GitHub
 
-Single-context domain documentation uses a root `GLOSSARY.md` and `docs/adr/`. See `docs/agents/domain.md`.
+- For issue operations and dependencies, follow `docs/agents/issue-tracker.md`.
+- For triage, choose labels from `docs/agents/triage-labels.md`.

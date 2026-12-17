@@ -7,11 +7,11 @@ use x11rb::connection::Connection;
 use x11rb::protocol::Event;
 
 use crate::application::{ApplicationService, Request};
-use crate::autostart::XdgAutostart;
-use crate::control::{self, Ownership};
-use crate::logging::Diagnostics;
+use crate::platforms::linux::autostart::XdgAutostart;
+use crate::platforms::linux::control::{self, Ownership};
+use crate::platforms::linux::logging::Diagnostics;
+use crate::platforms::linux::x11::{X11Error, X11WindowSystem};
 use crate::system::WindowSystem;
-use crate::x11::{X11Error, X11WindowSystem};
 
 #[derive(Debug, thiserror::Error)]
 pub enum StartupError {
@@ -49,7 +49,7 @@ pub enum Startup {
 pub struct Resident {
     service: Arc<ApplicationService<Arc<X11WindowSystem>>>,
     connection: dbus::ffidisp::Connection,
-    _tray: Option<crate::tray::TrayRuntime<Arc<X11WindowSystem>>>,
+    _tray: Option<crate::platforms::linux::tray::TrayRuntime<Arc<X11WindowSystem>>>,
 }
 
 impl Resident {
@@ -78,12 +78,13 @@ impl Drop for Resident {
 /// Ownership acquisition is intentionally first. A duplicate process must
 /// not touch X11 or the Trigger.
 pub fn start() -> Result<Startup, StartupFailure> {
-    let diagnostics = Arc::new(crate::logging::FileDiagnostics::from_environment());
+    let diagnostics =
+        Arc::new(crate::platforms::linux::logging::FileDiagnostics::from_environment());
     let connection = match control::acquire_singleton_name() {
         Ok(Ownership::AlreadyRunning) => return Ok(Startup::AlreadyRunning),
         Ok(Ownership::Acquired(connection)) => connection,
         Err(error) => {
-            diagnostics.dbus_error(&error.to_string());
+            diagnostics.control_error(&error.to_string());
             return Err(StartupFailure {
                 error: StartupError::Control(error),
                 diagnosed: true,
@@ -96,7 +97,7 @@ pub fn start() -> Result<Startup, StartupFailure> {
             if matches!(error, X11Error::TriggerConflict) {
                 diagnostics.trigger_registration_failed(&error.to_string());
             } else {
-                diagnostics.x11_error(&error.to_string());
+                diagnostics.window_system_error(&error.to_string());
             }
             return Err(StartupFailure {
                 error: StartupError::X11(error),
@@ -112,8 +113,8 @@ pub fn start() -> Result<Startup, StartupFailure> {
         Arc::clone(&diagnostics),
         Arc::default(),
     ));
-    let host = crate::tray::probe_host_state();
-    let tray = match crate::tray::initialize_with_host_state(
+    let host = crate::platforms::linux::tray::probe_host_state();
+    let tray = match crate::platforms::linux::tray::initialize_with_host_state(
         Arc::clone(&service),
         Arc::clone(&diagnostics),
         host,
@@ -126,7 +127,7 @@ pub fn start() -> Result<Startup, StartupFailure> {
             None
         }
     };
-    if host == crate::tray::HostState::Missing {
+    if host == crate::platforms::linux::tray::HostState::Missing {
         diagnostics
             .diagnostic("warning: StatusNotifier host is unavailable; continuing without tray");
     }
@@ -171,14 +172,14 @@ pub fn run(resident: Resident) -> Result<(), RuntimeFailure> {
                 .member()
                 .is_some_and(|member| !control::is_control_member(&member))
             {
-                service.diagnostics().dbus_error(&format!(
+                service.diagnostics().control_error(&format!(
                     "unsupported control member {:?}",
                     message.member()
                 ));
             }
             let reply = dispatch_control_message(&service, &message);
             if reply.msg_type() == dbus::MessageType::Error {
-                service.diagnostics().dbus_error(&format!(
+                service.diagnostics().control_error(&format!(
                     "control member {:?} returned an error",
                     message.member()
                 ));
@@ -188,7 +189,7 @@ pub fn run(resident: Resident) -> Result<(), RuntimeFailure> {
             }
             resident.connection.send(reply).map_err(|_| {
                 let error = dbus::Error::new_failed("failed to send control reply");
-                service.diagnostics().dbus_error(&error.to_string());
+                service.diagnostics().control_error(&error.to_string());
                 RuntimeFailure {
                     error: RuntimeError::Control(control::ControlError::Dbus(error)),
                     diagnosed: true,
@@ -261,7 +262,9 @@ fn process_trigger_event<W: WindowSystem>(
     let trigger = match result {
         Ok(trigger) => trigger,
         Err(error) => {
-            service.diagnostics().x11_error(&error.to_string());
+            service
+                .diagnostics()
+                .window_system_error(&error.to_string());
             return;
         }
     };
@@ -275,8 +278,8 @@ fn process_trigger_event<W: WindowSystem>(
 mod tests {
     use super::*;
     use crate::application::{Rect, Response};
-    use crate::autostart::{Autostart, AutostartError};
-    use crate::logging::Diagnostics;
+    use crate::platforms::linux::autostart::{Autostart, AutostartError};
+    use crate::platforms::linux::logging::Diagnostics;
     use crate::system::{
         CurrentWindow, MoveTarget, SystemError, WindowSystem, WorkAreaCandidate, WorkAreaSnapshot,
         WorkAreaSource,
@@ -325,7 +328,7 @@ mod tests {
 
         fn move_window_keep_size(
             &self,
-            _window: u32,
+            _window: usize,
             _target: MoveTarget,
         ) -> Result<(), SystemError> {
             Ok(())
@@ -392,12 +395,13 @@ mod tests {
         let error = X11Error::Operation("allow-events probe failure".into());
         let captured = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
         let messages = std::sync::Arc::clone(&captured);
-        let sink: crate::logging::DiagnosticSink = std::sync::Arc::new(move |message| {
-            messages
-                .lock()
-                .expect("diagnostic capture mutex poisoned")
-                .push(message.to_owned());
-        });
+        let sink: crate::platforms::linux::logging::DiagnosticSink =
+            std::sync::Arc::new(move |message| {
+                messages
+                    .lock()
+                    .expect("diagnostic capture mutex poisoned")
+                    .push(message.to_owned());
+            });
 
         let service = ApplicationService::with_diagnostics(
             NoopWindowSystem,
@@ -429,7 +433,7 @@ mod tests {
         assert_eq!(service.state(), crate::application::RunState::Active);
     }
 
-    struct TestDiagnostics(crate::logging::DiagnosticSink);
+    struct TestDiagnostics(crate::platforms::linux::logging::DiagnosticSink);
 
     impl Diagnostics for TestDiagnostics {
         fn started(&self) {}
@@ -439,12 +443,11 @@ mod tests {
         fn trigger_registered(&self) {}
         fn trigger_registration_failed(&self, _error: &str) {}
         fn trigger_succeeded(&self, _outcome: crate::application::TriggerOutcome) {}
-        fn trigger_skipped(&self, _window: Option<u32>, _reason: &str) {}
-        fn x11_warning(&self, _message: &str) {}
-        fn x11_error(&self, error: &str) {
+        fn trigger_skipped(&self, _window: Option<usize>, _reason: &str) {}
+        fn window_system_error(&self, error: &str) {
             (self.0)(&format!("trigger processing failed: {error}"));
         }
-        fn dbus_error(&self, _error: &str) {}
+        fn control_error(&self, _error: &str) {}
         fn tray_error(&self, _error: &str) {}
         fn autostart_error(&self, _error: &str) {}
     }

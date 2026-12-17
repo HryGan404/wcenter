@@ -1,55 +1,42 @@
 # Wcenter
 
-Wcenter is an X11 desktop utility that centers the Current window without resizing it.
+Use **Wcenter** in the user interface and prose. Keep `wcenter` lowercase in
+commands, package names, file paths, and system identifiers.
 
-## Language
+## Window selection and placement
 
-**Centering**:
-Moving the **Current window** without resizing it so that its outer frame is centered in its target **Work area**.
-_Avoid_: Maximizing, filling, resizing to center
+- **Trigger** — A press of the fixed `Ctrl+Alt+C` shortcut while Wcenter runs.
+- **Foreground window** — The top-level window that has keyboard focus.
+- **Current window** — The foreground window at the instant of the Trigger.
+  If it is ineligible, Wcenter skips the action without selecting another window.
+- **Application window** — A user-facing application window, excluding Wcenter
+  itself, dialogs, tooltips and desktop shell surfaces.
+- **Eligible window** — A normal, visible, movable application window that
+  meets the platform's placement rules. Maximized, minimized and fullscreen
+  windows are excluded.
+- **Logical screen** — The coordinate space in which windows are positioned.
+  It can span multiple displays.
+- **Display** — A physical or virtual output with its own rectangular bounds.
+- **Work area** — The region available to applications after the desktop
+  reserves space for panels, docks or taskbars.
+- **Centering** — Moving the current window so its outer frame is centered
+  in the selected work area, preserving its size.
 
-**Current window**:
-The top-level client reported by `_NET_ACTIVE_WINDOW` when the **Trigger** occurs.
-_Avoid_: Last focused window, most recently used window
+## Session behavior
 
-**Eligible window**:
-A normal, visible, top-level application window that supports being moved.
-_Avoid_: Active window, client window
+- **Pause** — The running process keeps the shortcut registered and ignores
+  Triggers until resumed.
+- **Autostart** — Launching Wcenter when the user signs in to a desktop session.
 
-**Trigger**:
-Pressing the fixed `Ctrl+Alt+C` shortcut while wcenter is running and not in **Pause**.
-_Avoid_: Hotkey, command key
+## Platforms and releases
 
-**Work area**:
-The part of a **Logical screen** available to application windows after desktop panels and docks are excluded.
-_Avoid_: Display area, screen area, full monitor
-
-**Logical screen**:
-The X11 desktop coordinate space in which windows are positioned.
-_Avoid_: Physical monitor, output
-
-**Pause**:
-A wcenter state in which **Trigger** presses are ignored while the core process remains running.
-_Avoid_: Stop, disable, suspend
-
-**Autostart**:
-Starting wcenter automatically when the user's desktop session begins.
-_Avoid_: System service, boot startup
-
-**Release artifact**:
-A downloadable product file or verification manifest attached to a versioned
-GitHub Release. The first release contains one deb and `SHA256SUMS`; an AppImage
-is not yet a **Release artifact**.
-_Avoid_: Build output, download, binary
-
-**Compatibility level**:
-The declared amount of verification for a platform. Supported means Ubuntu 22.04
-x86_64 is the intended platform; package checks and isolated behavior tests
-provide evidence, and physical acceptance tests verify target-machine behavior.
-Best-effort means newer Ubuntu releases may work but are not claimed as verified.
-_Avoid_: Fully compatible, universal support, works everywhere
-
-**Candidate icon**:
-An unreviewed icon preview that is not a **Release artifact** and is not
-installed by a package.
-_Avoid_: Placeholder icon, final icon
+- **Platform** — An operating system and window system served by a distinct
+  set of native Wcenter adapters, such as Linux X11 or Windows.
+- **Compatibility level** — The assurance offered for a platform. Best-effort
+  means compatibility is possible but unverified.
+- **Supported platform** — A platform with published installable artifacts
+  that has passed its required automated and physical checks.
+- **Windows build** — The Windows executable and installer produced by a build.
+  Build success alone does not establish platform support.
+- **Release artifact** — A product file or verification manifest published
+  on a versioned GitHub Release for a supported platform.

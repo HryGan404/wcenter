@@ -1,7 +1,9 @@
 # Releasing wcenter
 
-A `v<semver>` tag whose version exactly matches `Cargo.toml`
-publishes `wcenter_<version>_amd64.deb`, accompanied by `SHA256SUMS`.
+A `v<semver>` tag whose version exactly matches `Cargo.toml` publishes the
+Supported Linux release, `wcenter_<version>_amd64.deb`, accompanied by
+`SHA256SUMS`. Windows builds use a separate promotion workflow after physical
+acceptance. The tag-triggered Linux Release does not wait for that build.
 
 ## Compatibility
 
@@ -67,9 +69,13 @@ For each release:
 
 The release workflow rebuilds from the locked inputs on Ubuntu 22.04, runs the
 same checks, installs and executes the deb, creates `SHA256SUMS`, and only then
-creates the GitHub Release. It never overwrites an existing Release. If the tag,
-crate version, README download example, or changelog section disagree, the
-workflow fails before publishing.
+creates the GitHub Release. If the Release already exists, the workflow verifies
+that its asset set is exactly the version-matched Linux deb and `SHA256SUMS`
+(optionally `release-notes.md`), and that downloaded files and checksums match
+the local build. Extra assets, including another version's deb, fail the
+workflow. It never replaces Linux assets. If the tag, crate version, README
+download example, or changelog section disagree, the workflow fails before
+publishing.
 
 Users install the deb with:
 
@@ -80,6 +86,47 @@ wcenter --version
 
 The hosted `ubuntu-22.04` runner is deprecated by GitHub. It is currently usable
 but must be replaced before GitHub's 2027-04-17 retirement date.
+
+## Windows packaging checks
+
+Run [host verification](verification.md) before packaging. Native Windows CI
+builds the candidate in `dist/` and runs the CLI checks on that executable.
+WiX generates a new ProductCode for every build. The lifecycle test installs
+a separate fixture from `target/windows-msi-integration/first/`, upgrades to the
+candidate, and uninstalls it. It requires a clean, disposable Windows profile.
+The fixture build must leave the candidate hash unchanged.
+
+## Windows promotion
+
+The same tag workflow also creates an internal Windows build from
+`windows-build-internal`, but never attaches that build to the tag Release. The
+Linux Release job and publisher do not depend on the Windows job succeeding.
+
+After a human completes
+[the physical acceptance matrix](windows-11-physical-acceptance.md), commit the
+completed record to a later `main` commit and dispatch the `Windows promotion`
+workflow with the release tag and repository-relative record path. Update both
+README support sections as part of that promotion change; the workflow refuses
+to publish Windows artifacts unless both READMEs explicitly claim Windows 11
+x64 support. Before acceptance, tag and Windows build workflows refuse public
+support wording and require both READMEs to retain the unverified Windows
+status. The workflow
+selects the latest successful tag-triggered Release run for the dereferenced tag
+commit, downloads its internal Windows artifact, checks the completed record,
+the checksum manifest, and internal build manifest, and only then uploads the
+exe, MSI, checksum manifest, and build manifest to the existing GitHub Release.
+
+The Ubuntu promotion job validates PE and MSI structure and artifact hashes
+offline. Only the native Windows build job executes the candidate.
+
+This second phase is authorized through the protected `release` environment.
+The workflow verifies the tag run's Windows job conclusion and unexpired
+artifact, then uploads Windows assets only when none exist. Re-running it
+verifies the same Windows assets byte-for-byte instead of replacing them, and
+rewrites the Windows section of the release notes idempotently. It never touches
+Linux assets. The internal artifact uses one flat `dist` root for the exe, MSI,
+checksum manifest, and build manifest; promotion downloads it to `dist` so those
+exact names remain stable. Do not run it merely because hosted Windows CI passed.
 
 ## AppImage
 

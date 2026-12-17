@@ -4,7 +4,7 @@
 //! behavior can be tested without a display or system tray host.
 
 use crate::application::{ApplicationService, Request, Response, RunState};
-use crate::logging::{DiagnosticSink, Diagnostics};
+use crate::platforms::linux::logging::{DiagnosticSink, Diagnostics};
 use crate::system::WindowSystem;
 use std::sync::Arc;
 
@@ -133,6 +133,51 @@ pub fn startup_action(host: HostState) -> StartupAction {
     }
 }
 
+const GRAPHITE: &str = "wcenter-graphite-symbolic";
+const WHITE: &str = "wcenter-white-symbolic";
+
+fn tray_icon(menu: &gtk::Menu) -> &'static str {
+    use gtk::prelude::*;
+
+    // Symbolic-aware panels recolor the mask themselves. Other hosts get
+    // the variant matching GTK's normal foreground, including custom themes.
+    let style = menu.style_context();
+    let fg = style
+        .lookup_color("theme_fg_color")
+        .unwrap_or_else(|| style.color(gtk::StateFlags::NORMAL));
+    if 0.299 * fg.red() + 0.587 * fg.green() + 0.114 * fg.blue() > 0.5 {
+        WHITE
+    } else {
+        GRAPHITE
+    }
+}
+
+// A standalone binary has no hicolor installation. Expose both embedded
+// SVGs to the out-of-process StatusNotifier host via IconThemePath.
+fn standalone_icons() -> Result<Option<std::path::PathBuf>, String> {
+    use gtk::prelude::*;
+
+    if gtk::IconTheme::default().is_some_and(|t| t.has_icon(GRAPHITE) && t.has_icon(WHITE)) {
+        return Ok(None);
+    }
+    let dir = gtk::glib::user_cache_dir().join("wcenter/icons");
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    for (name, svg) in [
+        (
+            GRAPHITE,
+            include_bytes!("../../../packaging/icons/wcenter-graphite-symbolic.svg").as_slice(),
+        ),
+        (
+            WHITE,
+            include_bytes!("../../../packaging/icons/wcenter-white-symbolic.svg").as_slice(),
+        ),
+    ] {
+        gtk::glib::file_set_contents(dir.join(format!("{name}.svg")), svg)
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(Some(dir))
+}
+
 /// Owns the indicator and menu for the lifetime of the daemon.
 pub struct TrayRuntime<W>
 where
@@ -141,8 +186,8 @@ where
     service: Arc<ApplicationService<W>>,
     diagnostics: Arc<dyn Diagnostics + Send + Sync>,
     // AppIndicator re-registers with a returning watcher while the indicator is alive.
-    _indicator: appindicator3::Indicator,
-    _menu: gtk::Menu,
+    indicator: appindicator3::Indicator,
+    menu: gtk::Menu,
     pause: gtk::MenuItem,
     autostart: gtk::CheckMenuItem,
     _quit: gtk::MenuItem,
@@ -155,6 +200,12 @@ where
     W: WindowSystem + Send + Sync + 'static,
 {
     pub fn refresh(&self) {
+        use appindicator3::prelude::*;
+
+        let icon = tray_icon(&self.menu);
+        if self.indicator.icon().as_deref() != Some(icon) {
+            self.indicator.set_icon_full(icon, "Wcenter");
+        }
         let callback_effects = TrayCallbackEffects::for_diagnostics(Arc::clone(&self.diagnostics));
         refresh_with_effects(self, &callback_effects);
         self.last_refresh.set(std::time::Instant::now());
@@ -189,7 +240,7 @@ impl TrayCallbackEffects {
     fn for_diagnostics(diagnostics: Arc<dyn Diagnostics + Send + Sync>) -> Self {
         Self {
             diagnostics: TrayDiagnosticSink(diagnostics),
-            stderr: Arc::new(crate::logging::stderr_diagnostic),
+            stderr: Arc::new(crate::platforms::linux::logging::stderr_diagnostic),
         }
     }
 
@@ -350,10 +401,15 @@ where
 
     let indicator = appindicator3::Indicator::new(
         "wcenter",
-        "utilities-terminal",
+        tray_icon(&menu),
         appindicator3::IndicatorCategory::ApplicationStatus,
     );
-    indicator.set_title(Some("wcenter"));
+    match standalone_icons() {
+        Ok(Some(dir)) => indicator.set_icon_theme_path(&dir.to_string_lossy()),
+        Ok(None) => {}
+        Err(error) => callback_effects.error(format!("cannot cache tray icons: {error}")),
+    }
+    indicator.set_title(Some("Wcenter"));
     indicator.set_menu(Some(&menu));
     indicator.set_status(appindicator3::IndicatorStatus::Active);
     indicator_app_ready();
@@ -361,8 +417,8 @@ where
     let runtime = TrayRuntime {
         service,
         diagnostics,
-        _indicator: indicator,
-        _menu: menu,
+        indicator,
+        menu,
         pause,
         autostart,
         _quit: quit,
@@ -380,7 +436,7 @@ fn indicator_app_ready() {
 }
 
 pub fn probe_host_state() -> HostState {
-    let available = crate::control::call_control_on_bus(
+    let available = crate::platforms::linux::control::call_control_on_bus(
         WATCHER_NAME,
         WATCHER_PATH,
         "org.freedesktop.DBus.Properties",
@@ -407,7 +463,7 @@ pub fn probe_host_state() -> HostState {
 mod tests {
     use super::*;
     use crate::application::Rect;
-    use crate::autostart::{Autostart, AutostartError};
+    use crate::platforms::linux::autostart::{Autostart, AutostartError};
     use crate::system::{
         CurrentWindow, MoveTarget, SystemError, WorkAreaCandidate, WorkAreaSnapshot, WorkAreaSource,
     };
@@ -466,7 +522,7 @@ mod tests {
 
         fn move_window_keep_size(
             &self,
-            _window: u32,
+            _window: usize,
             _target: MoveTarget,
         ) -> Result<(), SystemError> {
             Ok(())
@@ -487,10 +543,9 @@ mod tests {
         fn trigger_registered(&self) {}
         fn trigger_registration_failed(&self, _error: &str) {}
         fn trigger_succeeded(&self, _outcome: crate::application::TriggerOutcome) {}
-        fn trigger_skipped(&self, _window: Option<u32>, _reason: &str) {}
-        fn x11_warning(&self, _message: &str) {}
-        fn x11_error(&self, _error: &str) {}
-        fn dbus_error(&self, _error: &str) {}
+        fn trigger_skipped(&self, _window: Option<usize>, _reason: &str) {}
+        fn window_system_error(&self, _error: &str) {}
+        fn control_error(&self, _error: &str) {}
         fn tray_error(&self, error: &str) {
             if self.panic_on_error {
                 panic!("fake diagnostics unavailable");

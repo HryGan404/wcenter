@@ -1,11 +1,19 @@
+#![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
+
 use std::process::ExitCode;
 
+#[cfg(target_os = "linux")]
 use wcenter::application::AutostartRequest;
 use wcenter::cli::{self, Command, ParseError};
-use wcenter::control;
-use wcenter::daemon::{self, Startup};
+#[cfg(target_os = "linux")]
+use wcenter::platforms::native::control;
+#[cfg(target_os = "linux")]
+use wcenter::platforms::native::daemon::{self, Startup};
 
 fn main() -> ExitCode {
+    #[cfg(target_os = "windows")]
+    attach_parent_console();
+
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(ExitCodeValue::InvalidArguments) => ExitCode::from(2),
@@ -14,9 +22,54 @@ fn main() -> ExitCode {
             already_diagnosed,
         }) => {
             if !already_diagnosed {
-                wcenter::logging::diagnostic(&message);
+                report_diagnostic(&message);
             }
             ExitCode::from(1)
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn attach_parent_console() {
+    use std::ptr;
+
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    };
+    use windows_sys::Win32::System::Console::{
+        ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE,
+        STD_OUTPUT_HANDLE, SetStdHandle,
+    };
+
+    // SAFETY: this only attaches to an existing terminal. Explorer/Autostart
+    // launches fail harmlessly and retain the hidden GUI subsystem.
+    unsafe {
+        AttachConsole(ATTACH_PARENT_PROCESS);
+        for handle in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+            let existing = GetStdHandle(handle);
+            if existing.is_null() || existing == INVALID_HANDLE_VALUE {
+                let name = match handle {
+                    STD_INPUT_HANDLE => "CONIN$\0".encode_utf16().collect::<Vec<_>>(),
+                    _ => "CONOUT$\0".encode_utf16().collect::<Vec<_>>(),
+                };
+                let device = CreateFileW(
+                    name.as_ptr(),
+                    if handle == STD_INPUT_HANDLE {
+                        0x8000_0000
+                    } else {
+                        0x4000_0000
+                    },
+                    FILE_SHARE_READ | FILE_SHARE_WRITE,
+                    ptr::null(),
+                    OPEN_EXISTING,
+                    0,
+                    ptr::null_mut(),
+                );
+                if device != INVALID_HANDLE_VALUE {
+                    SetStdHandle(handle, device);
+                }
+            }
         }
     }
 }
@@ -29,14 +82,42 @@ enum ExitCodeValue {
     },
 }
 
-fn run() -> Result<(), ExitCodeValue> {
-    let command = cli::parse(std::env::args_os()).map_err(|ParseError::InvalidArguments| {
-        wcenter::logging::stderr_diagnostic(cli::USAGE);
+#[cfg(target_os = "linux")]
+fn report_diagnostic(message: &str) {
+    wcenter::platforms::native::logging::diagnostic(message);
+}
+
+#[cfg(target_os = "windows")]
+fn report_diagnostic(message: &str) {
+    eprintln!("{message}");
+}
+
+fn parse_command() -> Result<Command, ExitCodeValue> {
+    cli::parse(std::env::args_os()).map_err(|ParseError::InvalidArguments| {
+        eprintln!("{}", cli::USAGE);
         ExitCodeValue::InvalidArguments
-    })?;
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn run() -> Result<(), ExitCodeValue> {
+    run_linux(parse_command()?)
+}
+
+#[cfg(target_os = "windows")]
+fn run() -> Result<(), ExitCodeValue> {
+    run_windows(parse_command()?)
+}
+
+#[cfg(target_os = "linux")]
+fn run_linux(command: Command) -> Result<(), ExitCodeValue> {
     match command {
         Command::Version => {
             println!("wcenter {}", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
+        Command::Help => {
+            println!("{}", cli::USAGE);
             Ok(())
         }
         Command::Start => match daemon::start() {
@@ -63,6 +144,22 @@ fn run() -> Result<(), ExitCodeValue> {
     }
 }
 
+#[cfg(target_os = "windows")]
+fn run_windows(command: Command) -> Result<(), ExitCodeValue> {
+    match wcenter::platforms::native::cli::execute(command) {
+        Ok(Some(output)) => {
+            print!("{output}");
+            Ok(())
+        }
+        Ok(None) => Ok(()),
+        Err(error) => Err(ExitCodeValue::Failure {
+            message: error.to_string(),
+            already_diagnosed: false,
+        }),
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn call_control(member: &str) -> Result<(), ExitCodeValue> {
     control::call_control(member)
         .map(|_| ())
@@ -72,6 +169,7 @@ fn call_control(member: &str) -> Result<(), ExitCodeValue> {
         })
 }
 
+#[cfg(target_os = "linux")]
 fn call_status() -> Result<(), ExitCodeValue> {
     let call = control::call_control("Status").map_err(|error| ExitCodeValue::Failure {
         message: error.to_string(),
@@ -90,6 +188,7 @@ fn call_status() -> Result<(), ExitCodeValue> {
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
 fn call_autostart(operation: cli::AutostartCommand) -> Result<(), ExitCodeValue> {
     let (request, expected_value) = match operation {
         cli::AutostartCommand::On => (AutostartRequest::On, Some(true)),

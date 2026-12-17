@@ -69,10 +69,16 @@ desktop=$(mktemp --suffix=.desktop)
 trap 'rm -f -- "$desktop"' EXIT
 dpkg-deb --fsys-tarfile "$deb" | tar -xOf - ./usr/share/applications/wcenter.desktop >"$desktop"
 desktop-file-validate "$desktop"
+grep -Fxq 'Name=Wcenter' "$desktop"
+grep -Fxq 'Icon=wcenter-symbolic' "$desktop"
 
 extract=$(mktemp -d)
 trap 'rm -rf -- "$extract" "$desktop"' EXIT
 dpkg-deb --extract "$deb" "$extract"
+
+for icon in wcenter-symbolic wcenter-graphite-symbolic wcenter-white-symbolic; do
+    cmp "$repo_root/packaging/icons/$icon.svg" "$extract/usr/share/icons/hicolor/scalable/apps/$icon.svg"
+done
 
 binary=$extract/usr/bin/wcenter
 test "$("$binary" --version)" = "wcenter $version"

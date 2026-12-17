@@ -16,14 +16,15 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.85.0
         with:
           components: rustfmt, clippy
+          targets: x86_64-pc-windows-msvc
       - name: Install build dependencies
         run: sudo apt-get update && sudo apt-get install -y dbus-x11 desktop-file-utils libayatana-appindicator3-dev libgtk-3-dev libx11-dev x11-utils xdotool xvfb
-      - run: cargo fmt --check
-      - run: cargo clippy --all-targets --locked -- -D warnings
-      - name: Build release binary
-        run: cargo build --release --locked
-      - name: Run tests
-        run: cargo test --all-targets --locked
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install PyYAML==6.0.2
+      - name: Verify on Ubuntu and compile for Windows
+        run: python scripts/verify.py --cross-windows
       - name: Check runtime library resolution
         run: |
           ldd target/release/wcenter | tee /tmp/wcenter-ldd.txt

@@ -1,3 +1,5 @@
+#![cfg(target_os = "linux")]
+
 //! Process-level checks for the public Autostart control surface.
 
 use std::io::{BufRead, BufReader};
@@ -10,8 +12,8 @@ use std::sync::{
 
 use dbus::ffidisp::{Connection as FfiConnection, RequestNameReply};
 use wcenter::application::{ApplicationService, Rect};
-use wcenter::autostart::XdgAutostart;
-use wcenter::control::{self, serve};
+use wcenter::platforms::linux::autostart::XdgAutostart;
+use wcenter::platforms::linux::control::{self, serve};
 use wcenter::system::{
     CurrentWindow, MoveTarget, SystemError, WindowSystem, WorkAreaCandidate, WorkAreaSnapshot,
     WorkAreaSource,
@@ -44,7 +46,11 @@ impl WindowSystem for NoopWindowSystem {
         })
     }
 
-    fn move_window_keep_size(&self, _window: u32, _target: MoveTarget) -> Result<(), SystemError> {
+    fn move_window_keep_size(
+        &self,
+        _window: usize,
+        _target: MoveTarget,
+    ) -> Result<(), SystemError> {
         Ok(())
     }
 }
@@ -211,6 +217,7 @@ fn autostart_cli_controls_actual_managed_file_state() {
     assert!(enable.status.success());
     assert_eq!(String::from_utf8_lossy(&enable.stdout), "autostart: on\n");
     let contents = std::fs::read_to_string(context.entry()).expect("read enabled entry");
+    assert!(contents.lines().any(|line| line == "Name=Wcenter"));
     assert!(contents.contains("X-Wcenter-Managed=true"));
     assert_eq!(
         decode_desktop_exec(&contents).as_deref(),

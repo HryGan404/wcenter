@@ -3,8 +3,8 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use crate::autostart::{Autostart, AutostartError};
-use crate::logging::{Diagnostics, NoopDiagnostics};
+use crate::effects::autostart::{Autostart, AutostartError};
+use crate::effects::diagnostics::{Diagnostics, NoopDiagnostics};
 use crate::system::{
     Eligibility, MoveTarget, SkipReason as WindowSkipReason, SystemDiagnostic, SystemError,
     WindowSystem, WorkAreaCandidate, WorkAreaSnapshot,
@@ -23,7 +23,7 @@ pub enum RunState {
 /// The service-facing description of one Trigger action.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct TriggerOutcome {
-    pub window: u32,
+    pub window: usize,
     pub original: Rect,
     pub target: Rect,
     pub work_area: WorkAreaSelection,
@@ -133,7 +133,7 @@ pub enum TriggerSkip {
     Paused,
     NoCurrentWindow,
     IneligibleWindow {
-        window: u32,
+        window: usize,
         reason: WindowSkipReason,
     },
 }
@@ -270,16 +270,20 @@ where
                 .autostart
                 .disable()
                 .map_err(|error| self.autostart_failure(error))?,
-            AutostartRequest::Status => {}
+            AutostartRequest::Status => return self.autostart_status().map(Response::Autostart),
         }
-        Ok(Response::Autostart(self.autostart_status()?))
+        // A conflict during post-write verification must still fail the command.
+        self.autostart
+            .status()
+            .map(Response::Autostart)
+            .map_err(|error| self.autostart_failure(error))
     }
 
     /// Handles exactly one Trigger event. The current-window snapshot is taken
     /// here, on every press, and never during service construction.
     pub fn trigger(&self) -> Result<Response, ServiceError> {
         self.try_trigger().inspect_err(|error| {
-            self.diagnostics.x11_error(&error.to_string());
+            self.diagnostics.window_system_error(&error.to_string());
         })
     }
 
@@ -351,9 +355,15 @@ where
     }
 
     fn autostart_status(&self) -> Result<bool, ServiceError> {
-        self.autostart
-            .status()
-            .map_err(|error| self.autostart_failure(error))
+        match self.autostart.status() {
+            // An unrelated entry cannot enable managed Autostart. Keep the
+            // conflict visible in diagnostics and reject writes as before.
+            Err(error @ AutostartError::UnmanagedValue(_)) => {
+                self.diagnostics.autostart_error(&error.to_string());
+                Ok(false)
+            }
+            result => result.map_err(|error| self.autostart_failure(error)),
+        }
     }
 
     fn autostart_failure(&self, error: AutostartError) -> ServiceError {
@@ -366,7 +376,7 @@ where
             match diagnostic {
                 SystemDiagnostic::WorkAreaFallback(message)
                 | SystemDiagnostic::PrimaryWorkAreaUnavailable(message) => {
-                    self.diagnostics.x11_warning(message);
+                    self.diagnostics.window_system_warning(message);
                 }
             }
         }
@@ -398,16 +408,17 @@ pub fn select_work_area(
         .map(|candidate| (candidate, candidate.rect.intersection_area(outer)))
         .collect::<Vec<_>>();
     by_intersection.sort_by_key(|(candidate, _)| candidate.index);
-    let Some((_, maximum)) = by_intersection
+    let Some(maximum) = by_intersection
         .iter()
-        .max_by_key(|(_, intersection)| *intersection)
+        .map(|(_, intersection)| *intersection)
+        .max()
     else {
         return Err(ServiceError::NoWorkArea);
     };
-    if *maximum > 0 {
+    if maximum > 0 {
         let leaders = by_intersection
             .iter()
-            .filter(|(_, intersection)| intersection == maximum)
+            .filter(|(_, intersection)| *intersection == maximum)
             .map(|(candidate, _)| *candidate)
             .collect::<Vec<_>>();
         if leaders.len() == 1 {
@@ -467,8 +478,8 @@ fn floor_half(value: i64) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::autostart::{Autostart, AutostartError};
-    use crate::logging::Diagnostics;
+    use crate::effects::autostart::{Autostart, AutostartError};
+    use crate::effects::diagnostics::Diagnostics;
     use crate::system::{CurrentWindow, FrameExtents, MoveTarget, SystemError};
     use std::cell::RefCell;
     use std::sync::Mutex;
@@ -532,19 +543,19 @@ mod tests {
             ));
         }
 
-        fn trigger_skipped(&self, window: Option<u32>, reason: &str) {
+        fn trigger_skipped(&self, window: Option<usize>, reason: &str) {
             self.record(format!("trigger skipped window={window:?}: {reason}"));
         }
 
-        fn x11_warning(&self, message: &str) {
+        fn window_system_warning(&self, message: &str) {
             self.record(format!("X11 warning: {message}"));
         }
 
-        fn x11_error(&self, error: &str) {
+        fn window_system_error(&self, error: &str) {
             self.record(format!("X11 error: {error}"));
         }
 
-        fn dbus_error(&self, error: &str) {
+        fn control_error(&self, error: &str) {
             self.record(format!("D-Bus error: {error}"));
         }
 
@@ -588,20 +599,20 @@ mod tests {
             self.0.trigger_succeeded(outcome);
         }
 
-        fn trigger_skipped(&self, window: Option<u32>, reason: &str) {
+        fn trigger_skipped(&self, window: Option<usize>, reason: &str) {
             self.0.trigger_skipped(window, reason);
         }
 
-        fn x11_warning(&self, message: &str) {
-            self.0.x11_warning(message);
+        fn window_system_warning(&self, message: &str) {
+            self.0.window_system_warning(message);
         }
 
-        fn x11_error(&self, error: &str) {
-            self.0.x11_error(error);
+        fn window_system_error(&self, error: &str) {
+            self.0.window_system_error(error);
         }
 
-        fn dbus_error(&self, error: &str) {
-            self.0.dbus_error(error);
+        fn control_error(&self, error: &str) {
+            self.0.control_error(error);
         }
 
         fn tray_error(&self, error: &str) {
@@ -681,7 +692,7 @@ mod tests {
         work_area_diagnostics: Vec<SystemDiagnostic>,
         work_area_error: bool,
         snapshots: RefCell<u32>,
-        moves: RefCell<Vec<(u32, MoveTarget)>>,
+        moves: RefCell<Vec<(usize, MoveTarget)>>,
     }
 
     impl FakeWindowSystem {
@@ -705,7 +716,9 @@ mod tests {
 
         fn work_areas(&self) -> Result<WorkAreaSnapshot, SystemError> {
             if self.work_area_error {
-                return Err(SystemError::X11("current work area unavailable".into()));
+                return Err(SystemError::WindowSystem(
+                    "current work area unavailable".into(),
+                ));
             }
             let candidates = self
                 .work_areas
@@ -737,7 +750,7 @@ mod tests {
 
         fn move_window_keep_size(
             &self,
-            window: u32,
+            window: usize,
             target: MoveTarget,
         ) -> Result<(), SystemError> {
             self.moves.borrow_mut().push((window, target));
@@ -921,15 +934,8 @@ mod tests {
         std::fs::create_dir_all(&directory).expect("create log failure fixture directory");
         let blocked_parent = directory.join("unavailable");
         std::fs::write(&blocked_parent, "not a directory").expect("block log directory");
-        let service = ApplicationService::with_diagnostics(
-            fake,
-            FakeAutostart::disabled(),
-            crate::logging::FileDiagnostics::with_clock(
-                blocked_parent.join("wcenter.log"),
-                std::sync::Arc::new(|| "2026-01-02 03:04:05".to_owned()),
-                std::sync::Arc::new(|_| {}),
-            ),
-        );
+        let service =
+            ApplicationService::with_diagnostics(fake, FakeAutostart::disabled(), NoopDiagnostics);
 
         assert!(matches!(
             service.trigger().expect("logging failure is best effort"),
@@ -1571,7 +1577,7 @@ mod tests {
 
             fn move_window_keep_size(
                 &self,
-                _window: u32,
+                _window: usize,
                 _target: MoveTarget,
             ) -> Result<(), SystemError> {
                 panic!("skipped Trigger must not move a window");
@@ -1598,9 +1604,17 @@ mod tests {
             WindowSkipReason::NotInClientList,
             WindowSkipReason::NotMapped,
             WindowSkipReason::Hidden,
+            WindowSkipReason::Minimized,
             WindowSkipReason::Maximized,
+            WindowSkipReason::Cloaked,
+            WindowSkipReason::EmptyGeometry,
             WindowSkipReason::Fullscreen,
             WindowSkipReason::Dialog,
+            WindowSkipReason::Owned,
+            WindowSkipReason::NoActivate,
+            WindowSkipReason::ShellSurface,
+            WindowSkipReason::DifferentSession,
+            WindowSkipReason::PermissionRestricted,
             WindowSkipReason::Desktop,
             WindowSkipReason::Dock,
             WindowSkipReason::Toolbar,

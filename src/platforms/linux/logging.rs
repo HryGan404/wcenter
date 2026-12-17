@@ -1,5 +1,7 @@
 //! Bounded diagnostics for the resident application.
 
+pub use crate::effects::diagnostics::{Clock, DiagnosticSink, Diagnostics};
+
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
@@ -46,45 +48,7 @@ fn leave_recoverable_backup() -> bool {
     LEAVE_RECOVERABLE_BACKUP.with(std::cell::Cell::get)
 }
 
-pub type DiagnosticSink = Arc<dyn Fn(&str) + Send + Sync>;
-pub type Clock = Arc<dyn Fn() -> String + Send + Sync>;
-
 const LOG_LIMIT: u64 = 1_048_576;
-
-pub trait Diagnostics {
-    fn diagnostic(&self, _message: &str) {}
-    fn started(&self);
-    fn stopped(&self);
-    fn paused(&self);
-    fn resumed(&self);
-    fn trigger_registered(&self);
-    fn trigger_registration_failed(&self, error: &str);
-    fn trigger_succeeded(&self, outcome: crate::application::TriggerOutcome);
-    fn trigger_skipped(&self, window: Option<u32>, reason: &str);
-    fn x11_warning(&self, message: &str);
-    fn x11_error(&self, error: &str);
-    fn dbus_error(&self, error: &str);
-    fn tray_error(&self, error: &str);
-    fn autostart_error(&self, error: &str);
-}
-
-pub struct NoopDiagnostics;
-
-impl Diagnostics for NoopDiagnostics {
-    fn started(&self) {}
-    fn stopped(&self) {}
-    fn paused(&self) {}
-    fn resumed(&self) {}
-    fn trigger_registered(&self) {}
-    fn trigger_registration_failed(&self, _error: &str) {}
-    fn trigger_succeeded(&self, _outcome: crate::application::TriggerOutcome) {}
-    fn trigger_skipped(&self, _window: Option<u32>, _reason: &str) {}
-    fn x11_warning(&self, _message: &str) {}
-    fn x11_error(&self, _error: &str) {}
-    fn dbus_error(&self, _error: &str) {}
-    fn tray_error(&self, _error: &str) {}
-    fn autostart_error(&self, _error: &str) {}
-}
 
 pub fn log_path() -> Option<PathBuf> {
     resolved_log_path(std::env::var_os("XDG_STATE_HOME"), std::env::var_os("HOME"))
@@ -427,6 +391,15 @@ fn bounded_tail_limit() -> std::io::Result<u64> {
     Ok(LOG_LIMIT.min(limit))
 }
 
+// Rotation writes only .1.{tmp,backup}.<pid>.<timestamp> sidecars.
+fn rotation_sidecar(name: &str, prefix: &str) -> bool {
+    name.strip_prefix(prefix)
+        .and_then(|suffix| suffix.split_once('.'))
+        .is_some_and(|(pid, timestamp)| {
+            pid.parse::<u32>().is_ok() && timestamp.parse::<u128>().is_ok()
+        })
+}
+
 fn restore_backup_at(directory: &File, older_name: &str) -> std::io::Result<()> {
     let pattern = format!("{older_name}.backup.");
     let mut candidates = fs::read_dir(format!("/proc/self/fd/{}", directory.as_raw_fd()))?
@@ -435,7 +408,7 @@ fn restore_backup_at(directory: &File, older_name: &str) -> std::io::Result<()> 
             entry
                 .file_name()
                 .to_str()
-                .is_some_and(|name| name.starts_with(&pattern))
+                .is_some_and(|name| rotation_sidecar(name, &pattern))
         })
         .collect::<Vec<_>>();
     candidates.sort_by_key(fs::DirEntry::file_name);
@@ -458,9 +431,7 @@ fn remove_additional_archives_at(
     current_name: &std::ffi::OsStr,
 ) -> std::io::Result<()> {
     let current_name = current_name.to_string_lossy();
-    let older_name = format!("{current_name}.1");
-    let lock_name = format!("{current_name}.lock");
-    let archive_prefix = format!("{current_name}.");
+    let temp_prefix = format!("{current_name}.1.tmp.");
     let entries = fs::read_dir(format!("/proc/self/fd/{}", directory.as_raw_fd()))?;
     for entry in entries {
         let entry = entry?;
@@ -468,9 +439,8 @@ fn remove_additional_archives_at(
         let Some(name) = name.to_str() else {
             continue;
         };
-        if (name.starts_with(&archive_prefix) || name == format!("{current_name}.current"))
-            && name != older_name
-            && name != lock_name
+        if (crate::effects::diagnostics::is_extra_log_archive(&current_name, name)
+            || rotation_sidecar(name, &temp_prefix))
             && !entry.file_type()?.is_dir()
         {
             unlink_at(directory, Path::new(name))?;
@@ -556,22 +526,22 @@ impl Diagnostics for FileDiagnostics {
         ));
     }
 
-    fn trigger_skipped(&self, window: Option<u32>, reason: &str) {
+    fn trigger_skipped(&self, window: Option<usize>, reason: &str) {
         match window {
             Some(window) => self.diagnostic(&format!("trigger skipped window={window}: {reason}")),
             None => self.diagnostic(&format!("trigger skipped: {reason}")),
         }
     }
 
-    fn x11_warning(&self, message: &str) {
+    fn window_system_warning(&self, message: &str) {
         self.diagnostic(&format!("X11 warning: {message}"));
     }
 
-    fn x11_error(&self, error: &str) {
+    fn window_system_error(&self, error: &str) {
         self.diagnostic(&format!("X11 error: {error}"));
     }
 
-    fn dbus_error(&self, error: &str) {
+    fn control_error(&self, error: &str) {
         self.diagnostic(&format!("D-Bus error: {error}"));
     }
 
@@ -1151,6 +1121,24 @@ mod tests {
     }
 
     #[test]
+    fn named_and_dated_log_backups_are_not_rotation_files() {
+        let directory = TemporaryDirectory::new("preserve-backups");
+        let path = directory.0.join("wcenter.log");
+        let logger = FileDiagnostics::with_clock(
+            path.clone(),
+            Arc::new(|| "2026-01-02 03:04:05".to_owned()),
+            recording_fallback().0,
+        );
+        for suffix in ["backup", "20261216", "1.backup.notes", "1.tmp.notes"] {
+            let backup = directory.0.join(format!("wcenter.log.{suffix}"));
+            fs::write(&backup, b"saved").unwrap();
+            logger.diagnostic("entry");
+            assert_eq!(fs::read(backup).unwrap(), b"saved");
+        }
+        assert!(path.is_file());
+    }
+
+    #[test]
     fn extra_archives_are_removed_without_rotating_current() {
         let directory = TemporaryDirectory::new("extra-archives");
         let path = directory.0.join("wcenter.log");
@@ -1479,12 +1467,12 @@ mod tests {
             work_area_source_fallback: None,
         });
         logger.trigger_skipped(Some(42), "Hidden");
-        logger.x11_warning("_GTK_WORKAREAS unavailable");
+        logger.window_system_warning("_GTK_WORKAREAS unavailable");
         logger.tray_error("host unavailable");
         logger.paused();
         logger.resumed();
-        logger.x11_error("connection closed");
-        logger.dbus_error("bus unavailable");
+        logger.window_system_error("connection closed");
+        logger.control_error("bus unavailable");
         logger.autostart_error("permission denied");
         logger.stopped();
 
