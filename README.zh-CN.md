@@ -33,27 +33,29 @@ Wcenter 在后台运行。按下快捷键，当前窗口就会移到工作区中
 
 ### Windows 11
 
-从 [GitHub Releases](https://github.com/HryGan404/wcenter/releases) 下载同一版本的
-`windows-x64-SHA256SUMS` 和以下任一文件。
+从[最新发布页](https://github.com/HryGan404/wcenter/releases/latest) 下载
+`SHA256SUMS` 和以下任一文件，放在同一个空目录中。
 
-- `wcenter-0.2.0-windows-x64.msi` 安装到当前用户目录，安装后从开始菜单启动。
-- `wcenter-0.2.0-windows-x64.exe` 是便携版，放在固定位置后双击运行。
+- `wcenter-<版本>-windows-x64.msi` 安装到当前用户目录，安装后从开始菜单启动。
+- `wcenter-<版本>-windows-x64.exe` 是便携版，放在固定位置后双击运行。
 
 两个文件均未签名，Microsoft Defender SmartScreen 可能会提示警告。
-在下载目录打开 PowerShell，确认下载文件的 SHA-256 与清单中对应文件名的值一致后再打开。
+在下载目录打开 PowerShell，确认 SHA-256 与清单中对应文件名的值一致后再打开文件。
 
 ```powershell
-Get-FileHash .\wcenter-0.2.0-windows-x64.* -Algorithm SHA256 | Format-List Path, Hash
-Get-Content .\windows-x64-SHA256SUMS
+Get-FileHash .\wcenter-*-windows-x64.* -Algorithm SHA256 | Format-List Path, Hash
+Get-Content .\SHA256SUMS
 ```
 
 ### Ubuntu X11
 
-从 [GitHub Releases](https://github.com/HryGan404/wcenter/releases) 下载同一版本的
-`.deb` 和 `SHA256SUMS`。在下载目录中校验文件并安装软件包。下面以 0.2.0 为例。
+从[最新发布页](https://github.com/HryGan404/wcenter/releases/latest) 下载
+`.deb` 和 `SHA256SUMS` 到同一个空目录。在该目录中运行以下命令，
+从清单读取 deb 文件名，校验通过后安装。
 
 ```bash
-sha256sum -c SHA256SUMS && sudo apt install ./wcenter_0.2.0_amd64.deb
+deb=$(awk '$2 ~ /^wcenter_[0-9]+\.[0-9]+\.[0-9]+_amd64\.deb$/ {print $2}' SHA256SUMS)
+test -f "$deb" && sha256sum --ignore-missing -c SHA256SUMS && sudo apt install "./$deb"
 ```
 
 从应用菜单启动 Wcenter，或在终端运行 `wcenter`。

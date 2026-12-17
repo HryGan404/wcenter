@@ -17,6 +17,8 @@ jobs:
     environment: release
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - run: ./scripts/check-release-version.sh
       - uses: ./.github/actions/build-linux
         with:
@@ -36,6 +38,8 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - run: ./scripts/check-release-version.sh
       - uses: actions/download-artifact@v4
         with:
@@ -45,7 +49,7 @@ jobs:
         with:
           name: wcenter-windows
           path: packages
-      - name: Publish verified packages
+      - name: Publish three verified packages and a shared SHA256SUMS
         env:
           GH_TOKEN: ${{ github.token }}
         run: bash scripts/publish-release.sh "$GITHUB_REF_NAME"

@@ -73,43 +73,59 @@ class VerificationTest(unittest.TestCase):
         with self.assertRaises(SystemExit):
             cli["verify_cli"](Path("wcenter"), "0.2.0", run)
 
+    def test_readmes_use_version_independent_downloads(self):
+        for filename in ("README.md", "README.zh-CN.md"):
+            text = (ROOT / filename).read_text(encoding="utf-8")
+            self.assertIn("/releases/latest", text)
+            self.assertIn("SHA256SUMS", text)
+            self.assertNotIn("windows-x64-SHA256SUMS", text)
+            self.assertNotRegex(text, r"wcenter[-_]\d+\.\d+\.\d+[-_]")
+
     @unittest.skipUnless(sys.platform == "linux", "publishing runs on Ubuntu")
-    def test_release_notes_and_windows_examples(self):
+    def test_release_notes_without_versioned_readmes(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / "scripts").mkdir()
             script = "scripts/check-release-version.sh"
             shutil.copy(ROOT / script, root / script)
             (root / "Cargo.toml").write_text('version = "1.2.3"\n')
-            (root / "Cargo.lock").write_text('[[package]]\nname = "wcenter"\nversion = "1.2.3"\n')
+            lock = root / "Cargo.lock"
+            lock.write_text('[[package]]\nname = "wcenter"\nversion = "1.2.3"\n')
             changelog = root / "CHANGELOG.md"
-            changelog.write_text("## [1.2.3]\nChanges\n## [1.2.2]\nOlder notes\n")
-            examples = ("wcenter_1.2.3_amd64.deb\nwcenter-1.2.3-windows-x64.exe\n"
-                        "wcenter-1.2.3-windows-x64.msi\nGet-FileHash wcenter-1.2.3-windows-x64.*\n")
-            readmes = [root / "README.md", root / "README.zh-CN.md"]
-            for path in readmes:
-                path.write_text(examples)
+            notes = root / "dist/release-notes.md"
 
-            def generate():
-                return subprocess.run(["bash", script, "v1.2.3"], cwd=root,
+            def generate(tag="v1.2.3"):
+                return subprocess.run(["bash", script, tag], cwd=root,
                                       capture_output=True, text=True, timeout=10)
 
-            for path in readmes:
-                for ext in ("exe", "msi", "*"):
-                    with self.subTest(file=path.name, ext=ext):
-                        path.write_text(examples + f"wcenter-1.2.2-windows-x64.{ext}\n")
-                        self.assertNotEqual(generate().returncode, 0)
-                        path.write_text(examples)
-            for existing in ("", "Both are unsigned. SmartScreen may warn. See windows-x64-SHA256SUMS.\n"):
-                with self.subTest(existing=existing):
-                    changelog.write_text(f"## [1.2.3]\nChanges\n{existing}## [1.2.2]\nOlder notes\n")
-                    result = generate()
-                    self.assertEqual(result.returncode, 0, result.stderr)
-                    notes = (root / "dist/release-notes.md").read_text()
-                    self.assertNotIn("Older notes", notes)
-                    self.assertIn("unsigned", notes)
-                    self.assertEqual(notes.count("SmartScreen"), 1)
-                    self.assertIn("windows-x64-SHA256SUMS", notes)
+            def git(*args):
+                subprocess.run(["git", *args], cwd=root, check=True, capture_output=True)
+
+            git("init")
+            git("-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-m", "test: fixture")
+            self.assertEqual(generate().returncode, 0)
+            self.assertIn("/commits/v1.2.3/", notes.read_text())
+            git("tag", "v1.2.2")
+            git("tag", "v1.2.3")
+            for content in ("## [1.2.2]\nOlder notes\n", "## [1.2.3]\n\n## [1.2.2]\n"):
+                changelog.write_text(content)
+                self.assertEqual(generate().returncode, 0)
+                self.assertIn("/compare/v1.2.2...v1.2.3", notes.read_text())
+                self.assertIn("SmartScreen", notes.read_text())
+            for existing in ("", "Both are unsigned. SmartScreen may warn. See SHA256SUMS.\n"):
+                changelog.write_text(f"## [1.2.3]\nChanges\n{existing}## [1.2.2]\nOlder notes\n")
+                result = generate()
+                self.assertEqual(result.returncode, 0, result.stderr)
+                body = notes.read_text()
+                self.assertIn("Changes\n", body)
+                self.assertNotIn("Older notes", body)
+                self.assertIn("unsigned", body)
+                self.assertEqual(body.count("SmartScreen"), 1)
+                self.assertIn("SHA256SUMS", body)
+            self.assertNotEqual(generate("v1.2.4").returncode, 0)
+            lock.write_text(lock.read_text().replace("1.2.3", "1.2.2"))
+            self.assertNotEqual(generate().returncode, 0)
 
     @unittest.skipUnless(sys.platform == "linux", "publishing runs on Ubuntu")
     def test_publish_complete_release_once_and_reject_drift(self):
@@ -155,14 +171,21 @@ source scripts/publish-release.sh v0.1.0
                 return subprocess.run(["bash", "-c", fake], cwd=root,
                                       capture_output=True, text=True, timeout=15)
 
-            for path in (exe, msi, deb):
+            original = {p.name: p.read_bytes() for p in dist.iterdir()}
+            for path in list(dist.iterdir()):
                 data = path.read_bytes()
                 path.unlink()
                 self.assertNotEqual(publish().returncode, 0)
                 path.write_bytes(data)
             self.assertFalse((root / "calls").exists())
-            (root / "remote").mkdir()
-            shutil.copytree(dist, root / "remote", dirs_exist_ok=True)
+            public = root / "remote"
+            public.mkdir()
+            packages = (deb, exe, msi)
+            sums = "".join(f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.name}\n"
+                           for p in packages)
+            for package in packages:
+                shutil.copy(package, public)
+            (public / "SHA256SUMS").write_text(sums)
             for body in ("", "Edited draft\n"):
                 (root / "body").write_text(body)
                 result = publish()
@@ -179,6 +202,17 @@ source scripts/publish-release.sh v0.1.0
             for _ in range(2):
                 result = publish()
                 self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual({p.name for p in public.iterdir()},
+                             {deb.name, exe.name, msi.name, "SHA256SUMS"})
+            self.assertEqual((public / "SHA256SUMS").read_text(), sums)
+            self.assertEqual({p.name: p.read_bytes() for p in dist.iterdir()}, original)
+            (public / "SHA256SUMS").write_text("stale\n")
+            self.assertNotEqual(publish().returncode, 0)
+            (public / "SHA256SUMS").write_text(sums)
+            extra = public / "windows-x64-build.json"
+            extra.touch()
+            self.assertNotEqual(publish().returncode, 0)
+            extra.unlink()
             remote = root / "remote" / msi.name
             remote.write_bytes(b"changed")
             self.assertNotEqual(publish().returncode, 0)

@@ -35,30 +35,32 @@ displays, Wcenter chooses the work area that contains more of the window.
 
 ### Windows 11
 
-Download `windows-x64-SHA256SUMS` and one of these files from the same
-[GitHub release](https://github.com/HryGan404/wcenter/releases).
+Download `SHA256SUMS` and one of these files from the
+[latest release](https://github.com/HryGan404/wcenter/releases/latest)
+into the same empty directory.
 
-- Install `wcenter-0.2.0-windows-x64.msi` for your account and launch it from Start.
-- Save the portable `wcenter-0.2.0-windows-x64.exe` in a permanent location and double-click it.
+- Install `wcenter-<version>-windows-x64.msi` for your account and launch it from Start.
+- Save the portable `wcenter-<version>-windows-x64.exe` in a permanent location and double-click it.
 
 Both files are unsigned and may trigger Microsoft Defender SmartScreen.
 In PowerShell in the download directory, compare the SHA-256 hash to the entry
 for that filename before opening the file.
 
 ```powershell
-Get-FileHash .\wcenter-0.2.0-windows-x64.* -Algorithm SHA256 | Format-List Path, Hash
-Get-Content .\windows-x64-SHA256SUMS
+Get-FileHash .\wcenter-*-windows-x64.* -Algorithm SHA256 | Format-List Path, Hash
+Get-Content .\SHA256SUMS
 ```
 
 ### Ubuntu X11
 
-Download the `.deb` and `SHA256SUMS` from the same
-[GitHub release](https://github.com/HryGan404/wcenter/releases).
-In the download directory, verify the checksum and install the package.
-This example uses version 0.2.0.
+Download the `.deb` and `SHA256SUMS` from the
+[latest release](https://github.com/HryGan404/wcenter/releases/latest)
+into the same empty directory. Run these commands there to identify the deb
+from the manifest, verify it and install it.
 
 ```bash
-sha256sum -c SHA256SUMS && sudo apt install ./wcenter_0.2.0_amd64.deb
+deb=$(awk '$2 ~ /^wcenter_[0-9]+\.[0-9]+\.[0-9]+_amd64\.deb$/ {print $2}' SHA256SUMS)
+test -f "$deb" && sha256sum --ignore-missing -c SHA256SUMS && sudo apt install "./$deb"
 ```
 
 Start Wcenter from the applications menu or run `wcenter` in a terminal.

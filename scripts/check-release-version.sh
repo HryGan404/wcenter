@@ -29,43 +29,34 @@ if [[ $lockfile_version != "$version" ]]; then
     exit 2
 fi
 
-for file in README.md README.zh-CN.md; do
-    if ! grep -Fq "wcenter_${version}_amd64.deb" "$repo_root/$file"; then
-        echo "$file contains a stale release version; expected $version" >&2
-        exit 2
-    fi
-    for ext in exe msi; do
-        grep -Fq "wcenter-${version}-windows-x64.$ext" "$repo_root/$file" || {
-            echo "$file is missing the Windows $ext for $version" >&2
-            exit 2
-        }
-    done
-    while IFS= read -r filename; do
-        [[ $filename == "wcenter_${version}_amd64.deb" ||
-           $filename == "wcenter-${version}-windows-x64."* ]] || {
-            echo "$file contains a stale release version: $filename" >&2
-            exit 2
-        }
-    done < <(grep -Eo 'wcenter_[0-9]+\.[0-9]+\.[0-9]+_amd64\.deb|wcenter-[0-9]+\.[0-9]+\.[0-9]+-windows-x64\.(exe|msi|\*)' "$repo_root/$file" | sort -u)
-done
-
 mkdir -p "$repo_root/dist"
 notes="$repo_root/dist/release-notes.md"
-awk -v heading="## [$version]" '
-    index($0, heading) == 1 { found = 1 }
-    found && /^## \[/ && index($0, heading) != 1 { exit }
-    found { print }
-    END { if (!found) exit 1 }
-' "$repo_root/CHANGELOG.md" >"$notes" 2>/dev/null || {
-    echo "CHANGELOG.md has no release section for $version" >&2
-    exit 2
-}
+: >"$notes"
+if [[ -f "$repo_root/CHANGELOG.md" ]]; then
+    awk -v heading="## [$version]" '
+        index($0, heading) == 1 { found = 1 }
+        found && /^## \[/ && index($0, heading) != 1 { exit }
+        found { sub(/\r$/, ""); print }
+    ' "$repo_root/CHANGELOG.md" >"$notes"
+fi
+
+if ! tail -n +2 "$notes" | grep '[^[:space:]]' >/dev/null; then
+    repo_url="${GITHUB_SERVER_URL:-https://github.com}/${GITHUB_REPOSITORY:-HryGan404/wcenter}"
+    previous=$(git -C "$repo_root" describe --tags --abbrev=0 --exclude "$tag" \
+        --match 'v[0-9]*.[0-9]*.[0-9]*' HEAD 2>/dev/null || true)
+    if [[ $previous =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+        changes="[Changes since $previous]($repo_url/compare/$previous...$tag)"
+    else
+        changes="[Commit history]($repo_url/commits/$tag/)"
+    fi
+    printf '## Wcenter %s\n\n%s\n' "$version" "$changes" >"$notes"
+fi
 
 if ! grep -iwq unsigned "$notes" || ! grep -iwq SmartScreen "$notes" ||
-   ! grep -Fq windows-x64-SHA256SUMS "$notes"; then
+   ! grep -Fwq SHA256SUMS "$notes"; then
     cat >>"$notes" <<'EOF'
 
 The Windows EXE and MSI are unsigned and may trigger Microsoft Defender
-SmartScreen. Verify the download against `windows-x64-SHA256SUMS` before opening it.
+SmartScreen. Verify the download against `SHA256SUMS` before opening it.
 EOF
 fi

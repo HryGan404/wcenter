@@ -1,6 +1,7 @@
 # Changelog
 
-All notable changes to Wcenter are recorded in this file.
+See [GitHub Releases](https://github.com/HryGan404/wcenter/releases) for all versions.
+This file contains curated release notes.
 
 ## [Unreleased]
 
@@ -12,7 +13,7 @@ All notable changes to Wcenter are recorded in this file.
   with `Ctrl+Alt+C`, pause or resume from the tray, and enable launch at sign-in.
   Choose the portable EXE or the per-user MSI. Both are unsigned and may
   trigger Microsoft Defender SmartScreen. Verify the download against
-  `windows-x64-SHA256SUMS` before opening it.
+  `SHA256SUMS` before opening it.
 
 ### Changed
 
