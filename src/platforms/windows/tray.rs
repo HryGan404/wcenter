@@ -7,6 +7,8 @@ pub const ICON_ID: u32 = 1;
 pub const TASKBAR_CREATED_MESSAGE: &str = "TaskbarCreated";
 pub const CALLBACK_MESSAGE: u32 = 0x8002;
 #[cfg(target_os = "windows")]
+pub(super) const REFRESH_ICON_MESSAGE: u32 = 0x8004;
+#[cfg(target_os = "windows")]
 const OPEN_MENU_MESSAGE: u32 = 0x8003;
 pub const PAUSE_COMMAND: usize = 1;
 pub const AUTOSTART_COMMAND: usize = 2;
@@ -349,24 +351,12 @@ impl WindowsTray {
                 windows_sys::Win32::UI::WindowsAndMessaging::WM_SETTINGCHANGE
                     | windows_sys::Win32::UI::WindowsAndMessaging::WM_THEMECHANGED
             ) {
-                use windows_sys::Win32::UI::Shell::{
-                    NIF_ICON, NIM_MODIFY, NOTIFYICONDATAW, Shell_NotifyIconW,
-                };
-
-                if let Ok(icon) = load_tray_icon() {
-                    let data = NOTIFYICONDATAW {
-                        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
-                        hWnd: hwnd,
-                        uID: ICON_ID,
-                        uFlags: NIF_ICON,
-                        hIcon: icon,
-                        ..Default::default()
-                    };
-                    // SAFETY: only the shared icon of this window's item changes.
-                    unsafe {
-                        Shell_NotifyIconW(NIM_MODIFY, &data);
-                    }
+                // Read the current run state on the owning loop after the broadcast.
+                // SAFETY: the message targets this window and carries no pointers.
+                unsafe {
+                    PostMessageW(hwnd, REFRESH_ICON_MESSAGE, 0, 0);
                 }
+                return 0;
             }
             if message == CALLBACK_MESSAGE {
                 // Sent callbacks bypass GetMessageW. Queue the menu outside the
@@ -473,6 +463,31 @@ impl WindowsTray {
         Ok(())
     }
 
+    pub(super) fn refresh_icon(&self) -> std::io::Result<()> {
+        use windows_sys::Win32::UI::Shell::{NIM_MODIFY, Shell_NotifyIconW};
+
+        let Some(menu) = &self.current_menu else {
+            return Ok(());
+        };
+        let data = Self::icon_data(self.hwnd, menu.state, load_tray_icon()?);
+        // SAFETY: the shared icon and inline tooltip are valid throughout the call.
+        if unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) } == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    fn icon_data(
+        hwnd: windows_sys::Win32::Foundation::HWND,
+        state: RunState,
+        icon: windows_sys::Win32::UI::WindowsAndMessaging::HICON,
+    ) -> windows_sys::Win32::UI::Shell::NOTIFYICONDATAW {
+        let mut data = Self::tooltip_data(hwnd, state);
+        data.uFlags |= windows_sys::Win32::UI::Shell::NIF_ICON;
+        data.hIcon = icon;
+        data
+    }
+
     fn tooltip_data(
         hwnd: windows_sys::Win32::Foundation::HWND,
         state: RunState,
@@ -507,7 +522,7 @@ impl WindowsTray {
         icon: windows_sys::Win32::UI::WindowsAndMessaging::HICON,
     ) -> std::io::Result<()> {
         use windows_sys::Win32::UI::Shell::{
-            NIF_ICON, NIF_MESSAGE, NIM_ADD, NIM_SETVERSION, NOTIFYICON_VERSION_4, Shell_NotifyIconW,
+            NIF_MESSAGE, NIM_ADD, NIM_SETVERSION, NOTIFYICON_VERSION_4, Shell_NotifyIconW,
         };
 
         let state = self
@@ -515,10 +530,9 @@ impl WindowsTray {
             .as_ref()
             .ok_or_else(|| std::io::Error::other("cannot add the tray icon without a menu"))?
             .state;
-        let mut data = Self::tooltip_data(self.hwnd, state);
-        data.uFlags |= NIF_MESSAGE | NIF_ICON;
+        let mut data = Self::icon_data(self.hwnd, state, icon);
+        data.uFlags |= NIF_MESSAGE;
         data.uCallbackMessage = CALLBACK_MESSAGE;
-        data.hIcon = icon;
         // SAFETY: NOTIFYICONDATAW is initialized and NUL-terminated in szTip.
         if unsafe { Shell_NotifyIconW(NIM_ADD, &data) } == 0 {
             return Err(std::io::Error::last_os_error());
@@ -749,13 +763,30 @@ mod tests {
         tray.update_menu(&active).unwrap();
         let icon = tray.load_tray_icon().unwrap();
         ShellEffect::add_icon(&mut tray, &icon, CALLBACK_MESSAGE).unwrap();
+        tray.refresh_icon().unwrap();
         assert_eq!(tray.tooltip_state, Some(RunState::Active));
         tray.sync(&MenuModel::new(RunState::Paused, false)).unwrap();
+        tray.refresh_icon().unwrap();
         assert_eq!(tray.tooltip_state, Some(RunState::Paused));
         tray.update_icon_after_taskbar_created().unwrap();
         assert_eq!(tray.tooltip_state, Some(RunState::Paused));
         tray.sync(&active).unwrap();
         assert_eq!(tray.tooltip_state, Some(RunState::Active));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn theme_refresh_preserves_standard_tooltip_in_both_states() {
+        use windows_sys::Win32::UI::Shell::NIF_ICON;
+        let hwnd = std::ptr::null_mut();
+        let icon = std::ptr::dangling_mut();
+        for state in [RunState::Active, RunState::Paused] {
+            let refresh = WindowsTray::icon_data(hwnd, state, icon);
+            let tip = WindowsTray::tooltip_data(hwnd, state);
+            assert_eq!(refresh.uFlags, tip.uFlags | NIF_ICON);
+            assert_eq!(refresh.szTip, tip.szTip);
+            assert_eq!(refresh.hIcon, icon);
+        }
     }
 
     #[cfg(target_os = "windows")]

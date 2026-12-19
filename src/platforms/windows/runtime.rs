@@ -1274,6 +1274,11 @@ mod tests {
                 Ok(None)
             }
 
+            #[cfg(target_os = "windows")]
+            fn refresh_icon(&self) -> std::io::Result<()> {
+                Ok(())
+            }
+
             fn recreate_icon(&mut self) -> std::io::Result<()> {
                 self.update_icon_after_taskbar_created()
             }

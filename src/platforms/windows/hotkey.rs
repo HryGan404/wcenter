@@ -320,7 +320,7 @@ impl MessageWindow {
             + crate::platforms::windows::tray::ShellEffect,
     {
         use crate::platforms::windows::runtime::RuntimeEvent;
-        use crate::platforms::windows::tray::{ShellEvent, shell_event};
+        use crate::platforms::windows::tray::{REFRESH_ICON_MESSAGE, ShellEvent, shell_event};
         use windows_sys::Win32::UI::WindowsAndMessaging::{
             DispatchMessageW, GetMessageW, MSG, TranslateMessage, WM_HOTKEY,
         };
@@ -378,6 +378,12 @@ impl MessageWindow {
                 }
             }
             if let Some((tray, taskbar_created)) = &mut tray {
+                if message.hwnd as usize == tray.hwnd() && message.message == REFRESH_ICON_MESSAGE {
+                    if let Err(error) = tray.refresh_icon() {
+                        runtime.report_tray_error(&format!("tray icon refresh failed: {error}"));
+                    }
+                    continue;
+                }
                 if let Some(event) = shell_event(
                     message.message,
                     *taskbar_created,
@@ -426,6 +432,8 @@ pub trait TrayWindow {
     fn choose_action(
         &mut self,
     ) -> std::io::Result<Option<crate::platforms::windows::tray::MenuAction>>;
+    #[cfg(target_os = "windows")]
+    fn refresh_icon(&self) -> std::io::Result<()>;
     fn recreate_icon(&mut self) -> std::io::Result<()>;
 }
 
@@ -476,6 +484,10 @@ impl TrayWindow for crate::platforms::windows::tray::WindowsTray {
         &mut self,
     ) -> std::io::Result<Option<crate::platforms::windows::tray::MenuAction>> {
         crate::platforms::windows::tray::WindowsTray::choose_action(self)
+    }
+
+    fn refresh_icon(&self) -> std::io::Result<()> {
+        crate::platforms::windows::tray::WindowsTray::refresh_icon(self)
     }
 
     fn recreate_icon(&mut self) -> std::io::Result<()> {
