@@ -1,6 +1,9 @@
 # Wcenter
 
-![Wcenter 标志](docs/assets/wcenter.svg)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="packaging/icons/wcenter-white-symbolic.svg">
+  <img src="docs/assets/wcenter.svg" alt="Wcenter 标志" width="128" height="128">
+</picture>
 
 在 Windows 11 和 Ubuntu X11 上按 Ctrl+Alt+C，一键居中当前窗口，保持窗口大小不变。
 

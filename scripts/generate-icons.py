@@ -40,15 +40,23 @@ def ico(svg):
 
 with tempfile.TemporaryDirectory() as tmp:
     folder = Path(tmp)
-    source = (ICONS / "wcenter-graphite-symbolic.svg").read_bytes()
-    # The first group is Explorer's static icon. The tray selects 2 or 3.
+    source = (ROOT / "docs/assets/wcenter.svg").read_bytes()
+    source = source.replace(b'width="128" height="128"', b'width="16" height="16"')
+    # Explorer and the desktop launcher need one palette for both backgrounds.
+    graphite = (b"#444444", b"#2d2d2d", b"#1b1b1b")
+    palettes = [
+        ("", (b"#969696", b"#808080", b"#696969")),
+        ("-graphite", graphite),
+        ("-white", (b"#fafafa", b"#e6e6e6", b"#cccccc")),
+    ]
     rc = []
-    for index, (suffix, color) in enumerate(
-        [("", b"#808080"), ("-graphite", b"#202632"), ("-white", b"#ffffff")], 1
-    ):
-        svg = source.replace(b"#202632", color)
-        if index != 2:
-            (ICONS / f"wcenter{suffix}-symbolic.svg").write_bytes(svg)
+    for index, (suffix, palette) in enumerate(palettes, 1):
+        svg = source
+        for old, new in zip(graphite, palette):
+            if old not in svg:
+                raise ValueError(f"Missing graphite gradient stop {old!r}")
+            svg = svg.replace(old, new)
+        (ICONS / f"wcenter{suffix}-symbolic.svg").write_bytes(svg)
         (folder / f"{index}.ico").write_bytes(ico(svg))
         rc.append(f'{index} ICON "{index}.ico"\n')
     (folder / "icons.rc").write_text("".join(rc))

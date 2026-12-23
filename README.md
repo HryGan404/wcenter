@@ -1,6 +1,9 @@
 # wcenter
 
-![Wcenter logo](docs/assets/wcenter.svg)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="packaging/icons/wcenter-white-symbolic.svg">
+  <img src="docs/assets/wcenter.svg" alt="Wcenter logo" width="128" height="128">
+</picture>
 
 Center the current window on Windows 11 and Ubuntu X11 with Ctrl+Alt+C, without resizing it.
 
