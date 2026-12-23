@@ -2,11 +2,11 @@
 
 ![Wcenter logo](docs/assets/wcenter.svg)
 
-Center the current window on Windows 11 and Ubuntu X11 with Ctrl+Alt+C.
+Center the current window on Windows 11 and Ubuntu X11 with Ctrl+Alt+C, without resizing it.
 
 English · [简体中文](README.zh-CN.md)
 
-Wcenter runs in the background and preserves the window size. Press the shortcut to center the focused window
+Wcenter runs in the background. Press the shortcut to center the focused window
 in the space left by the taskbar, panels, and dock. If the window spans two
 displays, Wcenter chooses the work area that contains more of the window.
 
