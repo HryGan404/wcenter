@@ -56,14 +56,14 @@ remain manual checks.
 Before the first release:
 
 1. Create a protected GitHub Environment named `release` and configure its
-   required reviewers, plus the environment secret
-   `WCENTER_MAINTAINER_EMAIL`. The deb needs a Debian-style Maintainer address,
-   while GitHub-hosted runners do not have a repository-local Git identity.
-   The maintainer name defaults to `HryGan404` and can be overridden with
-   repository variable `WCENTER_MAINTAINER_NAME`. CI uses repository variable
-   `WCENTER_MAINTAINER_EMAIL` when configured and otherwise builds with the
-   non-routable placeholder `release-engineering@wcenter.invalid`.
-2. Ensure Actions may use the `ubuntu-22.04` runner and the release runner has
+   required reviewers.
+2. Set the Actions repository variable `WCENTER_MAINTAINER_EMAIL` to
+   `42441103+HryGan404@users.noreply.github.com`. This address appears in the
+   public deb's Maintainer field. The maintainer name defaults to
+   `HryGan404` and can be overridden with the repository variable
+   `WCENTER_MAINTAINER_NAME`. Only CI falls back to
+   `release-engineering@wcenter.invalid` when the email variable is unset.
+3. Ensure Actions may use the `ubuntu-22.04` runner and the release runner has
    network access to install the declared test and packaging dependencies.
 
 For each release:
@@ -74,11 +74,11 @@ For each release:
    version-independent download commands.
 2. Merge the change to `main` after CI passes.
 3. Push the matching annotated tag `v<major>.<minor>.<patch>`.
-4. Approve the `release` GitHub Environment deployment.
+4. Ubuntu and Windows build, test and upload their artifacts automatically.
+   After both jobs pass, review their results and approve the single
+   `release` deployment to start the `publish` job. If either job fails,
+   publication is skipped.
 
-The release environment supplies the Debian maintainer email. Its approval
-gates the combined release through the Ubuntu job. Both native jobs must
-pass. No separate platform approval or desktop record is required.
 [Version validation](../scripts/check-release-version.sh) checks the tag,
 crate and lockfile. Without a matching changelog entry the script generates
 notes with a link to changes since the previous version tag, or to the tag's

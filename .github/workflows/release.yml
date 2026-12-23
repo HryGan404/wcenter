@@ -14,7 +14,6 @@ permissions:
 jobs:
   linux:
     runs-on: ubuntu-22.04
-    environment: release
     steps:
       - uses: actions/checkout@v4
         with:
@@ -23,7 +22,7 @@ jobs:
       - uses: ./.github/actions/build-linux
         with:
           maintainer-name: ${{ vars.WCENTER_MAINTAINER_NAME || 'HryGan404' }}
-          maintainer-email: ${{ secrets.WCENTER_MAINTAINER_EMAIL }}
+          maintainer-email: ${{ vars.WCENTER_MAINTAINER_EMAIL }}
 
   windows:
     runs-on: windows-latest
@@ -33,6 +32,7 @@ jobs:
 
   publish:
     needs: [linux, windows]
+    environment: release
     runs-on: ubuntu-22.04
     permissions:
       contents: write
